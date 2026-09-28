@@ -337,6 +337,8 @@ const previewPermissionCatalog = [
     { code: 'dns.manage', name: 'DNS 诊断管理', description: '管理 DNS 诊断配置。', groupKey: 'system', supportsDomainScope: false },
   ] },
   { key: 'operations', name: '任务中心', permissions: [
+    { code: 'operations.mail.read', name: '运维邮件查询', description: '查看现存邮件的元数据和收发记录。', groupKey: 'operations', supportsDomainScope: false },
+    { code: 'operations.mail.content.read', name: '运维邮件内容', description: '预览和下载现存邮件原文，另需查询权限。', groupKey: 'operations', supportsDomainScope: false },
     { code: 'task.read', name: '任务中心只读', description: '查看计划任务、执行历史和回收站。', groupKey: 'operations', supportsDomainScope: false },
     { code: 'task.manage', name: '任务中心管理', description: '配置和执行任务，管理回收项。', groupKey: 'operations', supportsDomainScope: false },
   ] },
@@ -492,8 +494,21 @@ function addPreviewAudit(input: Omit<MockAuditEntry, 'id' | 'number' | 'rawJson'
 }
 
 const previewSettings: Record<string, Record<string, unknown>> = {
+  '/security/connection-protection': {
+    enabled: true,
+    smtpLogin: { windowMinutes: 15, maximumFailures: 5, blockMinutes: 30 },
+    imapLogin: { windowMinutes: 15, maximumFailures: 5, blockMinutes: 30 },
+    smtpInbound: { perMinute: 120, burst: 30, maximumConcurrent: 16 },
+    smtpSubmission: { perMinute: 60, burst: 20, maximumConcurrent: 10 },
+    imap: { perMinute: 60, burst: 20, maximumConcurrent: 20 },
+    maximumTrackedSources: 4096, tlsHandshakeSeconds: 10, preAuthenticationSeconds: 120,
+  },
   '/settings/delivery': { batchSize: 20, leaseSeconds: 120, maximumAttempts: 5, pollIntervalSeconds: 5 },
   '/settings/smtp': { commandTimeoutSeconds: 300 },
+  '/settings/relay': { host: '', port: 18443, pairingHost: '', pairingPort: 18444,
+    receiveEnabled: false, sendEnabled: false, paired: false, pairingPending: false,
+    peerFingerprint: null, pendingExpiresAt: null,
+    maxInboundConnections: 32, maxConnectionsPerIp: 4, idleTimeoutSeconds: 120 },
   '/settings/mailboxes': { defaultFolders: ['INBOX', 'Sent', 'Drafts', 'Trash', 'Junk', 'Archives', 'Customers'] },
   '/settings/certificates': {
     defaultMailHostName: 'mail.northwind.cn',
@@ -501,7 +516,20 @@ const previewSettings: Record<string, Record<string, unknown>> = {
     availableMailHostNames: ['mail.northwind.cn', 'mx.acme-mail.com'],
     effectiveDefaultMailHostName: 'mail.northwind.cn',
   },
-  '/settings/message-templates': { senderDisplayName: '邮件投递系统', permanentFailureSubject: '邮件投递失败', permanentFailureBody: '<p>收件人：{recipient}</p><p>失败原因：{reason}</p>', retryExhaustedSubject: '邮件重试次数已用尽', retryExhaustedBody: '<p>向 {recipient} 投递已尝试 {attempts} 次。</p><p>{reason}</p>' },
+  '/settings/resources': {
+    profileId: '1gb',
+    values: { cacheBytes: 8388608, entryBytes: 1048576, deliveryConcurrency: 2, smtpConnections: 16,
+      imapConnections: 32, versionPollSeconds: 3, absoluteRefreshSeconds: 60, maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64 },
+    profiles: [
+      { id: '512mb', label: '极小 · 512 MB', cacheBytes: 4194304, entryBytes: 524288, deliveryConcurrency: 1, smtpConnections: 8, imapConnections: 16 },
+      { id: '1gb', label: '小型 · 1 GB', cacheBytes: 8388608, entryBytes: 1048576, deliveryConcurrency: 2, smtpConnections: 16, imapConnections: 32 },
+      { id: '2gb', label: '轻量 · 2 GB', cacheBytes: 16777216, entryBytes: 2097152, deliveryConcurrency: 4, smtpConnections: 32, imapConnections: 64 },
+      { id: '4gb', label: '标准 · 4 GB', cacheBytes: 33554432, entryBytes: 4194304, deliveryConcurrency: 8, smtpConnections: 64, imapConnections: 128 },
+      { id: '8gb', label: '增强 · 8 GB', cacheBytes: 67108864, entryBytes: 8388608, deliveryConcurrency: 16, smtpConnections: 128, imapConnections: 256 },
+      { id: '16gb', label: '大型 · 16 GB 以上', cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 256, imapConnections: 512 },
+    ],
+  },
+  '/settings/message-templates': { senderDisplayName: '邮件投递系统', permanentFailureSubject: '邮件投递失败', permanentFailureBody: '<p>收件人：{recipient}</p><p>失败原因：{reason}</p>', retryExhaustedSubject: '邮件重试次数已用尽', retryExhaustedBody: '<p>向 {recipient} 投递已尝试 {attempts} 次。</p><p>{reason}</p>', quotaExceededSubject: '邮件投递失败：收件方容量超限', quotaExceededBody: '<p>收件人：{recipient}</p><p>{reason}</p><p>请您手动联系收件人，请其清理邮箱或增加容量后再重新发送邮件。</p>' },
 }
 const previewPlugins: MockPlugin[] = [
   {
@@ -751,6 +779,8 @@ function createDnsCheck(domain: MockDomain): MockDnsCheck {
   }
 }
 const previewTemplateDefaults = {
+  quotaExceededSubject: '邮件投递失败：收件方容量超限',
+  quotaExceededBody: '<p>收件人：{recipient}</p><p>{reason}</p><p>请您通过电话、即时通信或其他方式手动联系收件人，请其清理邮箱或联系管理员增加容量后，再重新发送邮件。</p>',
   senderDisplayName: 'Mail Delivery Subsystem',
   permanentFailureSubject: 'Delivery Status Notification (Failure)',
   permanentFailureBody: '<section><h2>Delivery failed</h2><p>Delivery to <strong>{recipient}</strong> failed permanently.</p><pre>{reason}</pre><p>Original queue id: <code>{queueId}</code></p></section>',
@@ -1074,6 +1104,41 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   if (path.split('?')[0] === '/quarantine/domains') return domains.map(domain => ({ id: domain.id, name: domain.name })) as T
   const url = new globalThis.URL(path, 'http://preview.local')
   const method = (init.method || 'GET').toUpperCase()
+  if (url.pathname === '/settings/relay/status')
+    return { connected: false, activeStreams: 0, lastConnected: null, lastError: null, processes: [] } as T
+  if (url.pathname === '/settings/relay/test' && method === 'POST')
+    throw new Error('预览模式没有运行中的中继服务器')
+  if (url.pathname === '/settings/relay/invitation') {
+    if (method === 'POST') {
+      const relay = previewSettings['/settings/relay']!
+      if (!relay.host || !relay.pairingHost) throw new Error('请先保存中继和配对地址')
+      relay.pairingPending = true
+      relay.paired = false
+      relay.peerFingerprint = null
+      relay.pendingExpiresAt = new Date(Date.now() + 600000).toISOString()
+      return { command: `mailserver relay pair --host ${relay.pairingHost} --port ${relay.pairingPort} --id preview --fingerprint preview`,
+        password: 'preview-password', expiresAt: relay.pendingExpiresAt } as T
+    }
+    if (method === 'DELETE') {
+      const relay = previewSettings['/settings/relay']!
+      relay.pairingPending = false
+      relay.pendingExpiresAt = null
+      return structuredClone(relay) as T
+    }
+  }
+  if (url.pathname === '/settings/relay/pairing' && method === 'DELETE') {
+    const relay = previewSettings['/settings/relay']!
+    relay.paired = false
+    relay.peerFingerprint = null
+    relay.pairingPending = false
+    relay.pendingExpiresAt = null
+    return { settings: structuredClone(relay), nodeRevoked: false } as T
+  }
+  if (url.pathname === '/settings/relay' && method === 'PUT') {
+    const input = JSON.parse(String(init.body))
+    previewSettings['/settings/relay'] = { ...previewSettings['/settings/relay']!, ...input }
+    return structuredClone(previewSettings['/settings/relay']) as T
+  }
   if (url.pathname === '/firewall/rules/search') {
     const query = (url.searchParams.get('query') ?? '').trim().toLowerCase()
     const enabled = url.searchParams.get('isEnabled')
@@ -1346,24 +1411,63 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   }
   if (url.pathname === '/settings/message-templates/defaults' && method === 'GET') return structuredClone(previewTemplateDefaults) as T
   if (url.pathname === '/settings/message-templates/preview' && method === 'POST') {
-    const request = JSON.parse(String(init.body)) as { subject: string; body: string }
+    const request = JSON.parse(String(init.body)) as { subject: string; body: string; templateKind?: string }
     if (!request.subject?.trim() || !request.body?.trim() || /<script\b|\son\w+\s*=|(?:javascript|data)\s*:/i.test(request.body)) throw new Error('消息模板包含不安全的 HTML')
-    const values: Record<string, string> = { recipient: 'customer@example.net', reason: '550 5.1.1 收件人不存在', queueid: '8f5d1b62-0b36-42d8-9bb5-1a81d9d12e40', attempts: '5' }
+    const values: Record<string, string> = { recipient: 'customer@example.net', reason: request.templateKind === 'quota' ? '552 5.2.2 收件方容量超限，请手动联系收件人' : '550 5.1.1 收件人不存在', queueid: '8f5d1b62-0b36-42d8-9bb5-1a81d9d12e40', attempts: '5' }
     const replace = (value: string, encode: boolean) => value.replace(/\{(recipient|reason|queueId|attempts)\}/gi, (_, key: string) => {
       const sample = values[key.toLowerCase()] ?? ''
       return encode ? sample.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') : sample
     })
     return { renderedSubject: replace(request.subject, false), renderedHtml: replace(request.body, true) } as T
   }
+  if (url.pathname === '/settings/resources/status' && method === 'GET') {
+    const settings = previewSettings['/settings/resources']!
+    const profile = (settings.profiles as import('./resources').ResourceProfile[]).find(x => x.id === settings.profileId)!
+    const limits = settings.values as import('./resources').ResourceValues
+    return {
+      totalCacheBudgetBytes: limits.cacheBytes,
+      totalEstimatedCacheBytes: 344064,
+      profileId: profile.id,
+      values: settings.values,
+      processes: [{
+        processId: 'preview-all', instanceName: 'preview-host', roles: ['smtp', 'imap', 'worker'],
+        lastSeenAt: new Date().toISOString(), estimatedCacheBytes: 344064, state: 'applied', message: null,
+        usage: { profileId: profile.id, cacheBudgetBytes: limits.cacheBytes, deliveryLimit: limits.deliveryConcurrency,
+          smtpLimit: limits.smtpConnections, imapLimit: limits.imapConnections, activeDeliveries: 1, activeSmtp: 2, activeImap: 3 },
+      }],
+    } as T
+  }
+  if (url.pathname === '/security/connection-protection/status' && method === 'GET') {
+    return { processes: [{ instanceName: 'preview-local', roles: 'smtp,imap', lastSeenAt: new Date().toISOString(), state: 'applied', trackedSources: 0 }] } as T
+  }
   if (previewSettings[url.pathname]) {
     if (method === 'PUT') {
       const input = JSON.parse(String(init.body)) as Record<string, unknown>
-      if (url.pathname === '/settings/message-templates') {
+      if (url.pathname === '/security/connection-protection') {
+        const numbers = [input.maximumTrackedSources, input.tlsHandshakeSeconds, input.preAuthenticationSeconds]
+        for (const key of ['smtpLogin', 'imapLogin']) {
+          const group = input[key] as Record<string, unknown>
+          numbers.push(group.windowMinutes, group.maximumFailures, group.blockMinutes)
+        }
+        for (const key of ['smtpInbound', 'smtpSubmission', 'imap']) {
+          const group = input[key] as Record<string, unknown>
+          numbers.push(group.perMinute, group.burst, group.maximumConcurrent)
+        }
+        if (!numbers.every(value => Number.isSafeInteger(value) && Number(value) > 0)
+          || Number(input.maximumTrackedSources) < 128 || Number(input.maximumTrackedSources) > 65536)
+          throw new Error('连接防护参数无效')
+        previewSettings[url.pathname] = input
+      } else if (url.pathname === '/settings/message-templates') {
         const senderName = String(input.senderDisplayName ?? '').trim()
         const permanentSubject = String(input.permanentFailureSubject ?? '').trim()
         const retrySubject = String(input.retryExhaustedSubject ?? '').trim()
         const permanentBody = String(input.permanentFailureBody ?? '').trim()
         const retryBody = String(input.retryExhaustedBody ?? '').trim()
+        const current = previewSettings[url.pathname] as Record<string, unknown>
+        const quotaSubject = String(input.quotaExceededSubject ?? current.quotaExceededSubject).trim()
+        const quotaBody = String(input.quotaExceededBody ?? current.quotaExceededBody).trim()
+        if (!quotaSubject || quotaSubject.length > 200 || /[\r\n]/.test(quotaSubject) || !quotaBody || quotaBody.length > 8000) throw new Error('超限退信主题或正文无效')
+        if (/<script\b|\son\w+\s*=|(?:javascript|data)\s*:/i.test(quotaBody)) throw new Error('超限退信包含不安全的 HTML')
         if (senderName.length < 1 || senderName.length > 120) throw new Error('发件人显示名称必须为 1 至 120 个字符')
         if (permanentSubject.length < 1 || permanentSubject.length > 200 || retrySubject.length < 1 || retrySubject.length > 200) throw new Error('模板主题必须为 1 至 200 个字符')
         if (permanentBody.length < 1 || permanentBody.length > 8000 || retryBody.length < 1 || retryBody.length > 8000) throw new Error('消息模板正文必须为 1 至 8000 个字符')
@@ -1374,12 +1478,22 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
           permanentFailureBody: permanentBody,
           retryExhaustedSubject: retrySubject,
           retryExhaustedBody: retryBody,
+          quotaExceededSubject: quotaSubject,
+          quotaExceededBody: quotaBody,
         }
         addPreviewAudit({
           content: '更新退信消息模板', category: 'Update', status: 'Succeeded', actor: 'preview-admin', action: 'settings.message-templates.update', resource: 'settings:message-templates',
-          detail: '更新永久失败与重试耗尽模板', remoteAddress: '127.0.0.1', requestId: `req-template-${Date.now()}`,
+          detail: '更新永久失败、重试耗尽与超限退信模板', remoteAddress: '127.0.0.1', requestId: `req-template-${Date.now()}`,
           createdAt: new Date().toISOString(), changes: [],
         })
+      } else if (url.pathname === '/settings/resources') {
+        const current = previewSettings[url.pathname]!
+        if (!(current.profiles as import('./resources').ResourceProfile[]).some(x => x.id === input.profileId)) throw new Error('请选择有效的内存档位。')
+        const profile = (current.profiles as import('./resources').ResourceProfile[]).find(x => x.id === input.profileId)!
+        previewSettings[url.pathname] = { ...current, profileId: input.profileId, values: input.values ?? {
+          cacheBytes: profile.cacheBytes, entryBytes: profile.entryBytes, deliveryConcurrency: profile.deliveryConcurrency,
+          smtpConnections: profile.smtpConnections, imapConnections: profile.imapConnections,
+          versionPollSeconds: 3, absoluteRefreshSeconds: 60, maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64 } }
       } else if (url.pathname === '/settings/delivery') {
         const batchSize = Number(input.batchSize)
         const leaseSeconds = Number(input.leaseSeconds)

@@ -22,7 +22,9 @@ public sealed record MessageTemplateSettingsView(
     string PermanentFailureSubject,
     string PermanentFailureBody,
     string RetryExhaustedSubject,
-    string RetryExhaustedBody);
+    string RetryExhaustedBody,
+    string? QuotaExceededSubject = null,
+    string? QuotaExceededBody = null);
 
 public static class MessageTemplateDefaults
 {
@@ -49,6 +51,16 @@ public static class MessageTemplateDefaults
           <pre style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:6px">{reason}</pre>
           <p>Original queue id: <code>{queueId}</code></p>
         </section>
+        """,
+        "邮件投递失败：收件方容量超限",
+        """
+        <section style="font-family:Arial,sans-serif;line-height:1.6;color:#0f172a">
+          <h2>收件方容量超限</h2>
+          <p>邮件未能投递给：<strong>{recipient}</strong>。</p>
+          <p>失败原因：{reason}</p>
+          <p>请您通过电话、即时通信或其他方式手动联系收件人，请其清理邮箱或联系管理员增加容量后，再重新发送邮件。</p>
+          <p>原邮件队列编号：{queueId}；尝试次数：{attempts}。</p>
+        </section>
         """);
 }
 
@@ -62,7 +74,8 @@ public sealed class SystemSettingsService(
     IDbContextFactory<MailDbContext> dbFactory,
     IOptions<DeliveryOptions> deliveryDefaults,
     IOptions<MailboxDefaultsOptions> mailboxDefaults,
-    IOptions<CertificatesOptions> certificateDefaults)
+    IOptions<CertificatesOptions> certificateDefaults,
+    ConfigurationSnapshotCache? cache = null)
 {
     private const string DeliveryPrefix = "delivery:";
     private const string MailboxPrefix = "mailbox-defaults:";
@@ -78,6 +91,8 @@ public sealed class SystemSettingsService(
     private const string TemplatePermanentFailureSubjectKey = "permanent-failure-subject";
     private const string TemplatePermanentFailureBodyKey = "permanent-failure-body";
     private const string TemplateRetryExhaustedSubjectKey = "retry-exhausted-subject";
+    private const string TemplateQuotaExceededSubjectKey = "quota-exceeded-subject";
+    private const string TemplateQuotaExceededBodyKey = "quota-exceeded-body";
     private const string TemplateRetryExhaustedBodyKey = "retry-exhausted-body";
 
     private readonly DeliveryOptions _deliveryDefaults = deliveryDefaults.Value;
@@ -86,7 +101,7 @@ public sealed class SystemSettingsService(
 
     public async Task<DeliveryOptions> GetDeliveryOptionsAsync(CancellationToken cancellationToken)
     {
-        var settings = await GetDeliverySettingsAsync(cancellationToken);
+        var settings = await GetDeliverySettingsAsync(cancellationToken, useCache: true);
         return new DeliveryOptions
         {
             BatchSize = settings.BatchSize,
@@ -96,7 +111,20 @@ public sealed class SystemSettingsService(
         };
     }
 
-    public async Task<DeliverySettingsView> GetDeliverySettingsAsync(CancellationToken cancellationToken)
+    public async Task<DeliverySettingsView> GetDeliverySettingsAsync(CancellationToken cancellationToken, bool useCache = false)
+    {
+        if (useCache && cache is not null)
+        {
+            return await cache.GetAsync(
+                "settings:delivery",
+                ConfigurationScopes.Settings,
+                async token => (await LoadDeliverySettingsAsync(token), 512),
+                cancellationToken);
+        }
+        return await LoadDeliverySettingsAsync(cancellationToken);
+    }
+
+    private async Task<DeliverySettingsView> LoadDeliverySettingsAsync(CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var values = await db.SystemSettings.AsNoTracking()
@@ -116,15 +144,32 @@ public sealed class SystemSettingsService(
     {
         Validate(settings);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         await UpsertAsync(db, "batch-size", settings.BatchSize, cancellationToken);
         await UpsertAsync(db, "lease-seconds", settings.LeaseSeconds, cancellationToken);
         await UpsertAsync(db, "maximum-attempts", settings.MaximumAttempts, cancellationToken);
         await UpsertAsync(db, "poll-interval-seconds", settings.PollIntervalSeconds, cancellationToken);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Settings, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Settings, version);
         return settings;
     }
 
-    public async Task<SmtpSettingsView> GetSmtpSettingsAsync(CancellationToken cancellationToken)
+    public async Task<SmtpSettingsView> GetSmtpSettingsAsync(CancellationToken cancellationToken, bool useCache = false)
+    {
+        if (useCache && cache is not null)
+        {
+            return await cache.GetAsync(
+                "settings:smtp",
+                ConfigurationScopes.Settings,
+                async token => (await LoadSmtpSettingsAsync(token), 256),
+                cancellationToken);
+        }
+        return await LoadSmtpSettingsAsync(cancellationToken);
+    }
+
+    private async Task<SmtpSettingsView> LoadSmtpSettingsAsync(CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var values = await db.SystemSettings.AsNoTracking()
@@ -139,12 +184,33 @@ public sealed class SystemSettingsService(
     {
         Validate(settings);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         await UpsertAsync(db, SmtpPrefix, SmtpCommandTimeoutKey, settings.CommandTimeoutSeconds.ToString(), cancellationToken);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Settings, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Settings, version);
         return settings;
     }
 
-    public async Task<MailboxSettingsView> GetMailboxSettingsAsync(CancellationToken cancellationToken)
+    public async Task<MailboxSettingsView> GetMailboxSettingsAsync(CancellationToken cancellationToken, bool useCache = false)
+    {
+        if (useCache && cache is not null)
+        {
+            return await cache.GetAsync(
+                "settings:mailbox:global",
+                ConfigurationScopes.Settings,
+                async token =>
+                {
+                    var value = await LoadMailboxSettingsAsync(token);
+                    return (value, 256L + value.DefaultFolders.Sum(x => x.Length * 2L));
+                },
+                cancellationToken);
+        }
+        return await LoadMailboxSettingsAsync(cancellationToken);
+    }
+
+    private async Task<MailboxSettingsView> LoadMailboxSettingsAsync(CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var value = await db.SystemSettings.AsNoTracking()
@@ -160,19 +226,40 @@ public sealed class SystemSettingsService(
     {
         var normalized = MailboxNames.NormalizeDefaults(settings.DefaultFolders);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         await UpsertAsync(
             db,
             MailboxPrefix,
             MailboxFoldersKey,
             JsonSerializer.Serialize(normalized),
             cancellationToken);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Settings, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Settings, version);
         return new MailboxSettingsView(normalized);
     }
 
     public async Task<MailboxSettingsView> GetDomainMailboxSettingsAsync(
         Guid domainId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool useCache = false)
+    {
+        if (useCache && cache is not null)
+        {
+            return await cache.GetAsync(
+                $"settings:mailbox:domain:{domainId:N}",
+                ConfigurationScopes.Settings,
+                async token =>
+                {
+                    var value = await LoadDomainMailboxSettingsAsync(domainId, token);
+                    return (value, 256L + value.DefaultFolders.Sum(x => x.Length * 2L));
+                },
+                cancellationToken);
+        }
+        return await LoadDomainMailboxSettingsAsync(domainId, cancellationToken);
+    }
+
+    private async Task<MailboxSettingsView> LoadDomainMailboxSettingsAsync(Guid domainId, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         if (!await db.Domains.AsNoTracking().AnyAsync(x => x.Id == domainId, cancellationToken))
@@ -182,7 +269,11 @@ public sealed class SystemSettingsService(
             .Select(x => x.Value)
             .SingleOrDefaultAsync(cancellationToken);
         if (value is not null) return new MailboxSettingsView(ReadMailboxFolders(value));
-        return await GetMailboxSettingsAsync(cancellationToken);
+        var global = await db.SystemSettings.AsNoTracking()
+            .Where(x => x.Key == MailboxPrefix + MailboxFoldersKey)
+            .Select(x => x.Value)
+            .SingleOrDefaultAsync(cancellationToken);
+        return new MailboxSettingsView(ReadMailboxFolders(global));
     }
 
     public async Task<MailboxSettingsView> SaveDomainMailboxSettingsAsync(
@@ -192,6 +283,7 @@ public sealed class SystemSettingsService(
     {
         var normalized = MailboxNames.NormalizeDefaults(settings.DefaultFolders);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         if (!await db.Domains.AsNoTracking().AnyAsync(x => x.Id == domainId, cancellationToken))
             throw new KeyNotFoundException("Domain not found.");
         await UpsertAsync(
@@ -200,7 +292,10 @@ public sealed class SystemSettingsService(
             MailboxFoldersKey,
             JsonSerializer.Serialize(normalized),
             cancellationToken);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Settings, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Settings, version);
         return new MailboxSettingsView(normalized);
     }
 
@@ -275,21 +370,30 @@ public sealed class SystemSettingsService(
             ReadString(values, TemplateSenderNameKey, defaults.SenderDisplayName),
             ReadString(values, TemplatePermanentFailureSubjectKey, legacySubject),
             ReadString(values, TemplatePermanentFailureBodyKey, defaults.PermanentFailureBody),
-            ReadString(values, TemplateRetryExhaustedSubjectKey, legacySubject),
-            ReadString(values, TemplateRetryExhaustedBodyKey, defaults.RetryExhaustedBody));
+            ReadString(values, TemplateRetryExhaustedSubjectKey, ReadString(values, TemplateFailureSubjectKey, defaults.RetryExhaustedSubject)),
+            ReadString(values, TemplateRetryExhaustedBodyKey, defaults.RetryExhaustedBody),
+            ReadString(values, TemplateQuotaExceededSubjectKey, defaults.QuotaExceededSubject!),
+            ReadString(values, TemplateQuotaExceededBodyKey, defaults.QuotaExceededBody!));
     }
 
     public async Task<MessageTemplateSettingsView> SaveMessageTemplateSettingsAsync(
         MessageTemplateSettingsView settings,
         CancellationToken cancellationToken)
     {
-        var normalized = Normalize(settings);
+        var current = await GetMessageTemplateSettingsAsync(cancellationToken);
+        var normalized = Normalize(settings with
+        {
+            QuotaExceededSubject = settings.QuotaExceededSubject ?? current.QuotaExceededSubject,
+            QuotaExceededBody = settings.QuotaExceededBody ?? current.QuotaExceededBody
+        });
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await UpsertAsync(db, TemplatePrefix, TemplateSenderNameKey, normalized.SenderDisplayName, cancellationToken);
         await UpsertAsync(db, TemplatePrefix, TemplatePermanentFailureSubjectKey, normalized.PermanentFailureSubject, cancellationToken);
         await UpsertAsync(db, TemplatePrefix, TemplatePermanentFailureBodyKey, normalized.PermanentFailureBody, cancellationToken);
         await UpsertAsync(db, TemplatePrefix, TemplateRetryExhaustedSubjectKey, normalized.RetryExhaustedSubject, cancellationToken);
         await UpsertAsync(db, TemplatePrefix, TemplateRetryExhaustedBodyKey, normalized.RetryExhaustedBody, cancellationToken);
+        await UpsertAsync(db, TemplatePrefix, TemplateQuotaExceededSubjectKey, normalized.QuotaExceededSubject!, cancellationToken);
+        await UpsertAsync(db, TemplatePrefix, TemplateQuotaExceededBodyKey, normalized.QuotaExceededBody!, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
         return normalized;
     }
@@ -455,7 +559,14 @@ public sealed class SystemSettingsService(
             throw new ArgumentOutOfRangeException(nameof(settings), "Message template bodies must contain between 1 and 8000 characters.");
         MessageTemplateHtmlPolicy.Validate(permanentBody);
         MessageTemplateHtmlPolicy.Validate(retryBody);
-        return new MessageTemplateSettingsView(senderName, permanentSubject, permanentBody, retrySubject, retryBody);
+        var quotaSubject = settings.QuotaExceededSubject?.Trim() ?? string.Empty;
+        var quotaBody = settings.QuotaExceededBody?.Trim() ?? string.Empty;
+        if (quotaSubject.Length is < 1 or > 200 || quotaBody.Length is < 1 or > 8000)
+            throw new ArgumentOutOfRangeException(nameof(settings), "Quota template subject or body length is invalid.");
+        if (quotaSubject.Contains('\r') || quotaSubject.Contains('\n'))
+            throw new FormatException("Template subjects cannot contain line breaks.");
+        MessageTemplateHtmlPolicy.Validate(quotaBody);
+        return new MessageTemplateSettingsView(senderName, permanentSubject, permanentBody, retrySubject, retryBody, quotaSubject, quotaBody);
     }
 
     private static string? NormalizeHostNameOrNull(string? hostName)

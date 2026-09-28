@@ -8,27 +8,20 @@ Docker Compose 文件面向源码仓库使用，会在本机从 `src` 构建各�
 
 先使用 CLI 生成 `mailserver.json`，再配置 `.env`。
 
-PostgreSQL：
-
-```bash
-docker compose --profile postgres up -d postgres
-docker compose --profile postgres --profile tools run --rm cli db update
-docker compose --profile postgres --profile tools run --rm cli admin create admin --password 'replace-this-password'
-docker compose --profile postgres up --build -d api smtp imap worker
-```
-
 MySQL：
 
-先从 `.env.example` 复制 `.env`，设置 `DATABASE_PROVIDER=MySql`，并将 `MAIL_DATABASE_CONNECTION` 设为指向 `mysql:3306` 的连接字符串；其中的数据库密码须与 `MYSQL_PASSWORD` 一致。不要沿用示例中的 PostgreSQL 默认连接串。首次迁移前备份现有数据库和邮件存储；以下命令用于新安装或已确认备份的环境。
+先从 `.env.example` 复制 `.env`，确认数据库密码与 `MYSQL_PASSWORD` 一致。首次迁移前备份现有数据库和邮件存储；以下命令用于新安装或已确认备份的环境。
 
 ```bash
-docker compose --profile mysql up -d mysql
-docker compose --profile mysql --profile tools run --rm cli db update
-docker compose --profile mysql --profile tools run --rm cli admin create admin --password 'replace-this-password'
-docker compose --profile mysql up --build -d api smtp imap worker
+docker compose up -d mysql
+docker compose --profile tools run --rm cli db update
+docker compose --profile tools run --rm cli admin create admin --password 'replace-this-password'
+docker compose up --build -d api smtp imap worker
 ```
 
-上线前用 `/api/v1/health/ready` 检查数据库、迁移、邮件存储及安全资产状态，再验证 `/admin` 深层路由、登录与 CSRF、SMTP／IMAP 连接和 Direct MX 出站 TCP/25。正式运行前还需完成清单中的 MySQL 实库并发验证和独立进程监控验收。
+新安装在首次 `db update` 时写入 1 GB 资源档位；已有数据库迁移后保留原设置。部署后可在“全局设置 → 资源与性能”选择运行环境的档位并查看 SMTP、IMAP、Worker 的实际应用状态。Compose 将相同数据库连接配置传给所有服务；不要在 `.env` 中覆盖缓存预算，否则会与档位冲突。详细档位与上限见[服务配置](configuration.md#资源与性能)。
+
+上线前用 `/api/v1/health/ready` 检查数据库、迁移、邮件存储及安全资产状态，再验证 `/admin` 深层路由、登录与 CSRF、SMTP／IMAP 连接和所选投递路线。使用 Direct MX 时检查本机出站 TCP/25；使用中继时检查中继的双向 TCP/25、主服务器到中继的自定义端口，以及 MX、SPF、PTR。正式运行前还需完成清单中的 MySQL 实库并发验证和独立进程监控验收。
 
 数据库类型、连接字符串、后台端口、邮件端口和 PEM 路径均可用环境变量覆盖。
 
@@ -66,6 +59,8 @@ bash scripts/build-linux-release.sh v2.0.0
 把 `mailserver` 放到可写目录，赋予执行权限并执行 `./mailserver init` 创建独立配置、SQLite 数据库和初始管理员，再用 `./mailserver run all` 启动。首次初始化应设置正式域名、证书与需要的端口；使用 SQLite 时只运行一个 Worker。可用 `./mailserver doctor` 和 `/api/v1/health/ready` 检查状态。
 
 Vue 管理后台的 HTML、JS、CSS 和字体已经嵌入二进制，不需要单独复制 `dist` 或 `wwwroot/admin`。启动时程序会在可执行文件旁释放 `wwwroot/admin`，因此目录需要写权限。上线后检查 `/admin/`、深层路由和 `/admin/assets/...`。
+
+拆分部署只需启动 API 服务即可在同源 `/admin/` 访问后台；前端开发服务器仅用于本地开发。侧栏底部的“API 文档”在新标签页打开同源 `/swagger/`，仍需登录。运维中心的邮件查询仅覆盖现有邮件记录与原文，遵循原有回收站与清理期限；`operations.mail.read` 只开放元数据，预览和下载还需 `operations.mail.content.read`。
 
 Linux 自包含发布不需要预装 .NET，但仍使用系统的 glibc、OpenSSL 和 ICU。Ubuntu 26.04 WSL2 实测需安装 `libicu78`；其它发行版安装对应的 ICU 运行库。配置、证书、邮件内容和数据库不会嵌入二进制，需要按环境独立保存并备份。
 

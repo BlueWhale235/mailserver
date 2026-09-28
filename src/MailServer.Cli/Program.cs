@@ -15,6 +15,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Net.Http.Json;
+using System.Text;
+using Microsoft.Extensions.Logging;
 
 return await MailServerCli.RunAsync(args);
 
@@ -59,6 +61,7 @@ internal static class MailServerCli
                 "admin" => await AdminAsync(parsed),
                 "domain" => await DomainAsync(parsed),
                 "account" => await AccountAsync(parsed),
+                "relay" => await RelayAsync(parsed),
                 "run" => await RunHostAsync(parsed),
                 _ => Fail($"Unknown command '{command}'.")
             };
@@ -78,9 +81,9 @@ internal static class MailServerCli
 
         var interactive = !args.HasFlag("non-interactive") && !Console.IsInputRedirected;
         var providerText = args.Get("provider")
-            ?? Prompt(interactive, "Database provider (Sqlite/PostgreSql/MySql)", "Sqlite");
+            ?? Prompt(interactive, "Database provider (Sqlite/MySql)", "Sqlite");
         if (!Enum.TryParse<DatabaseProvider>(providerText, true, out var provider))
-            return Fail("Database provider must be Sqlite, PostgreSql, or MySql.");
+            return Fail("Database provider must be Sqlite or MySql.");
         var connection = args.Get("connection")
             ?? Prompt(interactive, "Database connection string", DefaultConnection(provider));
         var bind = args.Get("bind") ?? Prompt(interactive, "Admin bind address", "127.0.0.1");
@@ -201,7 +204,7 @@ internal static class MailServerCli
         if (action == "update")
         {
             // 迁移命令显式执行，服务启动阶段只校验 schema，避免生产启动时意外改库。
-            await db.Database.MigrateAsync();
+            await ApplyMigrationsAsync(services);
             Console.WriteLine("Database schema updated.");
             return 0;
         }
@@ -352,6 +355,64 @@ internal static class MailServerCli
         return 0;
     }
 
+    private static async Task<int> RelayAsync(CliArguments args)
+    {
+        var action = args.Positionals.ElementAtOrDefault(1)?.ToLowerInvariant();
+        if (action is not ("pair" or "run" or "reset"))
+            return Fail("Usage: mailserver relay pair|run|reset [--config relay.json]");
+        var path = Path.GetFullPath(args.Get("config") ?? "relay.json");
+        var configuration = new ConfigurationBuilder()
+            .SetBasePath(Path.GetDirectoryName(path)!)
+            .AddJsonFile(Path.GetFileName(path), optional: true)
+            .AddEnvironmentVariables()
+            .Build();
+        Directory.SetCurrentDirectory(Path.GetDirectoryName(path)!);
+        if (action == "reset")
+        {
+            var root = Path.GetFullPath(configuration["SecurityAssets:RootPath"] ?? "security-assets");
+            var binding = Path.Combine(root, "relay", "binding.json");
+            if (File.Exists(binding)) File.Delete(binding);
+            Console.WriteLine("Relay binding removed. Its identity key was retained.");
+            return 0;
+        }
+        var identity = new RelayIdentity(configuration);
+        using var loggerFactory = LoggerFactory.Create(logging => logging.AddMailServerLogging(configuration));
+        var node = new RelayNodeService(identity, configuration, loggerFactory.CreateLogger<RelayNodeService>());
+        if (action == "run")
+        {
+            var port = ParsePort(args.Get("port") ?? "18443", allowZero: false);
+            var smtpPort = ParsePort(args.Get("smtp-port") ?? "25", allowZero: false);
+            using var shutdown = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; shutdown.Cancel(); };
+            try { await node.RunAsync(port, smtpPort, shutdown.Token); }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+            return 0;
+        }
+        var host = args.Get("host") ?? throw new ArgumentException("--host is required.");
+        var pairingPort = ParsePort(args.Get("port") ?? "18444", allowZero: false);
+        var id = args.Get("id") ?? throw new ArgumentException("--id is required.");
+        var fingerprint = args.Get("fingerprint") ?? throw new ArgumentException("--fingerprint is required.");
+        Console.Write("One-time pairing password: ");
+        var password = ReadSecret();
+        Console.WriteLine();
+        await node.PairAsync(host, pairingPort, id, fingerprint, password, CancellationToken.None);
+        Console.WriteLine("Relay paired. Start with: mailserver relay run");
+        return 0;
+    }
+
+    private static string ReadSecret()
+    {
+        if (Console.IsInputRedirected) return Console.ReadLine() ?? string.Empty;
+        var value = new StringBuilder();
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key == ConsoleKey.Enter) return value.ToString();
+            if (key.Key == ConsoleKey.Backspace) { if (value.Length > 0) value.Length--; continue; }
+            if (!char.IsControl(key.KeyChar)) value.Append(key.KeyChar);
+        }
+    }
+
     private static ServiceProvider BuildServices(IConfiguration configuration)
     {
         var services = new ServiceCollection();
@@ -368,7 +429,10 @@ internal static class MailServerCli
     {
         var factory = services.GetRequiredService<IDbContextFactory<MailDbContext>>();
         await using var db = await factory.CreateDbContextAsync();
+        var isNewInstallation = !(await db.Database.GetAppliedMigrationsAsync()).Any();
         await db.Database.MigrateAsync();
+        if (isNewInstallation)
+            await services.GetRequiredService<ResourceSettingsService>().InitializeNewInstallationAsync(CancellationToken.None);
     }
 
     private static IConfigurationRoot LoadConfiguration(string path)
@@ -384,7 +448,7 @@ internal static class MailServerCli
     private static IEnumerable<string> ValidateConfiguration(IConfiguration configuration)
     {
         if (!Enum.TryParse<DatabaseProvider>(configuration["Database:Provider"], true, out _))
-            yield return "Database:Provider must be Sqlite, PostgreSql, or MySql.";
+            yield return "Database:Provider must be Sqlite or MySql.";
         if (string.IsNullOrWhiteSpace(configuration.GetConnectionString("MailDatabase")))
             yield return "ConnectionStrings:MailDatabase is required.";
         var admin = configuration.GetSection(AdminServerOptions.SectionName).Get<AdminServerOptions>()
@@ -427,7 +491,7 @@ internal static class MailServerCli
                 yield return $"Certificates:{pair.Item1} requires both certificate and private-key paths.";
         }
         if (configuration.GetSection("Relay").Exists())
-            yield return "Relay configuration is no longer supported. Remove the Relay section; MailServer 2.0 uses Direct MX exclusively.";
+            yield return "The legacy Relay configuration section is unsupported. Remove it and configure the paired relay in system settings.";
         foreach (var endpoint in configuration.GetSection("Smtp:Endpoints").Get<List<EndpointProbe>>() ?? [])
         {
             if (!IPAddress.TryParse(endpoint.Address, out _) || !IsPort(endpoint.Port))
@@ -514,6 +578,19 @@ internal static class MailServerCli
             ["SecurityAssets"] = new { RootPath = "security-assets" },
             ["MailboxDefaults"] = new { Folders = new[] { "INBOX", "Sent", "Drafts", "Trash", "Junk", "Archives" } },
             ["MailRules"] = new { SentCopyGraceSeconds = 60, SentCopyDeduplicationMinutes = 15 },
+            ["ConfigurationCache"] = new
+            {
+                Enabled = true,
+                SizeLimitBytes = 4 * 1024 * 1024,
+                MaximumEntryBytes = 1024 * 1024,
+                VersionPollSeconds = 3,
+                AbsoluteRefreshSeconds = 60,
+                MaximumConcurrentLoads = 2,
+                RuleFallbackBatchSize = 64,
+                StatusHeartbeatSeconds = 30,
+                ProcessStaleSeconds = 90,
+                ProcessRetentionHours = 24
+            },
             ["Forwarding"] = new
             {
                 SrsSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)),
@@ -538,7 +615,6 @@ internal static class MailServerCli
             {
                 HostName = "mail.localhost",
                 CommandTimeoutSeconds = 300,
-                MaximumConnections = 200,
                 MaximumRecipients = 100,
                 MaximumMessageBytes = 52_428_800,
                 Endpoints = new object[]
@@ -552,7 +628,6 @@ internal static class MailServerCli
             {
                 HostName = "mail.localhost",
                 CommandTimeoutSeconds = 1800,
-                MaximumConnections = 200,
                 MaximumAppendBytes = 52_428_800,
                 IdlePollSeconds = 15,
                 Endpoints = new object[]
@@ -606,7 +681,6 @@ internal static class MailServerCli
     private static string DefaultConnection(DatabaseProvider provider) => provider switch
     {
         DatabaseProvider.Sqlite => "Data Source=data/mailserver.db",
-        DatabaseProvider.PostgreSql => "Host=localhost;Port=5432;Database=mailserver;Username=mailserver;Password=mailserver",
         DatabaseProvider.MySql => "Server=localhost;Port=3306;Database=mailserver;User=mailserver;Password=mailserver",
         _ => throw new ArgumentOutOfRangeException(nameof(provider))
     };
@@ -665,7 +739,7 @@ internal static class MailServerCli
             MailServer portable CLI
 
               mailserver --version
-              mailserver init [--provider Sqlite|PostgreSql|MySql] [--config path]
+              mailserver init [--provider Sqlite|MySql] [--config path]
               mailserver doctor [--config path] [--domain example.com] [--selector dkim-selector]
               mailserver config validate
               mailserver db status|update
@@ -673,6 +747,9 @@ internal static class MailServerCli
               mailserver domain add <domain>
               mailserver account create|password|enable|disable <address> [--password <value>]
               mailserver run all|api|smtp|imap|worker
+              mailserver relay pair --host ROOT --port 18444 --id ID --fingerprint SHA256 [--config relay.json]
+              mailserver relay run [--port 18443] [--smtp-port 25] [--config relay.json]
+              mailserver relay reset [--config relay.json]
 
             默认配置文件是 ./mailserver.json，可用 --config 或 MAILSERVER_CONFIG 覆盖。
             """);

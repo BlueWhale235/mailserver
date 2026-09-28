@@ -143,7 +143,10 @@ public sealed record InboundEnvelope(
     string? AuthenticatedUser,
     string RemoteAddress,
     string HeloName,
-    Guid? AuthenticatedAccountId = null);
+    Guid? AuthenticatedAccountId = null)
+{
+    public string? SourceType { get; init; }
+}
 
 /// <summary>
 /// 入站邮件被接受后的结果，包含原始内容键以及本地/外发分发数量。
@@ -175,6 +178,22 @@ public sealed record DeliveryResult(
     public static DeliveryResult Temporary(string response, string? host = null, DeliveryDiagnostic? diagnostic = null) => new(false, false, response, host, diagnostic);
     public static DeliveryResult Permanent(string response, string? host = null, DeliveryDiagnostic? diagnostic = null) => new(false, true, response, host, diagnostic);
 }
+
+public sealed record DeliveryLease(
+    DeliveryJob Job,
+    string Owner,
+    int Attempt,
+    DateTimeOffset LeaseUntil)
+{
+    public Guid Id => Job.Id;
+    public Guid MessageId => Job.MessageId;
+    public DeliveryStatus Status => Job.Status;
+}
+
+public sealed record DeliveryCompletion(
+    bool Applied,
+    DeliveryStatus? Status,
+    bool FinalFailure);
 
 /// <summary>
 /// 邮箱摘要，字段含义遵循 IMAP 计数、UIDVALIDITY、UIDNEXT 和 MODSEQ 语义。
@@ -345,8 +364,9 @@ public interface IInboundMessageService
 /// </summary>
 public interface IDeliveryQueue
 {
-    Task<IReadOnlyList<DeliveryJob>> LeaseAsync(string owner, int count, TimeSpan duration, CancellationToken cancellationToken);
-    Task CompleteAsync(Guid jobId, DeliveryResult result, CancellationToken cancellationToken);
+    Task<IReadOnlyList<DeliveryLease>> LeaseAsync(string owner, int count, TimeSpan duration, CancellationToken cancellationToken);
+    Task<bool> RenewAsync(DeliveryLease lease, TimeSpan duration, CancellationToken cancellationToken);
+    Task<DeliveryCompletion> CompleteAsync(DeliveryLease lease, DeliveryResult result, CancellationToken cancellationToken);
     Task RetryNowAsync(Guid jobId, CancellationToken cancellationToken, int? expectedAttempts = null);
     Task DeleteAsync(Guid jobId, CancellationToken cancellationToken);
 }
@@ -374,6 +394,8 @@ public interface IMailboxService
     Task UnsubscribeAsync(Guid accountId, string mailboxName, CancellationToken cancellationToken);
     Task<IReadOnlyList<MailboxSummary>> ListSubscribedAsync(Guid accountId, CancellationToken cancellationToken);
     Task<IReadOnlyList<MailboxItem>> FetchAsync(Guid mailboxId, string sequenceSet, bool useUid, CancellationToken cancellationToken);
+    Task<IMailboxSelectionSnapshot> CreateFetchSnapshotAsync(Guid mailboxId, string sequenceSet,
+        bool useUid, CancellationToken cancellationToken);
     Task<IReadOnlyList<long>> SearchAsync(Guid mailboxId, string criteria, bool useUid, CancellationToken cancellationToken);
     Task StoreFlagsAsync(Guid mailboxId, string sequenceSet, bool useUid, string operation, IReadOnlyCollection<string> flags, CancellationToken cancellationToken);
     Task MarkSeenAsync(Guid mailboxId, IReadOnlyCollection<Guid> mailboxMessageIds, CancellationToken cancellationToken);
@@ -381,4 +403,10 @@ public interface IMailboxService
     Task<CopyMoveResult> CopyAsync(Guid mailboxId, string sequenceSet, bool useUid, string destination, bool move, CancellationToken cancellationToken);
     Task<AppendResult> AppendAsync(Guid accountId, string mailboxName, Stream content, IReadOnlyCollection<string> flags, DateTimeOffset? internalDate, CancellationToken cancellationToken);
     Task<Stream> OpenMessageAsync(Guid mailboxMessageId, CancellationToken cancellationToken);
+}
+
+public interface IMailboxSelectionSnapshot : IAsyncDisposable
+{
+    long Count { get; }
+    IAsyncEnumerable<MailboxItem> ReadAsync(CancellationToken cancellationToken);
 }

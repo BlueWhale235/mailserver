@@ -80,18 +80,22 @@ public sealed class SmtpServerService(
     ILogger<SmtpServerService> logger,
     IpFirewallService? firewall = null,
     IOptions<SmtpAbuseOptions>? abuseOptions = null,
-    SystemSettingsService? systemSettings = null) : BackgroundService
+    SystemSettingsService? systemSettings = null,
+    ResourceRuntime? resources = null,
+    ConnectionProtection? protection = null,
+    RelayRootService? relay = null) : BackgroundService
 {
     private readonly SmtpServerOptions _options = options.Value;
     private readonly List<TcpListener> _listeners = [];
     private readonly List<Task> _acceptLoops = [];
-    private SemaphoreSlim _connectionLimit = null!;
+    private AdjustableConcurrencyLimit _connectionLimit = null!;
     private readonly SmtpAuthFailureLimiter _authFailures = new(abuseOptions?.Value ?? new SmtpAbuseOptions());
     private volatile bool _stopping;
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _connectionLimit = new SemaphoreSlim(_options.MaximumConnections);
+        _connectionLimit = resources?.Smtp ?? new AdjustableConcurrencyLimit(_options.MaximumConnections);
+        if (relay is not null) relay.InboundHandler = HandleTunneledAsync;
         foreach (var endpoint in _options.Endpoints)
         {
             if (!IPAddress.TryParse(endpoint.Address, out var bindAddress))
@@ -110,12 +114,15 @@ public sealed class SmtpServerService(
                 endpoint.RequireAuthentication);
         }
 
+        resources?.SetServiceState("smtp", _listeners.Count > 0 ? "listening" : "stopped");
+
         return Task.WhenAll(_acceptLoops);
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _stopping = true;
+        resources?.SetServiceState("smtp", "stopped");
         foreach (var listener in _listeners)
         {
             listener.Stop();
@@ -145,55 +152,136 @@ public sealed class SmtpServerService(
                 break;
             }
 
-            // 连接级防火墙在欢迎语之前执行，避免被拒绝来源确认服务器能力。
-            if (firewall is not null
-                && client.Client.RemoteEndPoint is IPEndPoint remoteEndPoint
-                && await firewall.IsBlockedAsync(remoteEndPoint.Address, cancellationToken))
+            var peer = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            IDisposable? sourcePermit = null;
+            if (protection is not null && peer is not null)
             {
-                logger.LogWarning(
-                    "SMTP connection from {RemoteAddress} was closed by firewall before banner.",
-                    remoteEndPoint.Address);
+                var group = endpoint.RequireAuthentication
+                    ? ProtectedConnectionGroup.SmtpSubmission : ProtectedConnectionGroup.SmtpInbound;
+                var banned = endpoint.RequireAuthentication
+                    && protection.IsAuthBlocked(ProtectedLoginProtocol.Smtp, peer, DateTimeOffset.UtcNow);
+                if (banned || !protection.TryAcquire(group, peer, DateTimeOffset.UtcNow, out sourcePermit))
+                {
+                    await RejectBusyAsync(client, endpoint, cancellationToken, banned);
+                    continue;
+                }
+            }
+            // 连接级防火墙在欢迎语之前执行，避免被拒绝来源确认服务器能力。
+            try
+            {
+                if (firewall is not null
+                    && client.Client.RemoteEndPoint is IPEndPoint remoteEndPoint
+                    && await firewall.IsBlockedAsync(remoteEndPoint.Address, cancellationToken))
+                {
+                    logger.LogWarning(
+                        "SMTP connection from {RemoteAddress} was closed by firewall before banner.",
+                        remoteEndPoint.Address);
+                    client.Dispose();
+                    sourcePermit?.Dispose();
+                    continue;
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "SMTP firewall evaluation failed; closing only the current connection.");
                 client.Dispose();
+                sourcePermit?.Dispose();
                 continue;
             }
 
             // 这里用信号量做进程级连接上限；每个会话独立运行，结束时释放名额。
-            await _connectionLimit.WaitAsync(cancellationToken);
-            _ = HandleClientAsync(client, endpoint, cancellationToken).ContinueWith(
-                _ => _connectionLimit.Release(),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
+            var permit = _connectionLimit.TryAcquire();
+            if (permit is null)
+            {
+                sourcePermit?.Dispose();
+                await RejectBusyAsync(client, endpoint, cancellationToken);
+                continue;
+            }
+            _ = HandleLimitedAsync(client, endpoint, permit, sourcePermit, cancellationToken);
         }
+    }
+
+    private static async Task RejectBusyAsync(TcpClient client, SmtpEndpointOptions endpoint, CancellationToken token, bool banned = false)
+    {
+        using (client)
+        {
+            if (endpoint.EffectiveSecurity == ConnectionSecurity.ImplicitTls) return;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                var reply = banned ? "421 4.7.0 Too many authentication failures\r\n"
+                    : "421 4.3.2 Server busy; retry later.\r\n";
+                await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(reply), timeout.Token);
+            }
+            catch (Exception error) when (error is IOException or SocketException or OperationCanceledException) { }
+        }
+    }
+
+    private async Task HandleLimitedAsync(TcpClient client, SmtpEndpointOptions endpoint, IDisposable permit, IDisposable? sourcePermit, CancellationToken token)
+    {
+        using (permit) using (sourcePermit) await HandleClientAsync(client, endpoint, token);
+    }
+
+    private async Task HandleTunneledAsync(RelayOpen request, Stream stream, CancellationToken token)
+    {
+        if (request.Kind != "inbound" || request.RemoteAddress is null ||
+            !IPAddress.TryParse(request.RemoteAddress, out var peer)) return;
+        if (firewall is not null && await firewall.IsBlockedAsync(peer, token)) return;
+        IDisposable? sourcePermit = null;
+        if (protection is not null && !protection.TryAcquire(
+                ProtectedConnectionGroup.SmtpInbound, peer, DateTimeOffset.UtcNow, out sourcePermit)) return;
+        var permit = _connectionLimit.TryAcquire();
+        if (permit is null)
+        {
+            sourcePermit?.Dispose();
+            await stream.WriteAsync("421 4.3.2 Server busy; retry later\r\n"u8.ToArray(), token);
+            return;
+        }
+        var endpoint = _options.Endpoints.FirstOrDefault(x => x.Port == 25 && !x.RequireAuthentication)
+            ?? new SmtpEndpointOptions { Port = 25, Security = ConnectionSecurity.StartTls };
+        using (permit) using (sourcePermit)
+            await HandleStreamClientAsync(null, endpoint, token, stream, $"{peer}:{request.RemotePort}");
     }
 
     private async Task HandleClientAsync(
         TcpClient client,
         SmtpEndpointOptions endpoint,
-        CancellationToken serverCancellationToken)
+        CancellationToken serverCancellationToken) =>
+        await HandleStreamClientAsync(client, endpoint, serverCancellationToken);
+
+    private async Task HandleStreamClientAsync(
+        TcpClient? client,
+        SmtpEndpointOptions endpoint,
+        CancellationToken serverCancellationToken,
+        Stream? tunneledStream = null,
+        string? tunneledRemote = null)
     {
-        var remote = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
+        var remote = tunneledRemote ?? client?.Client.RemoteEndPoint?.ToString() ?? "unknown";
         var endpointName = $"{endpoint.Address}:{endpoint.Port}";
         using (client)
         {
+            using var preAuthentication = CancellationTokenSource.CreateLinkedTokenSource(serverCancellationToken);
+            if (endpoint.RequireAuthentication)
+                preAuthentication.CancelAfter(TimeSpan.FromSeconds(protection?.Settings.PreAuthenticationSeconds ?? 120));
             try
             {
-                client.NoDelay = true;
+                if (client is not null) client.NoDelay = true;
                 logger.LogInformation(
                     "SMTP connection accepted from {Remote} on {Endpoint}.",
                     remote,
                     endpointName);
-                Stream stream = client.GetStream();
+                Stream stream = tunneledStream ?? client!.GetStream();
                 var isTls = false;
                 if (endpoint.EffectiveSecurity == ConnectionSecurity.ImplicitTls)
                 {
-                    stream = await UpgradeTlsAsync(stream, serverCancellationToken);
+                    stream = await UpgradeTlsBoundedAsync(stream, preAuthentication.Token);
                     isTls = true;
                 }
 
                 var smtpSettings = systemSettings is null
                     ? new SmtpSettingsView(_options.CommandTimeoutSeconds)
-                    : await systemSettings.GetSmtpSettingsAsync(serverCancellationToken);
+                    : await systemSettings.GetSmtpSettingsAsync(serverCancellationToken, useCache: true);
                 await using var connection = new SmtpConnection(
                     stream,
                     TimeSpan.FromSeconds(smtpSettings.CommandTimeoutSeconds),
@@ -227,7 +315,9 @@ public sealed class SmtpServerService(
 
                 while (!serverCancellationToken.IsCancellationRequested)
                 {
-                    var line = await connection.ReadLineAsync(serverCancellationToken);
+                    var readToken = endpoint.RequireAuthentication && state.AuthenticatedAccountId is null
+                        ? preAuthentication.Token : serverCancellationToken;
+                    var line = await connection.ReadLineAsync(readToken);
                     if (line is null) break;
                     if (line.Length == 0)
                     {
@@ -316,7 +406,7 @@ public sealed class SmtpServerService(
                             }
 
                             await connection.ReplyAsync("220 2.0.0 Ready to start TLS", serverCancellationToken);
-                            stream = await UpgradeTlsAsync(connection.Detach(), serverCancellationToken);
+                            stream = await UpgradeTlsBoundedAsync(connection.Detach(), preAuthentication.Token);
                             connection.Attach(stream);
                             isTls = true;
                             // RFC 要求 STARTTLS 后丢弃之前的 EHLO/MAIL 状态，客户端必须重新 EHLO。
@@ -369,24 +459,37 @@ public sealed class SmtpServerService(
                                 await connection.ReplyAsync("503 5.5.1 AUTH not permitted during a mail transaction", serverCancellationToken);
                                 break;
                             }
-                            if (_authFailures.IsBlocked(remote, DateTimeOffset.UtcNow))
+                            var authPeer = IpFirewallRules.TryParseRemoteAddress(remote);
+                            if ((protection is not null && authPeer is not null
+                                    && protection.IsAuthBlocked(ProtectedLoginProtocol.Smtp, authPeer, DateTimeOffset.UtcNow))
+                                || (protection is null && _authFailures.IsBlocked(remote, DateTimeOffset.UtcNow)))
                             {
                                 // 连续认证失败直接关闭会话，减少密码爆破时的资源占用。
                                 await connection.ReplyAsync("421 4.7.0 Too many authentication failures", serverCancellationToken);
                                 return;
                             }
 
-                            var authenticated = await AuthenticateAsync(
-                                connection, state, arguments, remote, endpoint, isTls, serverCancellationToken);
-                            if (authenticated)
+                            state.CredentialRejected = false;
+                            var blockedAfterAttempt = false;
+                            bool authenticated;
+                            try
                             {
-                                _authFailures.Clear(remote);
+                                authenticated = await AuthenticateAsync(
+                                    connection, state, arguments, remote, endpoint, isTls, preAuthentication.Token);
                             }
-                            else if (_authFailures.RecordFailure(remote, DateTimeOffset.UtcNow))
+                            finally
+                            {
+                                if (state.CredentialRejected)
+                                    blockedAfterAttempt = protection is not null && authPeer is not null
+                                        ? protection.RecordAuthFailure(ProtectedLoginProtocol.Smtp, authPeer, DateTimeOffset.UtcNow)
+                                        : _authFailures.RecordFailure(remote, DateTimeOffset.UtcNow);
+                            }
+                            if (!authenticated && blockedAfterAttempt)
                             {
                                 await connection.ReplyAsync("421 4.7.0 Too many authentication failures", serverCancellationToken);
                                 return;
                             }
+                            if (authenticated && protection is null) _authFailures.Clear(remote);
                             break;
                         case "MAIL":
                             await HandleMailFromAsync(
@@ -446,22 +549,6 @@ public sealed class SmtpServerService(
                                     }
                                 }
                             }
-                            var recipientResult = state.TryAddRecipient(recipient, _options.MaximumRecipients);
-                            if (recipientResult == RecipientAddResult.Duplicate)
-                            {
-                                await connection.ReplyAsync("250 2.1.5 Recipient OK", serverCancellationToken);
-                                break;
-                            }
-                            if (recipientResult == RecipientAddResult.LimitExceeded)
-                            {
-                                logger.LogInformation(
-                                    "SMTP RCPT TO from {Remote} was rejected because recipient limit {Limit} was reached.",
-                                    remote,
-                                    _options.MaximumRecipients);
-                                await connection.ReplyAsync("452 4.5.3 Too many recipients", serverCancellationToken);
-                                break;
-                            }
-
                             using (var scope = scopeFactory.CreateScope())
                             {
                                 var inbound = scope.ServiceProvider.GetRequiredService<IInboundMessageService>();
@@ -477,6 +564,22 @@ public sealed class SmtpServerService(
                                     await connection.ReplyAsync("550 5.7.1 Relaying denied", serverCancellationToken);
                                     break;
                                 }
+                            }
+
+                            var recipientResult = state.TryAddRecipient(recipient, _options.MaximumRecipients);
+                            if (recipientResult == RecipientAddResult.Duplicate)
+                            {
+                                await connection.ReplyAsync("250 2.1.5 Recipient OK", serverCancellationToken);
+                                break;
+                            }
+                            if (recipientResult == RecipientAddResult.LimitExceeded)
+                            {
+                                logger.LogInformation(
+                                    "SMTP RCPT TO from {Remote} was rejected because recipient limit {Limit} was reached.",
+                                    remote,
+                                    _options.MaximumRecipients);
+                                await connection.ReplyAsync("452 4.5.3 Too many recipients", serverCancellationToken);
+                                break;
                             }
 
                             logger.LogInformation(
@@ -525,6 +628,7 @@ public sealed class SmtpServerService(
                             await using (data)
                             using (var scope = scopeFactory.CreateScope())
                             {
+                                using var ruleEvaluation = MailRuleService.BeginEvaluationScope();
                                 if (!await ValidateAuthenticatedMessageHeadersAsync(
                                         connection,
                                         data,
@@ -640,6 +744,37 @@ public sealed class SmtpServerService(
                                         data,
                                         serverCancellationToken);
                                 }
+                                catch (Exception exception) when (exception is MailboxQuotaExceededException or DomainQuotaExceededException)
+                                {
+                                    var sender = state.Sender;
+                                    var authenticatedAccountId = state.AuthenticatedAccountId;
+                                    var recipients = state.Recipients.ToArray();
+                                    var quotaRecipient = exception is MailboxQuotaExceededException mailboxQuota
+                                        ? mailboxQuota.Address : ((DomainQuotaExceededException)exception).Address;
+                                    var quotaType = exception is MailboxQuotaExceededException ? "mailbox" : "domain";
+                                    var response = exception is MailboxQuotaExceededException
+                                        ? "552 5.2.2 Mailbox full; please contact the recipient manually"
+                                        : "552 5.2.2 Mailbox storage quota exceeded; please contact the recipient manually";
+                                    logger.LogInformation("SMTP DATA from {Remote} rejected: {QuotaType} quota exceeded for {Recipient}.",
+                                        remote, quotaType, quotaRecipient);
+                                    await connection.ReplyAsync(response, serverCancellationToken);
+                                    state.ResetTransaction();
+                                    if (authenticatedAccountId is not null && !string.IsNullOrWhiteSpace(sender))
+                                    {
+                                        var notifications = scope.ServiceProvider.GetRequiredService<DeliveryNotificationService>();
+                                        await notifications.CreateAsync(sender, string.Join(", ", recipients),
+                                            $"{response}. 超限目标：{quotaRecipient}；本次邮件事务的所有收件人均未投递成功。",
+                                            "未入队", 1, DeliveryNotificationKind.QuotaExceeded, serverCancellationToken);
+                                    }
+                                    break;
+                                }
+                                catch (Exception exception) when (DatabaseFailurePolicy.IsConcurrencyConflict(exception))
+                                {
+                                    logger.LogInformation(exception, "SMTP DATA from {Remote} deferred because storage has a concurrency conflict.", remote);
+                                    await connection.ReplyAsync("451 4.3.0 Temporary storage concurrency conflict", serverCancellationToken);
+                                    state.ResetTransaction();
+                                    break;
+                                }
                                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                                 {
                                     logger.LogError(
@@ -687,6 +822,10 @@ public sealed class SmtpServerService(
             catch (TimeoutException)
             {
                 logger.LogInformation("SMTP client {Remote} timed out.", remote);
+            }
+            catch (OperationCanceledException) when (!serverCancellationToken.IsCancellationRequested)
+            {
+                logger.LogInformation("SMTP client {Remote} exceeded the authentication or TLS deadline.", remote);
             }
             catch (InvalidDataException exception)
             {
@@ -868,6 +1007,7 @@ public sealed class SmtpServerService(
         {
             Rewind(data);
             message = await MimeMessage.LoadAsync(data, cancellationToken);
+            MailRuleService.RememberParsedMessage(data, message);
         }
         catch (Exception exception) when (exception is FormatException or IOException or InvalidOperationException)
         {
@@ -945,7 +1085,17 @@ public sealed class SmtpServerService(
                 state.Recipients,
                 data.CanSeek ? data.Length : 0,
                 DateTimeOffset.UtcNow);
-            var rejection = await ruleService.EvaluateOutgoingRejectionAsync(accountId, facts, cancellationToken);
+            MailRuleRejection? rejection;
+            try
+            {
+                rejection = await ruleService.EvaluateOutgoingRejectionAsync(accountId, facts, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "Outgoing rule evaluation failed for SMTP DATA from {Remote}.", remote);
+                await connection.ReplyAsync("451 4.3.0 Mail policy is temporarily unavailable", cancellationToken);
+                return false;
+            }
             if (rejection is not null)
             {
                 logger.LogInformation(
@@ -1103,6 +1253,7 @@ public sealed class SmtpServerService(
             cancellationToken);
         if (result.Status != AuthenticationStatus.Success || string.IsNullOrWhiteSpace(result.Identity))
         {
+            state.CredentialRejected = result.Status == AuthenticationStatus.Failure;
             await connection.ReplyAsync(
                 result.Status == AuthenticationStatus.NotHandled
                     ? "504 5.5.4 Authentication mechanism is not available"
@@ -1114,6 +1265,7 @@ public sealed class SmtpServerService(
         var accountId = await authenticator.ResolveMailboxIdentityAsync(result.Identity, cancellationToken);
         if (accountId is null)
         {
+            state.CredentialRejected = true;
             await connection.ReplyAsync("535 5.7.8 Authentication identity is not an active mailbox", cancellationToken);
             return false;
         }
@@ -1203,6 +1355,7 @@ public sealed class SmtpServerService(
         var accountId = await authenticator.AuthenticateMailboxAsync(userName, password, cancellationToken);
         if (accountId is null)
         {
+            state.CredentialRejected = true;
             logger.LogInformation(
                 "SMTP authentication failed for {UserName} from {Remote}.",
                 userName,
@@ -1306,6 +1459,13 @@ public sealed class SmtpServerService(
         {
             await connection.ReplyAsync(line, cancellationToken);
         }
+    }
+
+    private async Task<Stream> UpgradeTlsBoundedAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(protection?.Settings.TlsHandshakeSeconds ?? 10));
+        return await UpgradeTlsAsync(stream, timeout.Token);
     }
 
     private async Task<Stream> UpgradeTlsAsync(Stream stream, CancellationToken cancellationToken)
@@ -1442,6 +1602,7 @@ internal sealed class SmtpAuthFailureLimiter(SmtpAbuseOptions options)
 
 internal sealed class SmtpSessionState
 {
+    public bool CredentialRejected { get; set; }
     public string? HeloName { get; set; }
     public bool Extended { get; set; }
     public Guid? AuthenticatedAccountId { get; set; }

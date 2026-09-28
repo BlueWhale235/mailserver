@@ -287,7 +287,8 @@ public sealed class AdminApplicationService(
     SystemSettingsService systemSettings,
     IMessageContentStore contentStore,
     DomainCertificateProvider certificateProvider,
-    PermissionService permissions)
+    PermissionService permissions,
+    ConfigurationSnapshotCache? configurationCache = null)
 {
     public async Task<AdminUser?> AuthenticateAsync(
         string userName,
@@ -436,6 +437,7 @@ public sealed class AdminApplicationService(
     {
         var normalized = IpFirewallRules.NormalizeCidr(cidr);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         if (await db.FirewallRules.AnyAsync(x => x.Cidr == normalized, cancellationToken))
             throw new InvalidOperationException("Firewall rule already exists.");
         var now = DateTimeOffset.UtcNow;
@@ -448,7 +450,10 @@ public sealed class AdminApplicationService(
         };
         db.FirewallRules.Add(rule);
         AddAudit(db, actor, "firewall.create", $"firewall:{rule.Id}", normalized, requestId);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Firewall, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        configurationCache?.ObserveCommittedVersion(ConfigurationScopes.Firewall, version);
         return new FirewallRuleView(rule.Id, rule.Cidr, rule.Note, rule.IsEnabled, rule.CreatedAt, rule.UpdatedAt);
     }
 
@@ -461,13 +466,17 @@ public sealed class AdminApplicationService(
         string? requestId = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         var rule = await db.FirewallRules.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException("Firewall rule not found.");
         rule.IsEnabled = isEnabled;
         rule.Note = NullIfWhiteSpace(note);
         rule.UpdatedAt = DateTimeOffset.UtcNow;
         AddAudit(db, actor, "firewall.update", $"firewall:{rule.Id}", $"{rule.Cidr}; enabled={isEnabled}", requestId);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Firewall, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        configurationCache?.ObserveCommittedVersion(ConfigurationScopes.Firewall, version);
         return new FirewallRuleView(rule.Id, rule.Cidr, rule.Note, rule.IsEnabled, rule.CreatedAt, rule.UpdatedAt);
     }
 
@@ -478,11 +487,15 @@ public sealed class AdminApplicationService(
         string? requestId = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         var rule = await db.FirewallRules.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
             ?? throw new KeyNotFoundException("Firewall rule not found.");
         db.FirewallRules.Remove(rule);
         AddAudit(db, actor, "firewall.delete", $"firewall:{rule.Id}", rule.Cidr, requestId);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Firewall, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        configurationCache?.ObserveCommittedVersion(ConfigurationScopes.Firewall, version);
     }
 
     public async Task<IReadOnlyList<MailDomain>> GetDomainsAsync(CancellationToken cancellationToken)
@@ -670,6 +683,7 @@ public sealed class AdminApplicationService(
         }
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         certificateProvider.Invalidate();
     }
 
@@ -729,6 +743,7 @@ public sealed class AdminApplicationService(
         }
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         foreach (var path in managedFiles.Distinct(StringComparer.OrdinalIgnoreCase))
             SecurityAssetFiles.DeleteManagedFile(securityRoot, path);
         certificateProvider.Invalidate();
@@ -1048,6 +1063,7 @@ public sealed class AdminApplicationService(
             ?? throw new InvalidOperationException("Domain does not exist.");
         var result = await CreateAccountCoreAsync(db, domain, localPart, password, quotaBytes, actor, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         return result;
     }
 
@@ -1066,6 +1082,7 @@ public sealed class AdminApplicationService(
         var normalizedLocalPart = NormalizeLocalPartForDomain(localPart, domain.Name);
         var result = await CreateAccountCoreAsync(db, domain, normalizedLocalPart, password, quotaBytes, actor, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         return result;
     }
 
@@ -1132,6 +1149,7 @@ public sealed class AdminApplicationService(
         AddAudit(db, actor, "account.soft-delete", $"account:{account.Id}", $"purgeAfter={purgeAfter:O}");
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
     }
 
     public async Task DisableDomainAccountsAsync(
@@ -1210,6 +1228,7 @@ public sealed class AdminApplicationService(
         AddAudit(db, actor, "account.batch-soft-delete", $"domain:{domainId}", $"count={accounts.Count};purgeAfter={purgeAfter:O}");
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
     }
 
     public async Task SetAccountPasswordAsync(
@@ -1358,6 +1377,7 @@ public sealed class AdminApplicationService(
             ?? throw new InvalidOperationException("Domain does not exist.");
         var result = await CreateAliasCoreAsync(db, domain, localPart, targetAccountId, mode, actor, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         return result;
     }
 
@@ -1384,6 +1404,7 @@ public sealed class AdminApplicationService(
         var localPart = NormalizeLocalPartForDomain(sourceLocalPart, domain.Name);
         var result = await CreateAliasCoreAsync(db, domain, localPart, targetAccountId, mode, actor, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         return result;
     }
 
@@ -1448,6 +1469,7 @@ public sealed class AdminApplicationService(
             AddAudit(db, actor, "alias.update", $"alias:{alias.Id}", $"{normalizedLocalPart}:Disabled");
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            await db.NotifyRoutingCommittedAsync(cancellationToken);
             return ToAliasView(alias, null);
         }
         var target = await db.Accounts.Include(x => x.Domain)
@@ -1465,6 +1487,7 @@ public sealed class AdminApplicationService(
         AddAudit(db, actor, "alias.update", $"alias:{alias.Id}", $"{normalizedLocalPart}:{requestedMode}->{alias.DestinationAddress}");
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        await db.NotifyRoutingCommittedAsync(cancellationToken);
         return ToAliasView(alias, target);
     }
 

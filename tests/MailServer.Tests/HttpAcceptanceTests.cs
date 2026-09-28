@@ -20,6 +20,194 @@ namespace MailServer.Tests;
 public sealed class HttpAcceptanceTests
 {
     [Fact]
+    public async Task OperationsMailSeparatesMetadataAndContentPermissionsAndAuditsContentAccess()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        var descriptor = await host.ContentStore.SaveAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(
+            "Message-ID: <case@example.test>\r\nFrom: Claim <claim@example.test>\r\nSubject: Case\r\n\r\nbody")), CancellationToken.None);
+        var id = Guid.NewGuid();
+        await using (var db = await host.Factory.CreateDbContextAsync())
+        {
+            db.Messages.Add(new StoredMessage { Id = id, ContentKey = descriptor.Key, Size = descriptor.Size,
+                EnvelopeFrom = "real@example.test", InternetMessageId = "case@example.test",
+                InternetMessageIdHash = MessageIdLookup.Hash("case@example.test") });
+            await db.SaveChangesAsync();
+        }
+        var path = $"/api/v1/operations/messages/{id}";
+        using (var anonymous = await host.Anonymous.GetAsync(path))
+            Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        await host.JsonAsync(HttpMethod.Post, "/api/v1/admins", new { userName = "mail-reader", password = AcceptanceHost.Password,
+            isEnabled = true, grants = new[] { new { permissionCode = "operations.mail.read", resourceType = "", resourceKey = "" } } }, 201);
+        await host.JsonAsync(HttpMethod.Post, "/api/v1/admins", new { userName = "content-only", password = AcceptanceHost.Password,
+            isEnabled = true, grants = new[] { new { permissionCode = "operations.mail.content.read", resourceType = "", resourceKey = "" } } }, 201);
+        using var reader = await host.LoginAsync("mail-reader");
+        using (var detail = await reader.GetAsync(path)) Assert.Equal(HttpStatusCode.OK, detail.StatusCode);
+        using (var preview = await reader.GetAsync(path + "/content")) Assert.Equal(HttpStatusCode.Forbidden, preview.StatusCode);
+        using var contentOnly = await host.LoginAsync("content-only");
+        using (var preview = await contentOnly.GetAsync(path + "/content")) Assert.Equal(HttpStatusCode.Forbidden, preview.StatusCode);
+        var rendered = await host.JsonAsync(HttpMethod.Get, path + "/content");
+        Assert.Equal("Case", rendered.GetProperty("subject").GetString());
+        using (var raw = await host.Admin.GetAsync(path + "/raw"))
+        {
+            Assert.Equal(HttpStatusCode.OK, raw.StatusCode);
+            Assert.Contains("body", await raw.Content.ReadAsStringAsync());
+        }
+        await using var check = await host.Factory.CreateDbContextAsync();
+        Assert.Equal(2, await check.AuditRecords.CountAsync(x => x.RelatedId == id.ToString()
+            && (x.Action == "operations.mail.preview" || x.Action == "operations.mail.download")));
+    }
+
+    [Fact]
+    public async Task ConnectionProtectionCanBeSavedAndRequiresFirewallManagement()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        const string path = "/api/v1/security/connection-protection";
+        var current = await host.JsonAsync(HttpMethod.Get, path);
+        Assert.Equal(4096, current.GetProperty("maximumTrackedSources").GetInt32());
+        var changed = ConnectionProtectionSettings.Default with
+        {
+            ImapLogin = new LoginProtection(10, 3, 20),
+            MaximumTrackedSources = 512
+        };
+        await host.JsonAsync(HttpMethod.Put, path, changed);
+        var saved = await host.JsonAsync(HttpMethod.Get, path);
+        Assert.Equal(3, saved.GetProperty("imapLogin").GetProperty("maximumFailures").GetInt32());
+        Assert.Equal(512, saved.GetProperty("maximumTrackedSources").GetInt32());
+        Assert.Empty((await host.JsonAsync(HttpMethod.Get, path + "/status"))
+            .GetProperty("processes").EnumerateArray());
+        await host.JsonAsync(HttpMethod.Put, path, changed with { MaximumTrackedSources = 0 }, 400);
+        using var anonymous = await host.Anonymous.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        await host.JsonAsync(HttpMethod.Post, "/api/v1/admins", new { userName = "firewall-reader", password = AcceptanceHost.Password,
+            isEnabled = true, grants = new[] { new { permissionCode = "firewall.read", resourceType = "", resourceKey = "" } } }, 201);
+        using var reader = await host.LoginAsync("firewall-reader");
+        using var allowed = await reader.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        using var denied = await reader.PutAsJsonAsync(path, changed);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        await using var db = await host.Factory.CreateDbContextAsync();
+        Assert.True(await db.SystemSettings.AnyAsync(x => x.Key == ConnectionProtectionSettingsService.Key));
+        Assert.True(await db.AuditRecords.AnyAsync(x => x.Action == "security.connection-protection.update"));
+    }
+
+    [Fact]
+    public async Task ConnectionProtectionSettingsReachTheMailHost()
+    {
+        await using var host = await AcceptanceHost.StartAsync(runAll: true);
+        const string path = "/api/v1/security/connection-protection";
+        await host.JsonAsync(HttpMethod.Put, path, ConnectionProtectionSettings.Default with
+        {
+            ImapLogin = new LoginProtection(15, 3, 30)
+        });
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            var status = await host.JsonAsync(HttpMethod.Get, path + "/status");
+            if (status.GetProperty("processes").EnumerateArray().Any(x =>
+                    x.GetProperty("state").GetString() == "applied")) return;
+            await Task.Delay(100);
+        }
+        Assert.Fail("Mail host did not report applying the updated connection protection settings.");
+    }
+
+    [Fact]
+    public async Task ResourceProfilesPropagateFromIndependentProcessToRunAll()
+    {
+        await using var host = await AcceptanceHost.StartAsync(runAll: true);
+        foreach (var profileId in new[] { "4gb", "512mb" })
+        {
+            // This service writes from the test process; the mail host has its own cache and monitor.
+            await host.SaveResourceProfileAsync(profileId);
+            var applied = false;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                var status = await host.JsonAsync(HttpMethod.Get, "/api/v1/settings/resources/status");
+                applied = status.GetProperty("processes").EnumerateArray().Any(x =>
+                    x.GetProperty("state").GetString() == "applied"
+                    && x.GetProperty("usage").GetProperty("profileId").GetString() == profileId);
+                if (applied)
+                {
+                    Assert.Equal(ResourceProfiles.Get(profileId).CacheBytes,
+                        status.GetProperty("totalCacheBudgetBytes").GetInt64());
+                    break;
+                }
+                await Task.Delay(100);
+            }
+            Assert.True(applied, $"Independent mail host did not apply {profileId}.");
+        }
+    }
+
+    [Fact]
+    public async Task ResourceSettingsAreValidatedPersistedAndPermissionProtected()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        const string path = "/api/v1/settings/resources";
+        var original = await host.JsonAsync(HttpMethod.Get, path);
+        Assert.Equal(6, original.GetProperty("profiles").GetArrayLength());
+        await host.JsonAsync(HttpMethod.Put, path, new { profileId = "invalid" }, 400);
+        await host.JsonAsync(HttpMethod.Put, path, new { profileId = "4gb" });
+        Assert.Equal("4gb", (await host.JsonAsync(HttpMethod.Get, path)).GetProperty("profileId").GetString());
+        var values = new ResourceValues(12 * 1024 * 1024, 1024 * 1024, 3, 20, 40, 4, 80, 3, 32);
+        var custom = await host.JsonAsync(HttpMethod.Put, path, new ResourceSelection("4gb", values));
+        Assert.Equal(3, custom.GetProperty("values").GetProperty("deliveryConcurrency").GetInt32());
+        Assert.Equal(12 * 1024 * 1024, (await host.JsonAsync(HttpMethod.Get, path)).GetProperty("values").GetProperty("cacheBytes").GetInt64());
+        await host.JsonAsync(HttpMethod.Put, path, new ResourceSelection("4gb", values with { EntryBytes = values.CacheBytes + 1 }), 400);
+        var apiReported = false;
+        var lastStatus = string.Empty;
+        for (var attempt = 0; attempt < 50; attempt++)
+        {
+            var status = await host.JsonAsync(HttpMethod.Get, path + "/status");
+            lastStatus = status.GetRawText();
+            apiReported = status.GetProperty("processes").EnumerateArray().Any(process =>
+                process.GetProperty("roles").EnumerateArray().Any(role => role.GetString() == "api")
+                && process.GetProperty("state").GetString() == "applied");
+            if (apiReported) break;
+            await Task.Delay(100);
+        }
+        Assert.True(apiReported, $"The standalone API did not report its process status: {lastStatus}");
+        using var anonymous = await host.Anonymous.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        await host.JsonAsync(HttpMethod.Post, "/api/v1/admins", new { userName = "resources-reader", password = AcceptanceHost.Password,
+            isEnabled = true, grants = new[] { new { permissionCode = "settings.read", resourceType = "", resourceKey = "" } } }, 201);
+        using var reader = await host.LoginAsync("resources-reader");
+        using var read = await reader.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+        using var forbidden = await reader.PutAsJsonAsync(path, new { profileId = "16gb" });
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        await using var db = await host.Factory.CreateDbContextAsync();
+        var savedSetting = JsonDocument.Parse((await db.SystemSettings.SingleAsync(x => x.Key == ResourceSettingsService.Key)).Value);
+        Assert.Equal("4gb", savedSetting.RootElement.GetProperty("profileId").GetString());
+        Assert.Equal(12 * 1024 * 1024, savedSetting.RootElement.GetProperty("values").GetProperty("cacheBytes").GetInt64());
+        Assert.True(await db.AuditRecords.AnyAsync(x => x.Action == "settings.resources.update"));
+    }
+
+    [Fact]
+    public async Task QuotaTemplateEndpointsPreserveLegacyUpdatesAndPreviewQuotaReason()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        const string path = "/api/v1/settings/message-templates";
+        var defaults = await host.JsonAsync(HttpMethod.Get, path + "/defaults");
+        Assert.Contains("手动联系收件人", defaults.GetProperty("quotaExceededBody").GetString());
+        var settings = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(defaults.GetRawText())!;
+        settings["quotaExceededSubject"] = JsonSerializer.SerializeToElement("自定义超限退信");
+        var saved = await host.JsonAsync(HttpMethod.Put, path, settings);
+        Assert.Equal("自定义超限退信", saved.GetProperty("quotaExceededSubject").GetString());
+        settings.Remove("quotaExceededSubject");
+        settings.Remove("quotaExceededBody");
+        settings["senderDisplayName"] = JsonSerializer.SerializeToElement("Legacy client");
+        var legacy = await host.JsonAsync(HttpMethod.Put, path, settings);
+        Assert.Equal("自定义超限退信", legacy.GetProperty("quotaExceededSubject").GetString());
+        Assert.Equal(defaults.GetProperty("quotaExceededBody").GetString(), legacy.GetProperty("quotaExceededBody").GetString());
+        var reloaded = await host.JsonAsync(HttpMethod.Get, path);
+        Assert.Equal("自定义超限退信", reloaded.GetProperty("quotaExceededSubject").GetString());
+        var preview = await host.JsonAsync(HttpMethod.Post, path + "/preview",
+            new { subject = "超限：{recipient}", body = "<p>{reason}</p>", templateKind = "quota" });
+        Assert.Contains("552 5.2.2", preview.GetProperty("renderedHtml").GetString());
+        Assert.Contains("手动联系收件人", preview.GetProperty("renderedHtml").GetString());
+        var oldPreview = await host.JsonAsync(HttpMethod.Post, path + "/preview", new { subject = "Failure", body = "<p>{reason}</p>" });
+        Assert.Contains("550 5.1.1", oldPreview.GetProperty("renderedHtml").GetString());
+    }
+
+    [Fact]
     public async Task DomainDnsSettingsCanBeSavedFromGetResponse()
     {
         await using var host = await AcceptanceHost.StartAsync();
@@ -541,6 +729,7 @@ public sealed class HttpAcceptanceTests
         public HttpClient Anonymous { get; }
         public HttpClient Admin { get; }
         public IDbContextFactory<MailDbContext> Factory => services.GetRequiredService<IDbContextFactory<MailDbContext>>();
+        public IMessageContentStore ContentStore => services.GetRequiredService<IMessageContentStore>();
 
         private AcceptanceHost(ServiceProvider services, Process process, Uri address)
         {
@@ -552,7 +741,10 @@ public sealed class HttpAcceptanceTests
             process.ErrorDataReceived += (_, args) => { if (args.Data is { } line) lock (logs) logs.Add(line); };
         }
 
-        public static async Task<AcceptanceHost> StartAsync()
+        public Task<ResourceSettingsView> SaveResourceProfileAsync(string id) =>
+            services.GetRequiredService<ResourceSettingsService>().SaveAsync(id, "independent-process", CancellationToken.None);
+
+        public static async Task<AcceptanceHost> StartAsync(bool runAll = false)
         {
             var root = Path.Combine(Path.GetTempPath(), "mailserver-http-acceptance-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
@@ -569,7 +761,11 @@ public sealed class HttpAcceptanceTests
                 ["AdminServer:BindAddress"] = "127.0.0.1", ["AdminServer:Http:Enabled"] = "true",
                 ["AdminServer:Http:Port"] = port.ToString(), ["AdminServer:Https:Enabled"] = "false",
                 ["Jwt:SigningKey"] = "acceptance-only-signing-key-" + Guid.NewGuid().ToString("N"),
-                ["RunAll:Enabled"] = "false", ["MailServerLogging:File:Enabled"] = "false",
+                ["RunAll:Enabled"] = runAll.ToString(), ["MailServerLogging:File:Enabled"] = "false",
+                ["Smtp:Endpoints:0:Address"] = "127.0.0.1", ["Smtp:Endpoints:0:Port"] = "0",
+                ["Smtp:Endpoints:0:Security"] = "Plain",
+                ["Imap:Endpoints:0:Address"] = "127.0.0.1", ["Imap:Endpoints:0:Port"] = "0",
+                ["Imap:Endpoints:0:Security"] = "Plain",
                 ["Logging:LogLevel:Default"] = "Warning"
             };
             var config = new ConfigurationBuilder().AddInMemoryCollection(values).Build();

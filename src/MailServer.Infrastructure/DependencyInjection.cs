@@ -16,7 +16,8 @@ public static class DependencyInjection
 {
     public static IServiceCollection AddMailServerInfrastructure(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        string role = "api")
     {
         var database = configuration.GetSection(DatabaseOptions.SectionName).Get<DatabaseOptions>() ?? new DatabaseOptions();
         var connectionString = configuration.GetConnectionString("MailDatabase")
@@ -28,6 +29,13 @@ public static class DependencyInjection
         services.Configure<DeliveryOptions>(configuration.GetSection(DeliveryOptions.SectionName));
         services.Configure<MailboxDefaultsOptions>(configuration.GetSection(MailboxDefaultsOptions.SectionName));
         services.Configure<MailRulesOptions>(configuration.GetSection(MailRulesOptions.SectionName));
+        services.Configure<ConfigurationCacheOptions>(configuration.GetSection(ConfigurationCacheOptions.SectionName));
+        var runtime = new ResourceRuntime(configuration.GetValue("RunAll:Enabled", false) ? "all" : role, configuration);
+        services.AddSingleton(runtime);
+        if (!runtime.UsesCache) services.PostConfigure<ConfigurationCacheOptions>(value => value.Enabled = false);
+        services.AddSingleton<ResourceSettingsService>();
+        services.AddSingleton<ConnectionProtectionSettingsService>();
+        services.AddSingleton<ConnectionProtection>();
         services.Configure<ForwardingOptions>(configuration.GetSection(ForwardingOptions.SectionName));
         services.Configure<PluginOptions>(configuration.GetSection(PluginOptions.SectionName));
         services.Configure<SecurityAssetsOptions>(configuration.GetSection(SecurityAssetsOptions.SectionName));
@@ -36,6 +44,7 @@ public static class DependencyInjection
         services.Configure<TransportSecurityOptions>(configuration.GetSection(TransportSecurityOptions.SectionName));
         services.Configure<MaintenanceOptions>(configuration.GetSection(MaintenanceOptions.SectionName));
         services.AddHttpContextAccessor();
+        services.AddSingleton<DeliveryNotificationService>();
         services.AddSingleton<AuditStampInterceptor>();
         services.AddPooledDbContextFactory<MailDbContext>((provider, options) =>
         {
@@ -55,9 +64,6 @@ public static class DependencyInjection
                     options.UseSqlite(connectionString, x => x.MigrationsAssembly(migrationsAssembly));
                     options.ConfigureWarnings(warnings =>
                         warnings.Ignore(RelationalEventId.NonTransactionalMigrationOperationWarning));
-                    break;
-                case DatabaseProvider.PostgreSql:
-                    options.UseNpgsql(connectionString, x => x.MigrationsAssembly(migrationsAssembly));
                     break;
                 case DatabaseProvider.MySql:
                     options.UseMySQL(connectionString, x => x.MigrationsAssembly(migrationsAssembly));
@@ -86,6 +92,17 @@ public static class DependencyInjection
         services.AddSingleton(new LookupClient(new LookupClientOptions { Timeout = TimeSpan.FromSeconds(5), Retries = 2 }));
         services.AddSingleton<DnsDiagnosticService>();
         services.AddSingleton<SystemSettingsService>();
+        services.AddSingleton<RelayIdentity>();
+        services.AddSingleton<RelaySettingsService>();
+        if (role is "api" or "smtp" or "worker")
+        {
+            services.AddSingleton(provider => new RelayRootService(
+                provider.GetRequiredService<RelaySettingsService>(),
+                provider.GetRequiredService<RelayIdentity>(),
+                provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RelayRootService>>(),
+                role == "api" && configuration.GetValue("RunAll:Enabled", false) ? "all" : role));
+            services.AddHostedService(provider => provider.GetRequiredService<RelayRootService>());
+        }
         services.AddSingleton<MailboxFolderManagementService>();
         services.AddSingleton<AuditLogService>();
         services.AddSingleton<PermissionService>();
@@ -93,6 +110,9 @@ public static class DependencyInjection
         services.AddSingleton<DomainCertificateService>();
         services.AddSingleton<DomainDnsService>();
         services.AddSingleton<MailRuleService>();
+        services.AddSingleton<ConfigurationSnapshotCache>();
+        services.AddSingleton<ConfigurationVersionService>();
+        if (runtime.UsesCache) services.AddHostedService<ConfigurationCacheMonitor>();
         services.AddSingleton<SrsService>();
         services.AddSingleton<SentCopyService>();
         services.AddSingleton<IpFirewallService>();
@@ -124,6 +144,7 @@ public static class DependencyInjection
         services.AddSingleton<IPluginStateStore, PluginStateStore>();
         services.AddSingleton<IPluginQuarantineStore, PluginQuarantineStore>();
         services.AddSingleton<AdminApplicationService>();
+        services.AddSingleton<OperationsMailService>();
         services.AddSingleton<AccountDirectoryService>();
         services.AddSingleton<IOutboundTransport, DirectMxTransport>();
         return services;

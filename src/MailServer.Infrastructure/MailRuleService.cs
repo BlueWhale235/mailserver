@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MailServer.Domain;
@@ -54,17 +55,43 @@ public sealed record MailRuleView(
 
 public sealed record RuleFolderCoverage(string Name, int AvailableAccounts, int TotalAccounts);
 
-public sealed record MailRuleFacts(
-    IReadOnlyList<string> Senders,
-    IReadOnlyList<string> SenderDomains,
-    IReadOnlyList<string> Recipients,
-    IReadOnlyList<string> Cc,
-    string Subject,
-    string Body,
-    IReadOnlyList<string> AttachmentNames,
-    long MessageSize,
-    DateTimeOffset MessageTime,
-    bool HasAttachment);
+public sealed class MailRuleFacts
+{
+    private readonly Lazy<string> _body;
+    private readonly Lazy<IReadOnlyList<string>> _attachments;
+    private bool? _hasAttachmentOverride;
+    public IReadOnlyList<string> Senders { get; }
+    public IReadOnlyList<string> SenderDomains { get; }
+    public IReadOnlyList<string> Recipients { get; }
+    public IReadOnlyList<string> Cc { get; }
+    public string Subject { get; }
+    public string Body => _body.Value;
+    public IReadOnlyList<string> AttachmentNames => _attachments.Value;
+    public long MessageSize { get; }
+    public DateTimeOffset MessageTime { get; }
+    public bool HasAttachment => _hasAttachmentOverride ?? _attachments.Value.Count > 0;
+    public MailRuleFacts(IReadOnlyList<string> senders, IReadOnlyList<string> senderDomains,
+        IReadOnlyList<string> recipients, IReadOnlyList<string> cc, string subject,
+        Func<string> body, Func<IReadOnlyList<string>> attachments, long messageSize,
+        DateTimeOffset messageTime)
+        : this(senders, senderDomains, recipients, cc, subject, new Lazy<string>(body),
+            new Lazy<IReadOnlyList<string>>(attachments), messageSize, messageTime) { }
+    internal MailRuleFacts(IReadOnlyList<string> senders, IReadOnlyList<string> senderDomains,
+        IReadOnlyList<string> recipients, IReadOnlyList<string> cc, string subject,
+        Lazy<string> body, Lazy<IReadOnlyList<string>> attachments, long messageSize,
+        DateTimeOffset messageTime)
+    {
+        Senders = senders; SenderDomains = senderDomains; Recipients = recipients; Cc = cc;
+        Subject = subject; MessageSize = messageSize; MessageTime = messageTime;
+        _body = body; _attachments = attachments;
+    }
+    public MailRuleFacts(IReadOnlyList<string> senders, IReadOnlyList<string> senderDomains,
+        IReadOnlyList<string> recipients, IReadOnlyList<string> cc, string subject,
+        string body, IReadOnlyList<string> attachments, long messageSize,
+        DateTimeOffset messageTime, bool hasAttachment)
+        : this(senders, senderDomains, recipients, cc, subject, () => body,
+            () => attachments, messageSize, messageTime) { _hasAttachmentOverride = hasAttachment; }
+}
 
 public sealed record MailRuleMatch(
     Guid RuleId,
@@ -79,9 +106,99 @@ public sealed record MailRuleRejection(Guid RuleId, string RuleName, string? Rea
 
 public sealed partial class MailRuleService(
     IDbContextFactory<MailDbContext> dbFactory,
-    ILogger<MailRuleService> logger)
+    ILogger<MailRuleService> logger,
+    ConfigurationSnapshotCache? cache = null,
+    ConfigurationVersionService? versions = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly AsyncLocal<EvaluationScope?> CurrentScope = new();
+    private const int ConditionResultLimit = 512;
+    private const int ConditionResultBudgetBytes = 64 * 1024;
+    private const int EstimatedConditionResultBytes = 128;
+    private sealed class EvaluationScope
+    {
+        public readonly Dictionary<(Guid DomainId, MailRuleDirection Direction), RuleSnapshot> Snapshots = new();
+        public readonly Dictionary<(Guid DomainId, MailRuleDirection Direction, MailRuleFacts Facts), MailRuleMatch?> Matches = new();
+        public readonly Dictionary<(Guid AccountId, MailRuleFacts Facts), MailRuleRejection?> Rejections = new();
+        public readonly Dictionary<MimeMessage, (Lazy<string> Body, Lazy<IReadOnlyList<string>> Attachments)> MimeContent = new();
+        public readonly Dictionary<(MimeMessage Message, string Sender, string Recipients),
+            (IReadOnlyList<string> Senders, IReadOnlyList<string> Domains,
+             IReadOnlyList<string> Recipients, IReadOnlyList<string> Cc)> Addresses = new();
+        public readonly Dictionary<(MimeMessage Message, string Sender, string Recipients, long Size, DateTimeOffset Time), MailRuleFacts> Facts = new();
+        public Stream? ParsedStream;
+        public MimeMessage? ParsedMessage;
+        public readonly Dictionary<ConditionResultKey, bool> ConditionResults = new(new ConditionResultKeyComparer());
+        public long? Version;
+        public void CheckVersion(long version)
+        {
+            if (Version is { } previous && previous != version)
+                throw new InvalidOperationException("Mail rules changed during message evaluation; retry later.");
+            Version = version;
+        }
+    }
+    private sealed class ScopeLease(EvaluationScope? previous, bool created) : IDisposable
+    {
+        public void Dispose() { if (created) CurrentScope.Value = previous; }
+    }
+    public static IDisposable BeginEvaluationScope()
+    {
+        var previous = CurrentScope.Value;
+        if (previous is null) CurrentScope.Value = new EvaluationScope();
+        return new ScopeLease(previous, previous is null);
+    }
+    internal static void RememberParsedMessage(Stream content, MimeMessage message)
+    {
+        if (CurrentScope.Value is { } scope)
+        {
+            scope.ParsedStream = content;
+            scope.ParsedMessage = message;
+        }
+    }
+    internal static MimeMessage? GetParsedMessage(Stream content) =>
+        CurrentScope.Value is { } scope && ReferenceEquals(scope.ParsedStream, content)
+            ? scope.ParsedMessage : null;
+
+    internal static void InvalidateParsedMessage(Stream content)
+    {
+        if (CurrentScope.Value is not { } scope || !ReferenceEquals(scope.ParsedStream, content)) return;
+        scope.ParsedStream = null;
+        scope.ParsedMessage = null;
+        scope.MimeContent.Clear();
+        scope.Addresses.Clear();
+        scope.Facts.Clear();
+        scope.Matches.Clear();
+        scope.Rejections.Clear();
+        scope.ConditionResults.Clear();
+    }
+    private sealed record CompiledPattern(string Text, Regex? Wildcard);
+    private sealed record CompiledCondition(MailRuleField Field, MailRuleOperator Operator,
+        IReadOnlyList<CompiledPattern> Values, long? Number, DateTimeOffset? FirstTime,
+        DateTimeOffset? SecondTime, bool? Boolean);
+    private sealed record CompiledRule(
+        Guid Id,
+        string Name,
+        MailRuleMatchMode MatchMode,
+        string TargetMailboxName,
+        IReadOnlyList<CompiledCondition> Conditions,
+        IReadOnlyList<MailRuleActionView> Actions);
+    private sealed record RuleSnapshot(IReadOnlyList<CompiledRule> Rules, bool Oversized, CandidateIndex? Index = null);
+    private sealed record CandidateIndex(Dictionary<string, int[]> Senders,
+        Dictionary<string, int[]> SenderDomains, Dictionary<string, int[]> Recipients,
+        Dictionary<string, int[]> Cc, int[] Fallback);
+    private readonly record struct ConditionResultKey(CompiledCondition Condition, object? Dependency,
+        object? AdditionalDependency = null,
+        long Number = 0, DateTimeOffset Time = default);
+    private sealed class ConditionResultKeyComparer : IEqualityComparer<ConditionResultKey>
+    {
+        public bool Equals(ConditionResultKey x, ConditionResultKey y) =>
+            ReferenceEquals(x.Condition, y.Condition) && x.Number == y.Number && x.Time == y.Time
+            && ReferenceEquals(x.Dependency, y.Dependency)
+            && ReferenceEquals(x.AdditionalDependency, y.AdditionalDependency);
+        public int GetHashCode(ConditionResultKey key) => HashCode.Combine(
+            RuntimeHelpers.GetHashCode(key.Condition), key.Number, key.Time,
+            key.Dependency is null ? 0 : RuntimeHelpers.GetHashCode(key.Dependency),
+            key.AdditionalDependency is null ? 0 : RuntimeHelpers.GetHashCode(key.AdditionalDependency));
+    }
 
     public async Task<IReadOnlyList<MailRuleView>> GetRulesAsync(
         Guid domainId,
@@ -130,6 +247,7 @@ public sealed partial class MailRuleService(
     {
         var normalized = Validate(input);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         if (!await db.Domains.AnyAsync(x => x.Id == domainId, cancellationToken))
             throw new KeyNotFoundException("Domain not found.");
         var priority = await db.MailRules
@@ -161,7 +279,10 @@ public sealed partial class MailRuleService(
         };
         db.MailRules.Add(rule);
         AddAudit(db, actor, "mail-rule.create", $"mail-rule:{rule.Id}", $"{input.Direction}:{rule.Name}");
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Rules, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Rules, version);
         return ToView(rule);
     }
 
@@ -220,8 +341,10 @@ public sealed partial class MailRuleService(
         db.MailRuleConditions.AddRange(rule.Conditions);
         db.MailRuleActions.AddRange(rule.Actions);
         AddAudit(db, actor, "mail-rule.update", $"mail-rule:{rule.Id}", rule.Name);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Rules, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Rules, version);
         return ToView(rule);
     }
 
@@ -232,6 +355,7 @@ public sealed partial class MailRuleService(
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         var rule = await db.MailRules.SingleOrDefaultAsync(
             x => x.Id == ruleId && x.DomainId == domainId,
             cancellationToken) ?? throw new KeyNotFoundException("Mail rule not found.");
@@ -240,6 +364,10 @@ public sealed partial class MailRuleService(
         AddAudit(db, actor, "mail-rule.delete", $"mail-rule:{rule.Id}", rule.Name);
         await db.SaveChangesAsync(cancellationToken);
         await NormalizePrioritiesAsync(db, domainId, direction, cancellationToken);
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Rules, cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Rules, version);
     }
 
     public async Task ReorderAsync(
@@ -250,6 +378,7 @@ public sealed partial class MailRuleService(
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         var rules = await db.MailRules
             .Where(x => x.DomainId == domainId && x.Direction == direction)
             .ToListAsync(cancellationToken);
@@ -264,7 +393,10 @@ public sealed partial class MailRuleService(
         }
 
         AddAudit(db, actor, "mail-rule.reorder", $"domain:{domainId}", direction.ToString());
+        var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Rules, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        cache?.ObserveCommittedVersion(ConfigurationScopes.Rules, version);
     }
 
     public async Task<MailRuleMatch?> MatchAsync(
@@ -273,19 +405,19 @@ public sealed partial class MailRuleService(
         MailRuleFacts facts,
         CancellationToken cancellationToken)
     {
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var rules = await db.MailRules.AsNoTracking()
-            .Include(x => x.Conditions)
-            .Include(x => x.Actions)
-            .AsSplitQuery()
-            .Where(x => x.DomainId == domainId && x.Direction == direction && x.IsEnabled)
-            .OrderBy(x => x.Priority)
-            .ThenBy(x => x.CreatedAt)
-            .ToListAsync(cancellationToken);
-        foreach (var rule in rules)
+        var evaluation = CurrentScope.Value;
+        var resultKey = (domainId, direction, facts);
+        if (evaluation is not null && evaluation.Matches.TryGetValue(resultKey, out var prior)) return prior;
+        var snapshot = await GetSnapshotAsync(domainId, direction, cancellationToken);
+        if (snapshot.Oversized)
         {
-            var results = rule.Conditions.OrderBy(x => x.Position).Select(x => Matches(x, facts)).ToArray();
-            var matched = rule.MatchMode == MailRuleMatchMode.All ? results.All(x => x) : results.Any(x => x);
+            var batched = await MatchBatchedAsync(domainId, direction, facts, rejectionOnly: false, cancellationToken) as MailRuleMatch;
+            if (evaluation is not null) evaluation.Matches[resultKey] = batched;
+            return batched;
+        }
+        foreach (var rule in Candidates(snapshot, facts))
+        {
+            var matched = RuleMatches(rule, facts, evaluation);
             if (matched)
             {
                 logger.LogInformation(
@@ -294,15 +426,18 @@ public sealed partial class MailRuleService(
                     domainId,
                     direction,
                     rule.TargetMailboxName);
-                var actions = rule.Actions.OrderBy(x => x.Position).Select(ToActionView).ToArray();
-                if (actions.Length == 0)
+                var actions = rule.Actions;
+                if (actions.Count == 0)
                 {
                     actions = [new MailRuleActionView(Guid.Empty, MailRuleActionKind.MoveToFolder, [rule.TargetMailboxName], 0)];
                 }
-                return new MailRuleMatch(rule.Id, rule.Name, rule.TargetMailboxName, actions);
+                var match = new MailRuleMatch(rule.Id, rule.Name, rule.TargetMailboxName, actions);
+                if (evaluation is not null) evaluation.Matches[resultKey] = match;
+                return match;
             }
         }
 
+        if (evaluation is not null) evaluation.Matches[resultKey] = null;
         return null;
     }
 
@@ -315,36 +450,285 @@ public sealed partial class MailRuleService(
         MailRuleFacts facts,
         CancellationToken cancellationToken)
     {
+        var evaluation = CurrentScope.Value;
+        var resultKey = (accountId, facts);
+        if (evaluation is not null && evaluation.Rejections.TryGetValue(resultKey, out var prior)) return prior;
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var domainId = await db.Accounts.Where(x => x.Id == accountId)
             .Select(x => (Guid?)x.DomainId)
             .SingleOrDefaultAsync(cancellationToken);
         if (domainId is null) return null;
-        var rules = await db.MailRules.AsNoTracking()
-            .Include(x => x.Conditions)
-            .Include(x => x.Actions)
-            .AsSplitQuery()
-            .Where(x => x.DomainId == domainId && x.Direction == MailRuleDirection.Outgoing && x.IsEnabled)
-            .OrderBy(x => x.Priority)
-            .ThenBy(x => x.CreatedAt)
-            .ToListAsync(cancellationToken);
-        foreach (var rule in rules)
+        var snapshot = await GetSnapshotAsync(domainId.Value, MailRuleDirection.Outgoing, cancellationToken);
+        if (snapshot.Oversized)
         {
-            var results = rule.Conditions.OrderBy(x => x.Position).Select(x => Matches(x, facts)).ToArray();
-            var matched = rule.MatchMode == MailRuleMatchMode.All ? results.All(x => x) : results.Any(x => x);
+            var batched = await MatchBatchedAsync(domainId.Value, MailRuleDirection.Outgoing, facts, rejectionOnly: true, cancellationToken) as MailRuleRejection;
+            if (evaluation is not null) evaluation.Rejections[resultKey] = batched;
+            return batched;
+        }
+        foreach (var rule in Candidates(snapshot, facts))
+        {
+            var matched = RuleMatches(rule, facts, evaluation);
             if (!matched) continue;
-            var reject = rule.Actions.OrderBy(x => x.Position).FirstOrDefault(x => x.Kind == MailRuleActionKind.Reject);
+            var reject = rule.Actions.FirstOrDefault(x => x.Kind == MailRuleActionKind.Reject);
             if (reject is null) continue;
-            var reason = DeserializeValues(reject.ValuesJson).FirstOrDefault();
+            var reason = reject.Values.FirstOrDefault();
             logger.LogInformation(
                 "Outgoing mail rule {RuleId} rejected a message for domain {DomainId}: {Reason}",
                 rule.Id,
                 domainId,
                 reason ?? string.Empty);
-            return new MailRuleRejection(rule.Id, rule.Name, reason);
+            var rejection = new MailRuleRejection(rule.Id, rule.Name, reason);
+            if (evaluation is not null) evaluation.Rejections[resultKey] = rejection;
+            return rejection;
         }
 
+        if (evaluation is not null) evaluation.Rejections[resultKey] = null;
         return null;
+    }
+
+    private async Task<RuleSnapshot> GetSnapshotAsync(
+        Guid domainId,
+        MailRuleDirection direction,
+        CancellationToken cancellationToken)
+    {
+        var evaluation = CurrentScope.Value;
+        var key = (domainId, direction);
+        if (evaluation is not null && evaluation.Snapshots.TryGetValue(key, out var pinned)) return pinned;
+        if (cache is not null) evaluation?.CheckVersion(cache.Versions.Rules);
+        var snapshot = cache is null ? (await LoadSnapshotAsync(domainId, direction, cancellationToken)).Value : await cache.GetAsync(
+            $"rules:{domainId:N}:{direction}",
+            ConfigurationScopes.Rules,
+            token => LoadSnapshotAsync(domainId, direction, token),
+            cancellationToken);
+        if (evaluation is not null) evaluation.Snapshots[key] = snapshot;
+        return snapshot;
+    }
+
+    private async Task<(RuleSnapshot Value, long Size)> LoadSnapshotAsync(
+        Guid domainId,
+        MailRuleDirection direction,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var before = versions is null ? null : await versions.ReadAsync(cancellationToken);
+            var result = await LoadSnapshotOnceAsync(domainId, direction, cancellationToken);
+            var after = versions is null ? before : await versions.ReadAsync(cancellationToken);
+            if (before?.Rules != after?.Rules) continue;
+            if (after is not null) CurrentScope.Value?.CheckVersion(after.Rules);
+            return result;
+        }
+        throw new InvalidOperationException("Mail rules changed repeatedly during snapshot loading.");
+    }
+
+    private async Task<(RuleSnapshot Value, long Size)> LoadSnapshotOnceAsync(
+        Guid domainId,
+        MailRuleDirection direction,
+        CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var candidates = db.MailRules.AsNoTracking()
+            .Where(x => x.DomainId == domainId && x.Direction == direction && x.IsEnabled);
+        var count = await candidates.CountAsync(cancellationToken);
+        if (count == 0) return (new RuleSnapshot([], false), 128);
+        var estimate = 512L + await candidates.Select(x =>
+            512L + x.Name.Length * 2L + x.TargetMailboxName.Length * 2L
+            + x.Conditions.Sum(condition => 128L + condition.ValuesJson.Length * 2L)
+            + x.Actions.Sum(action => 96L + action.ValuesJson.Length * 2L))
+            .SumAsync(cancellationToken);
+        if (cache is not null && estimate > cache.Options.MaximumEntryBytes)
+            return (new RuleSnapshot([], true), Math.Max(1, Math.Min(128, cache.Options.MaximumEntryBytes)));
+        var rows = await LoadRuleBatchAsync(db, domainId, direction, 0, Math.Max(1, count), cancellationToken);
+        var sharedConditions = new Dictionary<(MailRuleField, MailRuleOperator, string), CompiledCondition>();
+        var rules = rows.Select(row => Compile(row, sharedConditions)).ToArray();
+        estimate = 512L + rows.Sum(EstimateRuleSize);
+        var oversized = estimate > (cache?.Options.MaximumEntryBytes ?? long.MaxValue);
+        if (oversized) return (new RuleSnapshot([], true), Math.Max(1, Math.Min(128, cache!.Options.MaximumEntryBytes)));
+        var indexBudget = cache is null ? long.MaxValue
+            : Math.Min(cache.Options.MaximumEntryBytes / 4, Math.Max(0, cache.Options.MaximumEntryBytes - estimate));
+        var (index, indexSize) = BuildIndex(rules, indexBudget);
+        return (new RuleSnapshot(rules, false, index), estimate + indexSize);
+    }
+
+    private async Task<object?> MatchBatchedAsync(
+        Guid domainId,
+        MailRuleDirection direction,
+        MailRuleFacts facts,
+        bool rejectionOnly,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var before = versions is null ? null : await versions.ReadAsync(cancellationToken);
+            if (before is not null) CurrentScope.Value?.CheckVersion(before.Rules);
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+            var batchSize = Math.Clamp(cache?.Options.RuleFallbackBatchSize ?? 64, 1, 512);
+            object? candidate = null;
+            for (var offset = 0; ; offset += batchSize)
+            {
+                var rows = await LoadRuleBatchAsync(db, domainId, direction, offset, batchSize, cancellationToken);
+                foreach (var rule in rows.Select(row => Compile(row)))
+                {
+                    var matched = RuleMatches(rule, facts, CurrentScope.Value);
+                    if (!matched) continue;
+                    if (rejectionOnly)
+                    {
+                        var reject = rule.Actions.FirstOrDefault(x => x.Kind == MailRuleActionKind.Reject);
+                        if (reject is not null)
+                        {
+                            candidate = new MailRuleRejection(rule.Id, rule.Name, reject.Values.FirstOrDefault());
+                            break;
+                        }
+                        continue;
+                    }
+                    IReadOnlyList<MailRuleActionView> actions = rule.Actions.Count == 0
+                        ? [new MailRuleActionView(Guid.Empty, MailRuleActionKind.MoveToFolder, [rule.TargetMailboxName], 0)]
+                        : rule.Actions;
+                    candidate = new MailRuleMatch(rule.Id, rule.Name, rule.TargetMailboxName, actions);
+                    break;
+                }
+                if (candidate is not null || rows.Count < batchSize) break;
+            }
+            var after = versions is null ? before : await versions.ReadAsync(cancellationToken);
+            if (before?.Rules == after?.Rules) return candidate;
+            var scope = CurrentScope.Value;
+            if (scope is not null && scope.Snapshots.Values.All(x => x.Oversized)
+                && scope.Matches.Count == 0 && scope.Rejections.Count == 0)
+                scope.Version = null;
+        }
+        throw new InvalidOperationException("Mail rules changed repeatedly during bounded evaluation.");
+    }
+
+    private static Task<List<MailRule>> LoadRuleBatchAsync(
+        MailDbContext db,
+        Guid domainId,
+        MailRuleDirection direction,
+        int offset,
+        int count,
+        CancellationToken cancellationToken) =>
+        db.MailRules.AsNoTracking()
+            .Include(x => x.Conditions)
+            .Include(x => x.Actions)
+            .AsSplitQuery()
+            .Where(x => x.DomainId == domainId && x.Direction == direction && x.IsEnabled)
+            .OrderBy(x => x.Priority).ThenBy(x => x.CreatedAt).ThenBy(x => x.Id)
+            .Skip(offset).Take(count).ToListAsync(cancellationToken);
+
+    private static long EstimateRuleSize(MailRule rule) =>
+        512L + rule.Name.Length * 2L + rule.TargetMailboxName.Length * 2L
+        + rule.Conditions.Sum(x => 128L + x.ValuesJson.Length * 2L)
+        + rule.Actions.Sum(x => 96L + x.ValuesJson.Length * 2L);
+
+    private static CompiledRule Compile(MailRule rule,
+        Dictionary<(MailRuleField, MailRuleOperator, string), CompiledCondition>? shared = null) => new(
+        rule.Id,
+        rule.Name,
+        rule.MatchMode,
+        rule.TargetMailboxName,
+        rule.Conditions.OrderBy(x => x.Position).Select(x => InternCondition(x, shared)).ToArray(),
+        rule.Actions.OrderBy(x => x.Position).Select(ToActionView).ToArray());
+
+    private static CompiledCondition InternCondition(MailRuleCondition condition,
+        Dictionary<(MailRuleField, MailRuleOperator, string), CompiledCondition>? shared)
+    {
+        if (shared is null) return CompileCondition(condition);
+        var key = (condition.Field, condition.Operator, condition.ValuesJson);
+        if (shared.TryGetValue(key, out var compiled)) return compiled;
+        compiled = CompileCondition(condition);
+        shared[key] = compiled;
+        return compiled;
+    }
+
+    private static (CandidateIndex? Index, long Size) BuildIndex(CompiledRule[] rules, long budget)
+    {
+        if (rules.Length < 64 || budget < 512) return (null, 0);
+        var maps = new Dictionary<string, List<int>>[4];
+        for (var i = 0; i < maps.Length; i++) maps[i] = new(StringComparer.OrdinalIgnoreCase);
+        var fallback = new List<int>();
+        long size = 512;
+        for (var i = 0; i < rules.Length; i++)
+        {
+            var rule = rules[i];
+            var first = rule.Conditions.FirstOrDefault();
+            var slot = first?.Field switch
+            {
+                MailRuleField.Sender => 0,
+                MailRuleField.SenderDomain => 1,
+                MailRuleField.Recipient => 2,
+                MailRuleField.Cc => 3,
+                _ => -1
+            };
+            if (rule.MatchMode != MailRuleMatchMode.All || first?.Operator != MailRuleOperator.EqualsAny
+                || slot < 0 || first.Values.Count == 0 || first.Values.Any(x => x.Wildcard is not null))
+            {
+                fallback.Add(i);
+                size += 16;
+            }
+            else
+            {
+                foreach (var value in first.Values.Select(x => x.Text).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!maps[slot].TryGetValue(value, out var entries))
+                    {
+                        entries = [];
+                        maps[slot][value] = entries;
+                        size += 192 + value.Length * 2L;
+                    }
+                    entries.Add(i);
+                    size += 16;
+                }
+            }
+            if (size > budget) return (null, 0);
+        }
+        if (fallback.Count > rules.Length / 2) return (null, 0);
+        static Dictionary<string, int[]> Freeze(Dictionary<string, List<int>> map) =>
+            map.ToDictionary(x => x.Key, x => x.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
+        return (new CandidateIndex(Freeze(maps[0]), Freeze(maps[1]), Freeze(maps[2]), Freeze(maps[3]),
+            fallback.ToArray()), size);
+    }
+
+    private static IEnumerable<CompiledRule> Candidates(RuleSnapshot snapshot, MailRuleFacts facts)
+    {
+        if (snapshot.Index is not { } index) return snapshot.Rules;
+        var selected = new HashSet<int>(index.Fallback);
+        static void Add(Dictionary<string, int[]> map, IReadOnlyList<string> values, HashSet<int> selected)
+        {
+            foreach (var value in values)
+                if (map.TryGetValue(value, out var positions))
+                    selected.UnionWith(positions);
+        }
+        Add(index.Senders, facts.Senders, selected);
+        Add(index.SenderDomains, facts.SenderDomains, selected);
+        Add(index.Recipients, facts.Recipients, selected);
+        Add(index.Cc, facts.Cc, selected);
+        return selected.Order().Select(position => snapshot.Rules[position]);
+    }
+
+    private static CompiledCondition CompileCondition(MailRuleCondition condition)
+    {
+        var values = DeserializeValues(condition.ValuesJson);
+        long? number = long.TryParse(values.FirstOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNumber)
+            ? parsedNumber : null;
+        DateTimeOffset? first = DateTimeOffset.TryParse(values.FirstOrDefault(), CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind, out var parsedFirst) ? parsedFirst : null;
+        DateTimeOffset? second = values.Length > 1 && DateTimeOffset.TryParse(values[1], CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind, out var parsedSecond) ? parsedSecond : null;
+        bool? boolean = bool.TryParse(values.FirstOrDefault(), out var parsedBoolean) ? parsedBoolean : null;
+        CompiledPattern[] patterns = condition.Field is MailRuleField.MessageSize or MailRuleField.MessageTime or MailRuleField.HasAttachment
+            ? [] : values.Select(value => CompilePattern(condition.Field == MailRuleField.SenderDomain ? NormalizeDomain(value) : value)).ToArray();
+        return new(condition.Field, condition.Operator, patterns, number, first, second, boolean);
+    }
+
+    private static CompiledPattern CompilePattern(string value)
+    {
+        if (!value.Contains('*') && !value.Contains('?')) return new CompiledPattern(value, null);
+        var pattern = "^" + Regex.Escape(value)
+            .Replace("\\*", ".*", StringComparison.Ordinal)
+            .Replace("\\?", ".", StringComparison.Ordinal) + "$";
+        return new CompiledPattern(value, new Regex(
+            pattern,
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+            TimeSpan.FromMilliseconds(200)));
     }
 
     public static MailRuleFacts BuildFacts(
@@ -354,36 +738,51 @@ public sealed partial class MailRuleService(
         long messageSize,
         DateTimeOffset messageTime)
     {
-        var senders = new List<string>();
-        AddAddress(senders, envelopeSender);
-        foreach (var mailbox in message.From.Mailboxes) AddAddress(senders, mailbox.Address);
-        if (message.Sender is not null) AddAddress(senders, message.Sender.Address);
-        var recipients = envelopeRecipients.Select(AddressParser.Normalize).ToList();
-        foreach (var mailbox in message.To.Mailboxes) AddAddress(recipients, mailbox.Address);
-        var cc = message.Cc.Mailboxes.Select(x => AddressParser.Normalize(x.Address)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var domains = senders.Select(address => AddressParser.TrySplit(address, out _, out var domain) ? domain : string.Empty)
-            .Where(x => x.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var attachments = message.Attachments
-            .Select(x => x.ContentDisposition?.FileName ?? x.ContentType.Name)
-            .Where(x => !string.IsNullOrWhiteSpace(x))
-            .Select(x => x!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var body = string.Join('\n', new[] { message.TextBody, NormalizeHtml(message.HtmlBody) }
-            .Where(x => !string.IsNullOrWhiteSpace(x)));
-        return new MailRuleFacts(
-            senders.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-            domains,
-            recipients.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-            cc,
+        var evaluation = CurrentScope.Value;
+        var recipientsKey = string.Join('\0', envelopeRecipients);
+        var factsKey = (message, envelopeSender, recipientsKey, messageSize, messageTime);
+        if (evaluation is not null && evaluation.Facts.TryGetValue(factsKey, out var previous)) return previous;
+        var addressKey = (message, envelopeSender, recipientsKey);
+        if (evaluation is null || !evaluation.Addresses.TryGetValue(addressKey, out var addresses))
+        {
+            var senders = new List<string>();
+            AddAddress(senders, envelopeSender);
+            foreach (var mailbox in message.From.Mailboxes) AddAddress(senders, mailbox.Address);
+            if (message.Sender is not null) AddAddress(senders, message.Sender.Address);
+            var recipients = envelopeRecipients.Select(AddressParser.Normalize).ToList();
+            foreach (var mailbox in message.To.Mailboxes) AddAddress(recipients, mailbox.Address);
+            var cc = message.Cc.Mailboxes.Select(x => AddressParser.Normalize(x.Address))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var domains = senders.Select(address => AddressParser.TrySplit(address, out _, out var domain) ? domain : string.Empty)
+                .Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            addresses = (senders.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), domains,
+                recipients.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), cc);
+            if (evaluation is not null) evaluation.Addresses[addressKey] = addresses;
+        }
+        if (evaluation is null || !evaluation.MimeContent.TryGetValue(message, out var content))
+        {
+            content = (new Lazy<string>(() => string.Join('\n', new[] { message.TextBody, NormalizeHtml(message.HtmlBody) }
+                .Where(x => !string.IsNullOrWhiteSpace(x)))),
+                new Lazy<IReadOnlyList<string>>(() => message.Attachments
+                    .Select(x => x.ContentDisposition?.FileName ?? x.ContentType.Name)
+                    .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Select(x => x!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray()));
+            if (evaluation is not null) evaluation.MimeContent[message] = content;
+        }
+        var facts = new MailRuleFacts(
+            addresses.Senders,
+            addresses.Domains,
+            addresses.Recipients,
+            addresses.Cc,
             message.Subject ?? string.Empty,
-            body,
-            attachments,
+            content.Body,
+            content.Attachments,
             messageSize,
-            messageTime,
-            attachments.Length > 0);
+            messageTime);
+        if (evaluation is not null) evaluation.Facts[factsKey] = facts;
+        return facts;
     }
 
     private static bool Matches(MailRuleCondition condition, MailRuleFacts facts)
@@ -404,6 +803,118 @@ public sealed partial class MailRuleService(
             MailRuleField.HasAttachment => condition.Operator == MailRuleOperator.Is
                                             && bool.TryParse(values[0], out var expected)
                                             && expected == facts.HasAttachment,
+            _ => false
+        };
+    }
+
+    private static bool Matches(CompiledCondition condition, MailRuleFacts facts)
+    {
+        return condition.Field switch
+        {
+            MailRuleField.Sender => MatchText(facts.Senders, condition.Operator, condition.Values),
+            MailRuleField.SenderDomain => MatchText(facts.SenderDomains, condition.Operator, condition.Values),
+            MailRuleField.Recipient => MatchText(facts.Recipients, condition.Operator, condition.Values),
+            MailRuleField.Cc => MatchText(facts.Cc, condition.Operator, condition.Values),
+            MailRuleField.RecipientOrCc => MatchText(facts.Recipients.Concat(facts.Cc), condition.Operator, condition.Values),
+            MailRuleField.Subject => MatchText([facts.Subject], condition.Operator, condition.Values),
+            MailRuleField.Body => MatchText([facts.Body], condition.Operator, condition.Values),
+            MailRuleField.AttachmentName => MatchText(facts.AttachmentNames, condition.Operator, condition.Values),
+            MailRuleField.MessageSize => condition.Number is { } number && MatchNumber(facts.MessageSize, condition.Operator, number),
+            MailRuleField.MessageTime => condition.FirstTime is { } first
+                && MatchTime(facts.MessageTime, condition.Operator, first, condition.SecondTime),
+            MailRuleField.HasAttachment => condition.Operator == MailRuleOperator.Is
+                                            && condition.Boolean is { } expected
+                                            && expected == facts.HasAttachment,
+            _ => false
+        };
+    }
+
+    private static bool MatchesMemoized(CompiledCondition condition, MailRuleFacts facts, EvaluationScope? scope)
+    {
+        if (scope is null) return Matches(condition, facts);
+        object? dependency = condition.Field switch
+        {
+            MailRuleField.Sender => facts.Senders,
+            MailRuleField.SenderDomain => facts.SenderDomains,
+            MailRuleField.Recipient => facts.Recipients,
+            MailRuleField.Cc => facts.Cc,
+            MailRuleField.RecipientOrCc => facts.Recipients,
+            MailRuleField.Subject => facts.Subject,
+            MailRuleField.Body => facts.Body,
+            MailRuleField.AttachmentName => facts.AttachmentNames,
+            MailRuleField.MessageSize or MailRuleField.MessageTime or MailRuleField.HasAttachment => null,
+            _ => facts
+        };
+        var key = new ConditionResultKey(condition, dependency,
+            condition.Field == MailRuleField.RecipientOrCc ? facts.Cc : null,
+            condition.Field switch
+            {
+                MailRuleField.MessageSize => facts.MessageSize,
+                MailRuleField.HasAttachment => facts.HasAttachment ? 1 : 0,
+                _ => 0
+            },
+            condition.Field == MailRuleField.MessageTime ? facts.MessageTime : default);
+        if (scope.ConditionResults.TryGetValue(key, out var result)) return result;
+        result = Matches(condition, facts);
+        if (scope.ConditionResults.Count < ConditionResultLimit
+            && (scope.ConditionResults.Count + 1) * EstimatedConditionResultBytes <= ConditionResultBudgetBytes)
+            scope.ConditionResults[key] = result;
+        return result;
+    }
+
+    private static bool RuleMatches(CompiledRule rule, MailRuleFacts facts, EvaluationScope? scope)
+    {
+        if (rule.MatchMode == MailRuleMatchMode.All)
+        {
+            foreach (var condition in rule.Conditions)
+                if (!MatchesMemoized(condition, facts, scope)) return false;
+            return true;
+        }
+        foreach (var condition in rule.Conditions)
+            if (MatchesMemoized(condition, facts, scope)) return true;
+        return false;
+    }
+
+    private static bool MatchNumber(long candidate, MailRuleOperator operation, long expected) => operation switch
+    {
+        MailRuleOperator.GreaterThan => candidate > expected,
+        MailRuleOperator.GreaterThanOrEqual => candidate >= expected,
+        MailRuleOperator.LessThan => candidate < expected,
+        MailRuleOperator.LessThanOrEqual => candidate <= expected,
+        _ => false
+    };
+
+    private static bool MatchTime(DateTimeOffset candidate, MailRuleOperator operation,
+        DateTimeOffset first, DateTimeOffset? second) => operation switch
+    {
+        MailRuleOperator.Between => second is { } end && candidate >= first && candidate <= end,
+        MailRuleOperator.Before => candidate < first,
+        MailRuleOperator.After => candidate > first,
+        _ => false
+    };
+
+    private static bool MatchText(
+        IEnumerable<string> candidates,
+        MailRuleOperator operation,
+        IReadOnlyList<CompiledPattern> values)
+    {
+        static bool Match(string candidate, CompiledPattern pattern, bool contains) => pattern.Wildcard is not null
+            ? pattern.Wildcard.IsMatch(candidate)
+            : contains
+                ? candidate.Contains(pattern.Text, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(candidate, pattern.Text, StringComparison.OrdinalIgnoreCase);
+        bool Any(CompiledPattern value, bool contains)
+        {
+            foreach (var candidate in candidates)
+                if (!string.IsNullOrWhiteSpace(candidate) && Match(candidate, value, contains)) return true;
+            return false;
+        }
+        return operation switch
+        {
+            MailRuleOperator.ContainsAny => values.Any(value => Any(value, true)),
+            MailRuleOperator.ContainsAll => values.All(value => Any(value, true)),
+            MailRuleOperator.EqualsAny => values.Any(value => Any(value, false)),
+            MailRuleOperator.NotContainsAny => values.All(value => !Any(value, true)),
             _ => false
         };
     }

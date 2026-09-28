@@ -27,6 +27,7 @@ builder.Logging.AddMailServerLogging(builder.Configuration);
 var adminCertificate = AdminWebHosting.ConfigureAdminListeners(builder);
 builder.Services.AddMailServerInfrastructure(builder.Configuration);
 var runAll = builder.Configuration.GetValue("RunAll:Enabled", false);
+if (!runAll) builder.Services.AddHostedService<ApiProcessHeartbeat>();
 // RunAll 模式用于单进程便携部署；生产拆分部署时 API 只加载管理端相关插件和服务。
 builder.Services.AddMailServerPlugins(builder.Configuration, runAll ? "all" : "api");
 builder.Services.AddMailServerAdminWeb(builder.Configuration);
@@ -154,6 +155,11 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 
 var app = builder.Build();
 app.UseExceptionHandler();
+app.Use(async (context, next) =>
+{
+    using var bypass = new ConfigurationCacheBypass();
+    await next(context);
+});
 app.Use(async (context, next) =>
 {
     try
@@ -1883,6 +1889,52 @@ api.MapGet("/queues", async (
         search, status, scope ?? DeliveryJobScope.Any, page ?? 1, pageSize ?? 20, cancellationToken)))
     .RequirePermission(PermissionCodes.QueueList);
 
+api.MapGet("/operations/messages", async (string? messageId, string? sender, string? recipient,
+    string? authenticatedAccount, DateTimeOffset? from, DateTimeOffset? to, DeliveryStatus? deliveryStatus,
+    bool? recycled, int? page, int? pageSize, OperationsMailService mail, CancellationToken token) =>
+{
+    if (from > to) return Results.BadRequest(new { error = "开始时间不能晚于结束时间。" });
+    return Results.Ok(await mail.SearchAsync(new(messageId, sender, recipient, authenticatedAccount,
+        from, to, deliveryStatus, recycled, page ?? 1, pageSize ?? 50), token));
+}).RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:guid}", async (Guid id, OperationsMailService mail, CancellationToken token) =>
+    await mail.GetAsync(id, token) is { } result ? Results.Ok(result) : Results.NotFound())
+    .RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:guid}/recipients", async (Guid id, string kind, int? page, int? pageSize,
+    OperationsMailService mail, CancellationToken token) =>
+    await mail.GetRecipientsAsync(id, kind, page ?? 1, pageSize ?? 50, token) is { } result
+        ? Results.Ok(result) : Results.NotFound())
+    .RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:guid}/copies", async (Guid id, int? page, int? pageSize,
+    OperationsMailService mail, CancellationToken token) =>
+    await mail.GetCopiesAsync(id, page ?? 1, pageSize ?? 50, token) is { } result
+        ? Results.Ok(result) : Results.NotFound())
+    .RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:guid}/deliveries", async (Guid id, int? page, int? pageSize,
+    OperationsMailService mail, CancellationToken token) =>
+    await mail.GetDeliveriesAsync(id, page ?? 1, pageSize ?? 50, token) is { } result
+        ? Results.Ok(result) : Results.NotFound())
+    .RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:guid}/deliveries/{jobId:guid}/attempts", async (
+    Guid id, Guid jobId, int? page, int? pageSize, OperationsMailService mail, CancellationToken token) =>
+    await mail.GetAttemptsAsync(id, jobId, page ?? 1, pageSize ?? 50, token) is { } result ? Results.Ok(result) : Results.NotFound())
+    .RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:guid}/content", async (Guid id, HttpContext http,
+    OperationsMailService mail, CancellationToken token) =>
+{
+    var content = await mail.GetContentAsync(id, Actor(http), "operations.mail.preview", token);
+    return content is null ? Results.NotFound(new { error = "邮件记录或原文不存在。" }) : Results.Ok(content);
+}).RequirePermission(PermissionCodes.OperationsMailRead)
+    .RequirePermission(PermissionCodes.OperationsMailContentRead);
+api.MapGet("/operations/messages/{id:guid}/raw", async (Guid id, HttpContext http,
+    OperationsMailService mail, CancellationToken token) =>
+{
+    var stream = await mail.OpenAuditedAsync(id, Actor(http), "operations.mail.download", token);
+    return stream is null ? Results.NotFound(new { error = "邮件记录或原文不存在。" })
+        : Results.Stream(stream, "message/rfc822", $"message-{id:N}.eml");
+}).RequirePermission(PermissionCodes.OperationsMailRead)
+    .RequirePermission(PermissionCodes.OperationsMailContentRead);
+
 api.MapGet("/queues/summary", async (
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
@@ -2107,6 +2159,72 @@ api.MapGet("/settings/delivery", async (
     Results.Ok(await administration.GetDeliverySettingsAsync(cancellationToken)))
     .RequirePermission(PermissionCodes.SettingsDetail);
 
+api.MapGet("/settings/relay", async (RelaySettingsService relay, CancellationToken token) =>
+    Results.Ok(await relay.ViewAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+api.MapPut("/settings/relay", async (RelaySettingsUpdate request, RelaySettingsService relay, CancellationToken token) =>
+{
+    try { return Results.Ok(await relay.SaveAsync(request, token)); }
+    catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+    { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+api.MapPost("/settings/relay/invitation", async (RelaySettingsService relay, CancellationToken token) =>
+{
+    try { return Results.Ok(await relay.CreateInvitationAsync(token)); }
+    catch (InvalidOperationException error) { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+api.MapDelete("/settings/relay/invitation", async (RelaySettingsService relay, CancellationToken token) =>
+    Results.Ok(await relay.CancelInvitationAsync(token))).RequirePermission(PermissionCodes.SettingsUpdate);
+api.MapDelete("/settings/relay/pairing", async (RelaySettingsService relay, RelayRootService runtime, CancellationToken token) =>
+{
+    var nodeRevoked = false;
+    try { nodeRevoked = await runtime.RevokeRemoteAsync(token); }
+    catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException
+        or System.Security.Authentication.AuthenticationException or OperationCanceledException) { }
+    var updated = await relay.UnpairAsync(token);
+    return Results.Ok(new { settings = updated, nodeRevoked });
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+api.MapGet("/settings/relay/status", async (RelaySettingsService relay, CancellationToken token) =>
+    Results.Ok(await relay.ReadStatusAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+api.MapPost("/settings/relay/test", async (RelayRootService relay, CancellationToken token) =>
+{
+    try { await relay.TestConnectionAsync(token); return Results.Ok(new { connected = true }); }
+    catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException
+        or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException
+        or InvalidOperationException or OperationCanceledException)
+    { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+
+api.MapGet("/settings/resources", async (ResourceSettingsService resources, CancellationToken token) =>
+    Results.Ok(await resources.ReadAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+api.MapPut("/settings/resources", async (ResourceSelection request, ResourceSettingsService resources,
+    HttpContext http, CancellationToken token) =>
+{
+    try { return Results.Ok(await resources.SaveAsync(request, Actor(http), token)); }
+    catch (ArgumentException error) { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+api.MapGet("/settings/resources/status", async (ResourceSettingsService resources, CancellationToken token) =>
+    Results.Ok(await resources.StatusAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+
+api.MapGet("/security/connection-protection", async (
+    ConnectionProtectionSettingsService settings, CancellationToken token) =>
+    Results.Ok(await settings.ReadAsync(token))).RequirePermission(PermissionCodes.FirewallList);
+api.MapPut("/security/connection-protection", async (
+    ConnectionProtectionSettings request, ConnectionProtectionSettingsService settings,
+    HttpContext http, CancellationToken token) =>
+{
+    try { return Results.Ok(await settings.SaveAsync(request, Actor(http), token)); }
+    catch (ArgumentException error) { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.FirewallUpdate);
+api.MapGet("/security/connection-protection/status", async (
+    ConnectionProtectionSettingsService settings, CancellationToken token) =>
+    Results.Ok(await settings.StatusAsync(token))).RequirePermission(PermissionCodes.FirewallList);
+
+api.MapGet("/settings/cache-status", async (
+    ConfigurationVersionService configurationVersions,
+    CancellationToken cancellationToken) =>
+    Results.Ok(await configurationVersions.GetStatusAsync(cancellationToken)))
+    .RequirePermission(PermissionCodes.SettingsDetail);
+
 api.MapGet("/settings/smtp", async (
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
@@ -2249,7 +2367,7 @@ api.MapPost("/settings/message-templates/preview", (
         var values = new Dictionary<string, string>
         {
             ["recipient"] = "customer@example.net",
-            ["reason"] = "550 5.1.1 收件人不存在",
+            ["reason"] = request.TemplateKind == "quota" ? "552 5.2.2 收件方容量超限，请手动联系收件人" : "550 5.1.1 收件人不存在",
             ["queueId"] = "8f5d1b62-0b36-42d8-9bb5-1a81d9d12e40",
             ["attempts"] = "5"
         };
@@ -2281,7 +2399,9 @@ api.MapPut("/settings/message-templates", async (
                 request.PermanentFailureSubject,
                 request.PermanentFailureBody,
                 request.RetryExhaustedSubject,
-                request.RetryExhaustedBody),
+                request.RetryExhaustedBody,
+                request.QuotaExceededSubject,
+                request.QuotaExceededBody),
             Actor(http),
             cancellationToken));
     }
@@ -2444,8 +2564,10 @@ public sealed record MessageTemplateSettingsRequest(
     string PermanentFailureSubject,
     string PermanentFailureBody,
     string RetryExhaustedSubject,
-    string RetryExhaustedBody);
-public sealed record MessageTemplatePreviewRequest(string Subject, string Body);
+    string RetryExhaustedBody,
+    string? QuotaExceededSubject = null,
+    string? QuotaExceededBody = null);
+public sealed record MessageTemplatePreviewRequest(string Subject, string Body, string? TemplateKind = null);
 public sealed record CertificateSelectionSettingsRequest(
     string? DefaultMailHostName,
     bool AllowSingleCertificateFallback);

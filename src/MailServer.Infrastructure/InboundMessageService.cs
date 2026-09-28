@@ -1,4 +1,5 @@
 using System.Data;
+using System.Net;
 using System.Text;
 using MailServer.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -20,9 +21,11 @@ public sealed class InboundMessageService(
     IOptions<ForwardingOptions> forwardingOptions,
     IMimeInspectionService mimeInspection,
     IClock clock,
-    ILogger<InboundMessageService> logger) : IInboundMessageService
+    ILogger<InboundMessageService> logger,
+    ConfigurationSnapshotCache? configurationCache = null) : IInboundMessageService
 {
     private readonly ForwardingOptions _forwardingOptions = forwardingOptions.Value;
+    private sealed record RecipientRoute(bool IsLocal);
 
     public InboundMessageService(
         IDbContextFactory<MailDbContext> dbFactory,
@@ -48,22 +51,35 @@ public sealed class InboundMessageService(
     public async Task<bool> IsLocalRecipientAsync(string address, CancellationToken cancellationToken)
     {
         if (!AddressParser.TrySplit(address, out var localPart, out var domainName)) return false;
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         // SRS 回写地址视为本地可接收，避免转发退信被当作外部中继拒绝。
-        if (await srs.TryDecodeAsync(db, address, cancellationToken) is not null) return true;
-        return await db.Accounts.AnyAsync(
-                   x => x.LocalPart == localPart && x.Domain.Name == domainName && x.IsEnabled && x.Domain.IsActive,
-                   cancellationToken)
-               || await db.Aliases.AnyAsync(
-                   x => x.SourceLocalPart == localPart
+        if (localPart.StartsWith("srs0=", StringComparison.OrdinalIgnoreCase))
+        {
+            await using var srsDb = await dbFactory.CreateDbContextAsync(cancellationToken);
+            if (await srs.TryDecodeAsync(srsDb, address, cancellationToken) is not null) return true;
+        }
+        async Task<(RecipientRoute Value, long Size)> LoadAsync(CancellationToken token)
+        {
+            await using var db = await dbFactory.CreateDbContextAsync(token);
+            var isLocal = await db.Accounts.AnyAsync(
+                    x => x.LocalPart == localPart && x.Domain.Name == domainName && x.IsEnabled && x.Domain.IsActive,
+                    token)
+                || await db.Aliases.AnyAsync(
+                    x => x.SourceLocalPart == localPart
                         && x.Domain.Name == domainName
                         && x.Domain.IsActive
                         && x.IsEnabled
                         && x.Mode != MailAliasMode.Disabled
                         && x.TargetAccountId != null
                         && x.TargetAccount!.IsEnabled
-                        && x.TargetAccount.Domain.IsActive,
-                   cancellationToken);
+                        && x.TargetAccount.Domain.IsActive, token);
+            return (new RecipientRoute(isLocal), 64 + address.Length * 2L);
+        }
+        if (configurationCache is null || localPart.StartsWith("srs0=", StringComparison.OrdinalIgnoreCase))
+            return (await LoadAsync(cancellationToken)).Value.IsLocal;
+        var route = await configurationCache.GetAsync(
+            $"routing:{localPart.ToLowerInvariant()}@{domainName.ToLowerInvariant()}",
+            ConfigurationScopes.Routing, LoadAsync, cancellationToken, TimeSpan.FromSeconds(10));
+        return route.IsLocal;
     }
 
     public async Task<InboundAcceptance> AcceptAsync(
@@ -71,6 +87,7 @@ public sealed class InboundMessageService(
         Stream content,
         CancellationToken cancellationToken)
     {
+        using var ruleEvaluation = MailRuleService.BeginEvaluationScope();
         logger.LogInformation(
             "Inbound message received from {RemoteAddress}: sender={Sender}, recipientCount={RecipientCount}, authenticatedUser={AuthenticatedUser}, helo={HeloName}.",
             envelope.RemoteAddress,
@@ -81,7 +98,8 @@ public sealed class InboundMessageService(
         var descriptor = await contentStore.SaveAsync(content, cancellationToken);
         try
         {
-            var mimeMessage = await LoadMimeMessageWithFallbackAsync(descriptor.Key, cancellationToken);
+            var mimeMessage = MailRuleService.GetParsedMessage(content)
+                ?? await LoadMimeMessageWithFallbackAsync(descriptor.Key, cancellationToken);
 
             var receivedAt = clock.UtcNow;
             await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -96,10 +114,17 @@ public sealed class InboundMessageService(
                 ContentKey = descriptor.Key,
                 EnvelopeFrom = envelope.Sender,
                 InternetMessageId = mimeMessage.MessageId,
+                InternetMessageIdHash = MessageIdLookup.Hash(mimeMessage.MessageId),
+                SourceType = envelope.SourceType ?? (envelope.RemoteAddress == "local" ? "system" : "smtp"),
+                AuthenticatedAccountId = envelope.AuthenticatedAccountId,
+                AuthenticatedAccountName = envelope.AuthenticatedAccountId is null ? null : envelope.AuthenticatedUser,
+                SourceIp = IPAddress.TryParse(envelope.RemoteAddress, out _) ? envelope.RemoteAddress : null,
                 Size = descriptor.Size,
                 ReceivedAt = receivedAt
             };
             db.Messages.Add(storedMessage);
+            foreach (var address in envelope.Recipients.Distinct(StringComparer.OrdinalIgnoreCase))
+                db.MessageRecipients.Add(new StoredMessageRecipient { Message = storedMessage, Address = address });
 
             var decodedEnvelopeSender = await srs.TryDecodeAsync(db, envelope.Sender, cancellationToken);
             var forwardingTraces = await srs.ReadForwardingTracesAsync(
@@ -208,10 +233,18 @@ public sealed class InboundMessageService(
                 descriptor.Key);
             return new InboundAcceptance(storedMessage.Id, descriptor.Key, counters.Local, counters.Queued);
         }
-        catch
+        catch (Exception failure)
         {
             // 只要事务失败，就尝试删除还没有任何数据库引用的内容文件，避免孤儿附件堆积。
-            await contentStore.DeleteIfUnreferencedAsync(descriptor.Key, cancellationToken);
+            try
+            {
+                await contentStore.DeleteIfUnreferencedAsync(descriptor.Key, cancellationToken);
+            }
+            catch (Exception cleanupFailure) when (failure is MailboxQuotaExceededException or DomainQuotaExceededException
+                && cleanupFailure is not OperationCanceledException)
+            {
+                logger.LogWarning(cleanupFailure, "Unable to clean up rejected quota message content {ContentKey}.", descriptor.Key);
+            }
             throw;
         }
     }
@@ -350,9 +383,9 @@ public sealed class InboundMessageService(
         CancellationToken cancellationToken)
     {
         if (account.UsedBytes + descriptor.Size > account.QuotaBytes)
-            throw new InvalidOperationException($"Mailbox quota exceeded for {account.LocalPart}@{account.Domain.Name}.");
+            throw new MailboxQuotaExceededException($"{account.LocalPart}@{account.Domain.Name}");
         if (account.Domain.UsedBytes + descriptor.Size > account.Domain.QuotaBytes)
-            throw new InvalidOperationException($"Domain quota exceeded for {account.Domain.Name}.");
+            throw new DomainQuotaExceededException(account.Domain.Name, $"{account.LocalPart}@{account.Domain.Name}");
 
         var facts = MailRuleService.BuildFacts(
             mimeMessage,
@@ -464,7 +497,7 @@ public sealed class InboundMessageService(
                 });
                 counters.Queued++;
             }
-            catch (Exception exception) when (exception is FormatException or InvalidOperationException)
+            catch (Exception exception) when (exception is FormatException or InvalidOperationException or MailboxQuotaExceededException or DomainQuotaExceededException)
             {
                 logger.LogWarning(
                     exception,
@@ -538,7 +571,7 @@ public sealed class InboundMessageService(
                 });
                 counters.Queued++;
             }
-            catch (Exception exception) when (exception is FormatException or InvalidOperationException)
+            catch (Exception exception) when (exception is FormatException or InvalidOperationException or MailboxQuotaExceededException or DomainQuotaExceededException)
             {
                 logger.LogWarning(
                     exception,

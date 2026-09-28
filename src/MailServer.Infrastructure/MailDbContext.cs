@@ -9,6 +9,48 @@ namespace MailServer.Infrastructure;
 /// </summary>
 public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbContext(options)
 {
+    public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+    {
+        ChangeTracker.DetectChanges();
+        var routingChanged = ChangeTracker.Entries().Any(entry =>
+            entry.Entity switch
+            {
+                MailDomain => RoutingFieldsChanged(entry, nameof(MailDomain.Name), nameof(MailDomain.IsActive),
+                    nameof(MailDomain.DeletedAt)),
+                MailAccount => RoutingFieldsChanged(entry, nameof(MailAccount.DomainId), nameof(MailAccount.LocalPart),
+                    nameof(MailAccount.IsEnabled), nameof(MailAccount.DeletedAt)),
+                MailAlias => RoutingFieldsChanged(entry, nameof(MailAlias.DomainId), nameof(MailAlias.SourceLocalPart),
+                    nameof(MailAlias.TargetAccountId), nameof(MailAlias.Mode), nameof(MailAlias.IsEnabled)),
+                _ => false
+            });
+        if (!routingChanged) return await base.SaveChangesAsync(cancellationToken);
+
+        if (!Database.IsRelational() || Database.CurrentTransaction is not null)
+        {
+            await ConfigurationVersionService.BumpAsync(this, ConfigurationScopes.Routing, cancellationToken);
+            return await base.SaveChangesAsync(cancellationToken);
+        }
+
+        await using var transaction = await Database.BeginTransactionAsync(cancellationToken);
+        var version = await ConfigurationVersionService.BumpAsync(this, ConfigurationScopes.Routing, cancellationToken);
+        var saved = await base.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        ConfigurationSnapshotCache.NotifyRoutingCommitted(version);
+        return saved;
+    }
+
+    public async Task NotifyRoutingCommittedAsync(CancellationToken cancellationToken)
+    {
+        var version = await ConfigurationVersions.AsNoTracking()
+            .Where(x => x.Scope == ConfigurationScopes.Routing)
+            .Select(x => (long?)x.Version).SingleOrDefaultAsync(cancellationToken);
+        if (version is not null) ConfigurationSnapshotCache.NotifyRoutingCommitted(version.Value);
+    }
+
+    private static bool RoutingFieldsChanged(Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry entry,
+        params string[] fields) => entry.State is EntityState.Added or EntityState.Deleted
+        || entry.State == EntityState.Modified && fields.Any(field => entry.Property(field).IsModified);
+
     public DbSet<MailDomain> Domains => Set<MailDomain>();
     public DbSet<DomainCertificate> DomainCertificates => Set<DomainCertificate>();
     public DbSet<DomainDnsSettings> DomainDnsSettings => Set<DomainDnsSettings>();
@@ -21,6 +63,7 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
     public DbSet<Mailbox> Mailboxes => Set<Mailbox>();
     public DbSet<MailboxFolderDeletionJob> MailboxFolderDeletionJobs => Set<MailboxFolderDeletionJob>();
     public DbSet<StoredMessage> Messages => Set<StoredMessage>();
+    public DbSet<StoredMessageRecipient> MessageRecipients => Set<StoredMessageRecipient>();
     public DbSet<MailboxMessage> MailboxMessages => Set<MailboxMessage>();
     public DbSet<DeliveryJob> DeliveryJobs => Set<DeliveryJob>();
     public DbSet<DeliveryAttempt> DeliveryAttempts => Set<DeliveryAttempt>();
@@ -32,6 +75,8 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
     public DbSet<AuditRecord> AuditRecords => Set<AuditRecord>();
     public DbSet<SystemSetting> SystemSettings => Set<SystemSetting>();
     public DbSet<FirewallRule> FirewallRules => Set<FirewallRule>();
+    public DbSet<ConfigurationVersion> ConfigurationVersions => Set<ConfigurationVersion>();
+    public DbSet<ConfigurationProcessStatus> ConfigurationProcessStatuses => Set<ConfigurationProcessStatus>();
     public DbSet<MtaStsPolicyCache> MtaStsPolicyCaches => Set<MtaStsPolicyCache>();
     public DbSet<TlsDeliveryEvent> TlsDeliveryEvents => Set<TlsDeliveryEvent>();
     public DbSet<TlsReportDelivery> TlsReportDeliveries => Set<TlsReportDelivery>();
@@ -92,6 +137,25 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
             entity.HasKey(x => x.Key);
             entity.Property(x => x.Key).HasMaxLength(128);
             entity.Property(x => x.Value).HasMaxLength(8192);
+        });
+
+        modelBuilder.Entity<ConfigurationVersion>(entity =>
+        {
+            entity.ToTable("configuration_versions");
+            entity.HasKey(x => x.Scope);
+            entity.Property(x => x.Scope).HasMaxLength(32);
+        });
+
+        modelBuilder.Entity<ConfigurationProcessStatus>(entity =>
+        {
+            entity.ToTable("configuration_process_statuses");
+            entity.HasKey(x => x.ProcessId);
+            entity.HasIndex(x => x.LastSeenAt);
+            entity.Property(x => x.ProcessId).HasMaxLength(160);
+            entity.Property(x => x.InstanceName).HasMaxLength(128);
+            entity.Property(x => x.Roles).HasMaxLength(128);
+            entity.Property(x => x.LastError).HasMaxLength(2048);
+            entity.Property(x => x.ResourceStatusJson).HasMaxLength(8192);
         });
 
         modelBuilder.Entity<DomainCertificate>(entity =>
@@ -252,6 +316,22 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
             entity.Property(x => x.ContentKey).HasMaxLength(64);
             entity.Property(x => x.EnvelopeFrom).HasMaxLength(320);
             entity.Property(x => x.InternetMessageId).HasMaxLength(998);
+            entity.Property(x => x.InternetMessageIdHash).HasMaxLength(64);
+            entity.HasIndex(x => x.InternetMessageIdHash);
+            entity.HasIndex(x => x.ReceivedAt);
+            entity.Property(x => x.SourceType).HasMaxLength(32);
+            entity.Property(x => x.AuthenticatedAccountName).HasMaxLength(320);
+            entity.Property(x => x.SourceIp).HasMaxLength(128);
+        });
+
+        modelBuilder.Entity<StoredMessageRecipient>(entity =>
+        {
+            entity.ToTable("stored_message_recipients");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Address).HasMaxLength(320);
+            entity.HasIndex(x => x.Address);
+            entity.HasIndex(x => x.MessageId);
+            entity.HasOne(x => x.Message).WithMany().HasForeignKey(x => x.MessageId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<QuarantineRecord>(entity =>

@@ -3,8 +3,6 @@ using MailServer.Infrastructure;
 using MailServer.PluginSdk;
 using MailServer.PluginSdk.Delivery;
 using Microsoft.Extensions.Options;
-using MimeKit;
-using MimeKit.Utils;
 
 namespace MailServer.Worker;
 
@@ -18,130 +16,260 @@ public sealed class DeliveryWorker(
     PluginPipeline pipeline,
     BounceService bounceService,
     SystemSettingsService settings,
-    ILogger<DeliveryWorker> logger) : BackgroundService
+    IOptions<DeliveryOptions> deliveryDefaults,
+    ILogger<DeliveryWorker> logger,
+    ResourceRuntime? resources = null) : BackgroundService
 {
     private readonly string _owner = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
+    private readonly AdjustableConcurrencyLimit _deliveryLimit = resources?.Delivery ?? new(8);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        resources?.SetServiceState("worker", "working");
+        var running = new List<Task>();
+        try
         {
-            var options = await settings.GetDeliveryOptionsAsync(stoppingToken);
-            IReadOnlyList<DeliveryJob> jobs;
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                jobs = await queue.LeaseAsync(
-                    _owner,
-                    options.BatchSize,
-                    TimeSpan.FromSeconds(options.LeaseSeconds),
-                    stoppingToken);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                logger.LogError(exception, "Unable to lease delivery jobs.");
-                await Task.Delay(TimeSpan.FromSeconds(options.PollIntervalSeconds), stoppingToken);
-                continue;
-            }
+                running.RemoveAll(task => task.IsCompleted);
+                if (_deliveryLimit.Available == 0)
+                {
+                    await Task.WhenAny(running.Append(Task.Delay(250, stoppingToken)));
+                    continue;
+                }
+                DeliveryOptions options;
+                try
+                {
+                    options = await settings.GetDeliveryOptionsAsync(stoppingToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    logger.LogError(exception, "Unable to read delivery settings; using configured defaults for this poll.");
+                    options = deliveryDefaults.Value;
+                }
+                IReadOnlyList<DeliveryLease> jobs;
+                var permits = new List<IDisposable>();
+                try
+                {
+                    for (var index = 0; index < Math.Max(1, options.BatchSize); index++)
+                    {
+                        var permit = _deliveryLimit.TryAcquire();
+                        if (permit is null) break;
+                        permits.Add(permit);
+                    }
+                    if (permits.Count == 0) continue;
+                    jobs = await queue.LeaseAsync(
+                        _owner,
+                        permits.Count,
+                        TimeSpan.FromSeconds(options.LeaseSeconds),
+                        stoppingToken);
+                }
+                catch (Exception exception)
+                {
+                    foreach (var permit in permits) permit.Dispose();
+                    if (stoppingToken.IsCancellationRequested) break;
+                    logger.LogError(exception, "Unable to lease delivery jobs.");
+                    await Task.Delay(TimeSpan.FromSeconds(options.PollIntervalSeconds), stoppingToken);
+                    continue;
+                }
+                foreach (var permit in permits.Skip(jobs.Count)) permit.Dispose();
 
-            if (jobs.Count == 0)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(options.PollIntervalSeconds), stoppingToken);
-                continue;
-            }
+                if (jobs.Count == 0)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(options.PollIntervalSeconds), stoppingToken);
+                    continue;
+                }
 
-            logger.LogInformation(
-                "Delivery worker leased {Count} job(s).",
-                jobs.Count);
-            // 单批最多 8 个并发，避免 DNS/SMTP 连接风暴；更高吞吐应通过多实例和队列租约扩展。
-            await Parallel.ForEachAsync(
-                jobs,
-                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(options.BatchSize, 8), CancellationToken = stoppingToken },
-                (job, cancellationToken) => ProcessAsync(job, options, cancellationToken));
+                logger.LogInformation(
+                    "Delivery worker leased {Count} job(s).",
+                    jobs.Count);
+                for (var index = 0; index < jobs.Count; index++)
+                    running.Add(ProcessLimitedAsync(jobs[index], options, permits[index], stoppingToken));
+            }
+        }
+        finally
+        {
+            resources?.SetServiceState("worker", "stopped");
+            await Task.WhenAll(running);
+        }
+    }
+
+    private async Task ProcessLimitedAsync(DeliveryLease lease, DeliveryOptions options, IDisposable permit, CancellationToken token)
+    {
+        using (permit)
+        {
+            try { await ProcessAsync(lease, options, token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception error) { logger.LogError(error, "Delivery task {JobId} failed without stopping the worker.", lease.Id); }
         }
     }
 
     private async ValueTask ProcessAsync(
-        DeliveryJob job,
+        DeliveryLease lease,
         DeliveryOptions options,
         CancellationToken cancellationToken)
     {
-        DeliveryResult result;
+        var job = lease.Job;
+        using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var leaseLost = 0;
+        var renewal = RenewLeaseAsync(
+            lease,
+            TimeSpan.FromSeconds(options.LeaseSeconds),
+            attemptCancellation,
+            () => Interlocked.Exchange(ref leaseLost, 1));
         try
         {
-            logger.LogInformation(
-                "Direct MX delivery job {JobId} started: sender={Sender}, recipient={Recipient}, attempt={Attempt}.",
-                job.Id,
-                job.Sender,
-                job.Recipient,
-                job.Attempts);
-            var decision = await pipeline.OnDeliveryAsync(
-                new DeliveryContext(job.Id, job.Sender, job.Recipient, job.Attempts),
-                cancellationToken);
-            if (decision.Kind != PluginDecisionKind.Continue)
+            DeliveryResult result;
+            try
             {
-                // 投递插件在真正连接远端前运行，可用于合规拦截、维护窗口暂停或自定义路由禁用。
                 logger.LogInformation(
-                    "Delivery job {JobId} was handled by plugin policy: decision={Decision}, message={Message}.",
+                    "Direct MX delivery job {JobId} started: sender={Sender}, recipient={Recipient}, attempt={Attempt}.",
                     job.Id,
-                    decision.Kind,
-                    decision.Message ?? string.Empty);
-                result = decision.Kind == PluginDecisionKind.Defer
-                    ? DeliveryResult.Temporary(decision.Message ?? "Deferred by delivery policy.")
-                    : DeliveryResult.Permanent(decision.Message ?? "Rejected by delivery policy.");
+                    job.Sender,
+                    job.Recipient,
+                    job.Attempts);
+                var decision = await pipeline.OnDeliveryAsync(
+                    new DeliveryContext(job.Id, job.Sender, job.Recipient, job.Attempts),
+                    attemptCancellation.Token);
+                if (decision.Kind != PluginDecisionKind.Continue)
+                {
+                    // 投递插件在真正连接远端前运行，可用于合规拦截、维护窗口暂停或自定义路由禁用。
+                    logger.LogInformation(
+                        "Delivery job {JobId} was handled by plugin policy: decision={Decision}, message={Message}.",
+                        job.Id,
+                        decision.Kind,
+                        decision.Message ?? string.Empty);
+                    result = decision.Kind == PluginDecisionKind.Defer
+                        ? DeliveryResult.Temporary(decision.Message ?? "Deferred by delivery policy.")
+                        : DeliveryResult.Permanent(decision.Message ?? "Rejected by delivery policy.");
+                }
+                else
+                {
+                    // 传输实现只负责一次投递尝试；成功/失败、退避和退信由队列和 Worker 统一处理。
+                    await using var content = await contentStore.OpenReadAsync(job.Message.ContentKey, attemptCancellation.Token);
+                    result = await transport.DeliverAsync(job, content, attemptCancellation.Token);
+                }
+            }
+            catch (OperationCanceledException) when (Volatile.Read(ref leaseLost) == 1 && !cancellationToken.IsCancellationRequested)
+            {
+                logger.LogWarning("Delivery job {JobId} stopped because its lease was lost.", job.Id);
+                attemptCancellation.Cancel();
+                await renewal;
+                return;
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "Unexpected failure processing delivery job {JobId}.", job.Id);
+                result = DeliveryResult.Temporary(exception.Message);
+            }
+
+            DeliveryCompletion completion;
+            if (Volatile.Read(ref leaseLost) == 1) return;
+            try
+            {
+                completion = await queue.CompleteAsync(lease, result, attemptCancellation.Token);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "Unable to complete delivery job {JobId}; the lease will be allowed to expire.", job.Id);
+                attemptCancellation.Cancel();
+                await renewal;
+                return;
+            }
+            attemptCancellation.Cancel();
+            await renewal;
+            if (!completion.Applied) return;
+            try
+            {
+                await pipeline.OnDeliveryCompletedAsync(
+                    new DeliveryCompletedContext(
+                        job.Id,
+                        job.Sender,
+                        job.Recipient,
+                        job.Attempts,
+                        result.Succeeded,
+                        result.PermanentFailure,
+                        result.Response,
+                        result.RemoteHost),
+                    cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "Delivery completion plugin failed for job {JobId}.", job.Id);
+            }
+            if (result.Succeeded)
+            {
+                logger.LogInformation(
+                    "Delivery job {JobId} succeeded: recipient={Recipient}, remoteHost={RemoteHost}, response={Response}.",
+                    job.Id,
+                    job.Recipient,
+                    result.RemoteHost ?? string.Empty,
+                    result.Response);
             }
             else
             {
-                // 传输实现只负责一次投递尝试；成功/失败、退避和退信由队列和 Worker 统一处理。
-                await using var content = await contentStore.OpenReadAsync(job.Message.ContentKey, cancellationToken);
-                result = await transport.DeliverAsync(job, content, cancellationToken);
+                logger.LogInformation(
+                    "Delivery job {JobId} did not succeed: recipient={Recipient}, permanentFailure={PermanentFailure}, response={Response}.",
+                    job.Id,
+                    job.Recipient,
+                    result.PermanentFailure,
+                    result.Response);
+            }
+
+            if (!result.Succeeded && completion.FinalFailure)
+            {
+                // 最终失败才生成退信，避免临时网络故障时提前通知发件人。
+                logger.LogWarning(
+                    "Delivery job {JobId} reached final failure state; creating bounce for sender={Sender}, recipient={Recipient}.",
+                    job.Id,
+                    job.Sender,
+                    job.Recipient);
+                try
+                {
+                    await bounceService.CreateAsync(job, result.Response, result.PermanentFailure, cancellationToken, result.Diagnostic?.EnhancedStatusCode);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    logger.LogError(exception, "Unable to create final bounce for delivery job {JobId}.", job.Id);
+                }
             }
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        finally
         {
-            logger.LogError(exception, "Unexpected failure processing delivery job {JobId}.", job.Id);
-            result = DeliveryResult.Temporary(exception.Message);
+            attemptCancellation.Cancel();
+            await renewal;
         }
+    }
 
-        await queue.CompleteAsync(job.Id, result, cancellationToken);
-        await pipeline.OnDeliveryCompletedAsync(
-            new DeliveryCompletedContext(
-                job.Id,
-                job.Sender,
-                job.Recipient,
-                job.Attempts,
-                result.Succeeded,
-                result.PermanentFailure,
-                result.Response,
-                result.RemoteHost),
-            cancellationToken);
-        if (result.Succeeded)
+    private async Task RenewLeaseAsync(
+        DeliveryLease lease,
+        TimeSpan duration,
+        CancellationTokenSource attemptCancellation,
+        Action markLost)
+    {
+        var interval = TimeSpan.FromSeconds(Math.Max(5, duration.TotalSeconds / 3));
+        try
         {
-            logger.LogInformation(
-                "Delivery job {JobId} succeeded: recipient={Recipient}, remoteHost={RemoteHost}, response={Response}.",
-                job.Id,
-                job.Recipient,
-                result.RemoteHost ?? string.Empty,
-                result.Response);
+            while (!attemptCancellation.IsCancellationRequested)
+            {
+                await Task.Delay(interval, attemptCancellation.Token);
+                if (!await queue.RenewAsync(lease, duration, attemptCancellation.Token))
+                {
+                    markLost();
+                    logger.LogWarning("Delivery job {JobId} lost its lease during renewal.", lease.Job.Id);
+                    attemptCancellation.Cancel();
+                    return;
+                }
+            }
         }
-        else
+        catch (OperationCanceledException) when (attemptCancellation.IsCancellationRequested)
         {
-            logger.LogInformation(
-                "Delivery job {JobId} did not succeed: recipient={Recipient}, permanentFailure={PermanentFailure}, response={Response}.",
-                job.Id,
-                job.Recipient,
-                result.PermanentFailure,
-                result.Response);
         }
-
-        if (!result.Succeeded && (result.PermanentFailure || job.Attempts >= options.MaximumAttempts))
+        catch (Exception exception)
         {
-            // 最终失败才生成退信，避免临时网络故障时提前通知发件人。
-            logger.LogWarning(
-                "Delivery job {JobId} reached final failure state; creating bounce for sender={Sender}, recipient={Recipient}.",
-                job.Id,
-                job.Sender,
-                job.Recipient);
-            await bounceService.CreateAsync(job, result.Response, result.PermanentFailure, cancellationToken);
+            markLost();
+            logger.LogError(exception, "Delivery job {JobId} lease renewal failed.", lease.Job.Id);
+            attemptCancellation.Cancel();
         }
     }
 }
@@ -149,72 +277,10 @@ public sealed class DeliveryWorker(
 /// <summary>
 /// 退信生成服务。退信重新走入站链路，保证它也会被存储、规则处理和审计记录。
 /// </summary>
-public sealed class BounceService(
-    IInboundMessageService inbound,
-    SystemSettingsService settings,
-    IConfiguration configuration,
-    ILogger<BounceService> logger)
+public sealed class BounceService(DeliveryNotificationService notifications)
 {
-    public async Task CreateAsync(
-        DeliveryJob failedJob,
-        string reason,
-        bool permanentFailure,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(failedJob.Sender))
-        {
-            return;
-        }
-
-        var hostName = configuration["Worker:HostName"] ?? "mail.localhost";
-        var templates = await settings.GetMessageTemplateSettingsAsync(cancellationToken);
-        var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["recipient"] = failedJob.Recipient,
-            ["reason"] = reason,
-            ["queueId"] = failedJob.Id.ToString("N"),
-            ["attempts"] = failedJob.Attempts.ToString()
-        };
-        var bodyTemplate = permanentFailure
-            ? templates.PermanentFailureBody
-            : templates.RetryExhaustedBody;
-        var subjectTemplate = permanentFailure
-            ? templates.PermanentFailureSubject
-            : templates.RetryExhaustedSubject;
-        var htmlBody = SystemSettingsService.RenderHtmlTemplate(bodyTemplate, variables);
-        var message = new MimeMessage
-        {
-            Sender = new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}"),
-            From = { new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}") },
-            To = { MailboxAddress.Parse(failedJob.Sender) },
-            Subject = SystemSettingsService.RenderTemplate(subjectTemplate, variables),
-            MessageId = MimeUtils.GenerateMessageId(hostName),
-            Date = DateTimeOffset.UtcNow,
-            Body = new BodyBuilder
-            {
-                TextBody = SystemSettingsService.HtmlToPlainText(htmlBody),
-                HtmlBody = htmlBody
-            }.ToMessageBody()
-        };
-
-        await using var memory = new MemoryStream();
-        await message.WriteToAsync(memory, cancellationToken);
-        memory.Position = 0;
-        try
-        {
-            await inbound.AcceptAsync(
-                new InboundEnvelope(
-                    string.Empty,
-                    [failedJob.Sender],
-                    "system",
-                    "local",
-                    hostName),
-                memory,
-                cancellationToken);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            logger.LogError(exception, "Unable to create bounce for delivery job {JobId}.", failedJob.Id);
-        }
-    }
+    public Task CreateAsync(DeliveryJob failedJob, string reason, bool permanentFailure,
+        CancellationToken cancellationToken, string? enhancedStatusCode = null) =>
+        notifications.CreateAsync(failedJob.Sender, failedJob.Recipient, reason, failedJob.Id.ToString("N"),
+            failedJob.Attempts, DeliveryNotificationService.SelectKind(permanentFailure, enhancedStatusCode), cancellationToken);
 }

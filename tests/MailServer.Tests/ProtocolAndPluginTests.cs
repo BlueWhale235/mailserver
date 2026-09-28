@@ -857,6 +857,31 @@ public sealed class ProtocolAndPluginTests
     }
 
     [Fact]
+    public async Task ImapRawFetchStreamsExactHeaderTextAndPartialLiterals()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-stream-{Guid.NewGuid():N}");
+        try
+        {
+            var scenario = await CreateImapInboxScenarioAsync(root);
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+            await scenario.Service.FetchAsync(connection, scenario.State,
+                "1 (RFC822 BODY.PEEK[HEADER] BODY.PEEK[TEXT] BODY.PEEK[]<5.8>)",
+                "local", useUid: false, CancellationToken.None);
+            var output = stream.OutputText;
+            Assert.Contains("BODY[HEADER]", output);
+            Assert.Contains("BODY[TEXT]", output);
+            Assert.Contains("hello body", output);
+            Assert.Contains("BODY[]<5> {8}\r\n", output);
+            Assert.Contains("RFC822 {", output);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ImapHeaderFetchFiltersCaseFoldedAndRepeatedFields()
     {
         var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-header-{Guid.NewGuid():N}");
@@ -983,6 +1008,45 @@ public sealed class ProtocolAndPluginTests
             Assert.Equal([2, 3], await mailbox.SearchAsync(scenario.MailboxId, "SINCE 1-Jul-2026", useUid: false, CancellationToken.None));
             Assert.Equal([1], await mailbox.SearchAsync(scenario.MailboxId, "BEFORE 1-Jul-2026", useUid: false, CancellationToken.None));
             Assert.Equal([2, 3], await mailbox.SearchAsync(scenario.MailboxId, "SINCE 1-Jul-2026", useUid: true, CancellationToken.None));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ImapSearchFlagsKeepOriginalSequenceNumbersAndWholeFlagMatches()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-search-flags-{Guid.NewGuid():N}");
+        try
+        {
+            var scenario = await CreateImapInboxScenarioAsync(root);
+            await using (var db = await scenario.Factory.CreateDbContextAsync())
+            {
+                db.MailboxMessages.RemoveRange(db.MailboxMessages.Where(x => x.MailboxId == scenario.MailboxId));
+                await db.SaveChangesAsync();
+            }
+
+            for (var uid = 1; uid <= 3; uid++)
+                await AddInboxMessageAsync(scenario.Factory, scenario.Store, scenario.MailboxId, uid,
+                    $"Subject: message {uid}\r\n\r\nbody\r\n");
+            await using (var db = await scenario.Factory.CreateDbContextAsync())
+            {
+                var items = await db.MailboxMessages.Where(x => x.MailboxId == scenario.MailboxId)
+                    .OrderBy(x => x.Uid).ToListAsync();
+                items[0].Flags = "\\SeenOther";
+                items[1].Flags = "\\sEeN \\Flagged";
+                items[2].Flags = "\\Deleted";
+                await db.SaveChangesAsync();
+            }
+
+            var mailbox = scenario.Provider.GetRequiredService<IMailboxService>();
+            Assert.Equal([2], await mailbox.SearchAsync(scenario.MailboxId, "SEEN", false, CancellationToken.None));
+            Assert.Equal([1, 3], await mailbox.SearchAsync(scenario.MailboxId, "UNSEEN", false, CancellationToken.None));
+            Assert.Equal([2], await mailbox.SearchAsync(scenario.MailboxId, "FLAGGED", true, CancellationToken.None));
+            Assert.Equal([1, 2], await mailbox.SearchAsync(scenario.MailboxId, "UNDELETED", false, CancellationToken.None));
+            Assert.Equal([3], await mailbox.SearchAsync(scenario.MailboxId, "DELETED", true, CancellationToken.None));
         }
         finally
         {
@@ -1194,7 +1258,7 @@ public sealed class ProtocolAndPluginTests
         try
         {
             var scenario = await CreateImapInboxScenarioAsync(root);
-            for (var uid = 2; uid <= 150; uid++)
+            for (var uid = 2; uid <= 300; uid++)
             {
                 await AddInboxMessageAsync(
                     scenario.Factory,
@@ -1212,7 +1276,7 @@ public sealed class ProtocolAndPluginTests
             await scenario.Service.ExecuteLineAsync(connection, scenario.State, "A003 UID FETCH 999999 FLAGS", "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
 
             var output = stream.OutputText;
-            Assert.Equal(150, Regex.Matches(output, @"\* \d+ FETCH").Count);
+            Assert.Equal(300, Regex.Matches(output, @"\* \d+ FETCH").Count);
             Assert.Contains("A001 OK FETCH completed", output);
             Assert.Contains("A002 OK FETCH completed", output);
             Assert.Contains("A003 OK FETCH completed", output);
@@ -2601,6 +2665,36 @@ public sealed class ProtocolAndPluginTests
         Assert.False(limiter.IsBlocked("192.0.2.1:4000", now.AddMinutes(33)));
     }
 
+    [Fact]
+    public async Task ImapOnlyCountsRejectedCredentialsAndClosesAfterThreshold()
+    {
+        var protection = new ConnectionProtection(new ConfigurationBuilder().Build());
+        protection.Apply(ConnectionProtectionSettings.Default with
+        {
+            ImapLogin = new LoginProtection(15, 2, 30)
+        });
+        var services = new ServiceCollection();
+        services.AddSingleton<IAccountAuthenticator>(new FakeAccountAuthenticator("alice@example.com", "secret"));
+        using var provider = services.BuildServiceProvider();
+        var imap = new ImapServerService(provider.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new ImapServerOptions()), null!, NullLogger<ImapServerService>.Instance,
+            protection: protection);
+        await using var stream = new DuplexMemoryStream(string.Empty);
+        await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+        var state = new ImapSessionState();
+        const string remote = "192.0.2.44:50000";
+        Assert.True(await imap.ExecuteCommandAsync(connection, state, "A001", "LOGIN", "invalid",
+            false, remote, ConnectionSecurity.StartTls, true, CancellationToken.None));
+        Assert.True(await imap.ExecuteCommandAsync(connection, state, "A002", "LOGIN", "alice@example.com wrong",
+            false, remote, ConnectionSecurity.StartTls, true, CancellationToken.None));
+        Assert.False(await imap.ExecuteCommandAsync(connection, state, "A003", "LOGIN", "alice@example.com wrong",
+            false, remote, ConnectionSecurity.StartTls, true, CancellationToken.None));
+        Assert.Contains("A001 BAD", stream.OutputText);
+        Assert.Contains("A002 NO", stream.OutputText);
+        Assert.Contains("A003 NO", stream.OutputText);
+        Assert.Contains("* BYE [UNAVAILABLE] Too many authentication failures", stream.OutputText);
+    }
+
     [Theory]
     [InlineData("TO:<bob@example.com>", true, 0)]
     [InlineData("TO:<bob@example.com> NOTIFY=FAILURE", true, 1)]
@@ -2729,15 +2823,17 @@ public sealed class ProtocolAndPluginTests
         var service = CreateSmtpService();
         await using var stream = new DuplexMemoryStream(string.Empty);
         await using var connection = new SmtpConnection(stream, TimeSpan.FromSeconds(1), 4096);
+        var state = new SmtpSessionState();
 
         await service.AuthenticateAsync(
             connection,
-            new SmtpSessionState(),
+            state,
             arguments,
             "127.0.0.1:587",
             CancellationToken.None);
 
         Assert.Contains(expectedResponse, stream.OutputText);
+        Assert.False(state.CredentialRejected);
         Assert.DoesNotContain("secret", stream.OutputText);
     }
 
@@ -2759,6 +2855,7 @@ public sealed class ProtocolAndPluginTests
         Assert.Null(state.AuthenticatedUser);
         Assert.Null(state.AuthenticatedAccountId);
         Assert.Contains("535 5.7.8 Authentication credentials invalid", stream.OutputText);
+        Assert.True(state.CredentialRejected);
         Assert.DoesNotContain("wrong-password", stream.OutputText);
     }
 
