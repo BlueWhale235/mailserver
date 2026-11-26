@@ -77,6 +77,7 @@ beforeEach(() => {
   vi.mocked(api).mockReset()
   vi.mocked(api).mockImplementation(async path => {
     if (path.startsWith('/settings/resources')) return mockApi(path) as never
+    if (path === '/settings/cache/account-login') return { ttlSeconds: 30, supported: true } as never
     if (path === '/settings/delivery') return { ...delivery } as never
     if (path === '/settings/smtp') return { commandTimeoutSeconds: 300 } as never
     if (path === '/settings/relay/status') return { connected: false, activeStreams: 0, lastConnected: null, lastError: null, processes: [] } as never
@@ -100,6 +101,31 @@ afterEach(() => {
 })
 
 describe('system settings safeguards', () => {
+  it('saves the login cache duration in seconds and rejects values over 365 days', async () => {
+    const original = vi.mocked(api).getMockImplementation()!
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (path === '/settings/cache/account-login' && init?.method === 'PUT')
+        return { ...JSON.parse(String(init.body)), supported: true } as never
+      return original(path, init)
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('.settings-nav button').find(button => button.text().includes('缓存优化'))!.trigger('click')
+    const field = wrapper.getComponent(TextField)
+    const save = wrapper.findAll('button').find(button => button.text() === '保存当前设置')!
+    expect(field.props('modelValue')).toBe(30)
+    await field.find('input').setValue('31536001')
+    expect(save.attributes('disabled')).toBeDefined()
+    await field.find('input').setValue('31536000')
+    expect(save.attributes('disabled')).toBeUndefined()
+    await save.trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('/settings/cache/account-login',
+      { method: 'PUT', body: JSON.stringify({ ttlSeconds: 31536000 }) })
+    expect(wrapper.text()).toContain('缓存优化已保存')
+    wrapper.unmount()
+  })
+
   it('saves relay capacity on the main server settings page', async () => {
     const previous = vi.mocked(api).getMockImplementation()!
     vi.mocked(api).mockImplementation(async (path, init) => {

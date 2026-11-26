@@ -44,6 +44,28 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
     public DbSet<QuotaLedgerEntry> QuotaLedger => Set<QuotaLedgerEntry>();
     public DbSet<QuarantineRecord> QuarantineRecords => Set<QuarantineRecord>();
 
+    internal FileStream? LoginCacheLock { get; set; }
+    internal bool HoldLoginCacheLockForTransaction { get; set; }
+
+    internal void ReleaseLoginCacheLock()
+    {
+        LoginCacheLock?.Dispose();
+        LoginCacheLock = null;
+        HoldLoginCacheLockForTransaction = false;
+    }
+
+    public override void Dispose()
+    {
+        ReleaseLoginCacheLock();
+        base.Dispose();
+    }
+
+    public override ValueTask DisposeAsync()
+    {
+        ReleaseLoginCacheLock();
+        return base.DisposeAsync();
+    }
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         if (Database.IsSqlite())

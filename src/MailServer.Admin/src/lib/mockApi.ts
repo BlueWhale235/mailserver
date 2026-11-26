@@ -492,6 +492,7 @@ function addPreviewAudit(input: Omit<MockAuditEntry, 'id' | 'number' | 'rawJson'
 }
 
 const previewSettings: Record<string, Record<string, unknown>> = {
+  '/settings/cache/account-login': { ttlSeconds: 30, supported: true },
   '/security/connection-protection': {
     enabled: true,
     smtpLogin: { windowMinutes: 15, maximumFailures: 5, blockMinutes: 30 },
@@ -1492,6 +1493,10 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
           cacheBytes: profile.cacheBytes, entryBytes: profile.entryBytes, deliveryConcurrency: profile.deliveryConcurrency,
           smtpConnections: profile.smtpConnections, imapConnections: profile.imapConnections,
           versionPollSeconds: 3, absoluteRefreshSeconds: 60, maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64 } }
+      } else if (url.pathname === '/settings/cache/account-login') {
+        const ttlSeconds = Number(input.ttlSeconds)
+        if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 31536000) throw new Error('缓存时间须为 1 至 31536000 秒。')
+        previewSettings[url.pathname] = { ...previewSettings[url.pathname], ttlSeconds }
       } else if (url.pathname === '/settings/delivery') {
         const batchSize = Number(input.batchSize)
         const leaseSeconds = Number(input.leaseSeconds)

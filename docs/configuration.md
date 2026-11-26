@@ -27,6 +27,14 @@
 
 防护记录只保存在各邮件服务进程的有界内存中，进程或副本之间不共享，重启后清空。后台保存会随配置检查自动应用，页面按进程显示应用状态；现有 `SmtpAbuse` 配置在尚未保存新防护设置时继续决定 SMTP 登录失败阈值。`GET/PUT /api/v1/security/connection-protection` 分别需要 `firewall.read`、`firewall.manage`；状态接口 `GET /api/v1/security/connection-protection/status` 需要读取权限。应用层限制可减少密码爆破及连接耗尽，但公网带宽耗尽需要网络入口防护。
 
+### 邮箱密码登录缓存
+
+单机 `mailserver run all` 默认使用邮箱密码登录缓存。管理后台「系统 → 全局设置 → 缓存优化」可设置有效期，默认 30 秒，范围为 1–31536000 秒，最多缓存 4096 条。保存设置和服务启动时会清空条目。IMAP 和 SMTP 使用同一个认证服务，密码登录成功后按需回填。
+
+缓存默认位于运行目录下的 `cache/cache.db`，可通过 `AccountLoginCache:Directory` 指定目录，通过 `AccountLoginCache:TtlSeconds` 指定初始有效期。目录包含加盐密码哈希，应放在仅邮件服务账户可访问的本机磁盘上。同机修改账户的 CLI 命令需使用相同的配置和缓存目录。改密、停用或删除账号、停用域会在写入业务数据库前使相关条目失效。读取缓存失败时，认证回查业务数据库。
+
+拆分运行时的密码登录直接查询业务数据库。已有 IMAP 连接继续遵循其会话规则。
+
 ## 后台与端口
 
 ```json

@@ -21,6 +21,7 @@ TestResults/
 
 # Runtime data and local configuration
 data/
+/cache/
 mailserver.json
 .env
 .env.*

@@ -2172,6 +2172,15 @@ api.MapGet("/security/connection-protection/status", async (
     ConnectionProtectionSettingsService settings, CancellationToken token) =>
     Results.Ok(await settings.StatusAsync(token))).RequirePermission(PermissionCodes.FirewallList);
 
+api.MapGet("/settings/cache/account-login", async (AccountLoginCacheSettingsService settings, CancellationToken token) =>
+    Results.Ok(await settings.ReadAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+api.MapPut("/settings/cache/account-login", async (AccountLoginCacheSettings request,
+    AccountLoginCacheSettingsService settings, HttpContext http, CancellationToken token) =>
+{
+    try { return Results.Ok(await settings.SaveAsync(request, Actor(http), token)); }
+    catch (ArgumentOutOfRangeException error) { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+
 api.MapGet("/settings/cache-status", async (
     ConfigurationVersionService configurationVersions,
     CancellationToken cancellationToken) =>

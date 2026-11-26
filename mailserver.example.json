@@ -31,6 +31,10 @@
     "ProcessStaleSeconds": 90,
     "ProcessRetentionHours": 24
   },
+  "AccountLoginCache": {
+    "Directory": "cache",
+    "TtlSeconds": 30
+  },
   "Forwarding": {
     "SrsSecret": "replace-with-an-independent-32-byte-secret",
     "MaxHops": 5,

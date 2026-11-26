@@ -7,7 +7,10 @@ import { ApiError, api, jsonBody } from '../../lib/api'
 import type { ResourceSettings, ResourceStatus, ResourceProcess, ResourceProfile, ResourceValues } from '../../lib/resources'
 import { usePermission } from '../../composables/usePermission'
 
-type SectionKey = 'delivery' | 'smtp' | 'relay' | 'mailboxes' | 'certificates' | 'resources'
+type SectionKey = 'delivery' | 'smtp' | 'relay' | 'mailboxes' | 'certificates' | 'resources' | 'cache'
+interface AccountLoginCacheSettings { ttlSeconds: number; supported: boolean }
+const accountLoginCachePath = '/settings/cache/account-login'
+const maxAccountLoginCacheSeconds = 365 * 24 * 60 * 60
 
 interface DeliverySettings {
   batchSize: number
@@ -57,6 +60,7 @@ const sections: Array<{ key: SectionKey; title: string; description: string; ico
   { key: 'relay', title: '邮件中继', description: '配对、收信与发信通道', icon: 'mdi-transit-connection-variant' },
   { key: 'mailboxes', title: '默认文件夹', description: '新邮箱初始化目录', icon: 'mdi-folder-multiple-outline' },
   { key: 'certificates', title: '证书选择', description: '全局证书后备策略', icon: 'mdi-certificate-outline' },
+  { key: 'cache', title: '缓存优化', description: '用户登录缓存', icon: 'mdi-database-clock-outline' },
   { key: 'resources', title: '资源与性能', description: '内存档位与服务运行状态', icon: 'mdi-memory' },
 ]
 const systemFolders = ['INBOX', 'Sent', 'Drafts', 'Trash', 'Junk', 'Archives']
@@ -75,6 +79,7 @@ const relayBusy = ref(false)
 const mailboxes = ref<MailboxSettings>({ defaultFolders: [...systemFolders] })
 const certificates = ref<CertificateSettings>({ defaultMailHostName: null, allowSingleCertificateFallback: false, availableMailHostNames: [], effectiveDefaultMailHostName: null })
 const resources = ref<ResourceSettings>({ profileId: null, profiles: [], values: null })
+const accountLoginCache = ref<AccountLoginCacheSettings>({ ttlSeconds: 30, supported: false })
 const resourceStatus = ref<ResourceStatus>({ totalCacheBudgetBytes: 0, totalEstimatedCacheBytes: 0,
   profileId: null, values: null, processes: [] })
 const statusError = ref('')
@@ -85,9 +90,9 @@ const onlineCacheBytes = computed(() => resourceStatus.value.processes
   .filter(x => x.state !== 'unreported').reduce((sum, x) => sum + x.estimatedCacheBytes, 0))
 let statusTimer: ReturnType<typeof globalThis.setInterval> | undefined
 let statusLoading = false
-const baselines = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '' })
-const loaded = ref<Record<SectionKey, boolean>>({ delivery: false, smtp: false, relay: false, mailboxes: false, certificates: false, resources: false })
-const sectionErrors = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '' })
+const baselines = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', cache: '' })
+const loaded = ref<Record<SectionKey, boolean>>({ delivery: false, smtp: false, relay: false, mailboxes: false, certificates: false, resources: false, cache: false })
+const sectionErrors = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', cache: '' })
 const loading = ref(false)
 const savingSection = ref<SectionKey | null>(null)
 const notice = ref('')
@@ -113,6 +118,7 @@ const snapshots = computed<Record<SectionKey, string>>(() => ({
     availableMailHostNames: certificates.value.availableMailHostNames,
     effectiveDefaultMailHostName: certificates.value.effectiveDefaultMailHostName,
   }),
+  cache: JSON.stringify(accountLoginCache.value),
   resources: JSON.stringify({ profileId: resources.value.profileId, values: resources.value.values }),
 }))
 const dirtySections = computed(() => sections.filter(section => loaded.value[section.key] && snapshots.value[section.key] !== baselines.value[section.key]).map(section => section.key))
@@ -135,6 +141,7 @@ const relayValid = computed(() => Boolean(String(relay.value.host ?? '').trim() 
   && !integerError(relay.value.maxConnectionsPerIp, 1, relay.value.maxInboundConnections)
   && !integerError(relay.value.idleTimeoutSeconds, 1, 3600))
 const certificateHostError = computed(() => hostNameError(certificates.value.defaultMailHostName))
+const accountLoginCacheError = computed(() => integerError(accountLoginCache.value.ttlSeconds, 1, maxAccountLoginCacheSeconds))
 const resourceErrors = computed(() => {
   const v = resources.value.values
   if (!v) return ['请选择内存档位']
@@ -155,6 +162,7 @@ const sectionValid = computed<Record<SectionKey, boolean>>(() => ({
   relay: relayValid.value,
   mailboxes: mailboxes.value.defaultFolders.length >= systemFolders.length,
   certificates: !certificateHostError.value,
+  cache: !accountLoginCacheError.value,
   resources: Boolean(selectedProfile.value) && resourceErrors.value.length === 0,
 }))
 const currentValid = computed(() => sectionValid.value[activeSection.value])
@@ -315,6 +323,12 @@ async function refreshResourceStatus() {
   } finally { statusLoading = false }
 }
 
+function acceptAccountLoginCache(value: AccountLoginCacheSettings) {
+  accountLoginCache.value = { ttlSeconds: value.ttlSeconds, supported: value.supported }
+  baselines.value.cache = snapshots.value.cache
+  loaded.value.cache = true
+}
+
 async function loadSection(section: SectionKey) {
   sectionErrors.value[section] = ''
   try {
@@ -323,6 +337,7 @@ async function loadSection(section: SectionKey) {
     else if (section === 'relay') { acceptRelay(await api<RelaySettings>('/settings/relay')); await refreshRelayStatus() }
     else if (section === 'mailboxes') acceptMailboxes(await api<MailboxSettings>('/settings/mailboxes'))
     else if (section === 'certificates') acceptCertificates(await api<CertificateSettings>('/settings/certificates'))
+    else if (section === 'cache') acceptAccountLoginCache(await api<AccountLoginCacheSettings>(accountLoginCachePath))
     else {
       acceptResources(await api<ResourceSettings>('/settings/resources'))
       await refreshResourceStatus()
@@ -361,6 +376,7 @@ function resetCurrent() {
   else if (activeSection.value === 'relay') Object.assign(relay.value, JSON.parse(baseline))
   else if (activeSection.value === 'mailboxes') mailboxes.value = JSON.parse(baseline) as MailboxSettings
   else if (activeSection.value === 'certificates') certificates.value = JSON.parse(baseline) as CertificateSettings
+  else if (activeSection.value === 'cache') accountLoginCache.value = JSON.parse(baseline) as AccountLoginCacheSettings
   else if (activeSection.value === 'resources') {
     const saved = JSON.parse(baseline) as Pick<ResourceSettings, 'profileId' | 'values'>
     resources.value.profileId = saved.profileId
@@ -397,6 +413,10 @@ async function saveCurrent() {
         allowSingleCertificateFallback: certificates.value.allowSingleCertificateFallback,
       }
       acceptCertificates(await api<CertificateSettings>('/settings/certificates', { method: 'PUT', body: jsonBody(payload) }))
+    } else if (section === 'cache') {
+      acceptAccountLoginCache(await api<AccountLoginCacheSettings>(accountLoginCachePath, { method: 'PUT', body: jsonBody({
+        ttlSeconds: Number(accountLoginCache.value.ttlSeconds),
+      }) }))
     } else if (section === 'resources') {
       acceptResources(await api<ResourceSettings>('/settings/resources', { method: 'PUT', body: jsonBody({ profileId: resources.value.profileId, values: resources.value.values }) }))
       await refreshResourceStatus()
@@ -613,7 +633,7 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <template v-else>
+        <template v-else-if="activeSection === 'resources'">
           <p class="resource-intro">按邮件服务运行环境的内存选择档位。保存后自动应用，已有连接和正在投递的邮件会继续完成。</p>
           <v-alert v-if="!resources.profileId" type="info" variant="tonal" density="compact" class="mb-4">尚未选择档位，当前沿用原有配置。</v-alert>
           <div class="profile-grid" role="radiogroup" aria-label="内存档位">
@@ -667,6 +687,20 @@ onBeforeUnmount(() => {
               <v-alert v-if="process.message" type="warning" variant="tonal" density="compact">{{ process.message }}</v-alert>
             </details>
             <v-alert v-if="!resourceStatus.processes.length" type="info" variant="tonal">未收到邮件服务上报。SMTP、IMAP 或 Worker 启动后会在这里显示；管理 API 不使用配置缓存。</v-alert>
+          </div>
+        </template>
+        <template v-else-if="activeSection === 'cache'">
+          <v-alert v-if="!accountLoginCache.supported" type="info" variant="tonal" density="compact" class="mb-4">
+            此设置适用于单机 run all 模式。
+          </v-alert>
+          <div class="cache-setting-row">
+            <div>
+              <label for="account-login-cache-ttl">用户登录</label>
+              <p class="field-help">最长 365 天</p>
+            </div>
+            <v-text-field id="account-login-cache-ttl" v-model.number="accountLoginCache.ttlSeconds" type="number"
+              min="1" :max="maxAccountLoginCacheSeconds" step="1" suffix="秒" hide-details="auto"
+              :error-messages="accountLoginCacheError" :disabled="!can('settings.manage')" />
           </div>
         </template>
       </div>
@@ -739,6 +773,9 @@ onBeforeUnmount(() => {
 .field-grid { display: grid; gap: 20px 28px; max-width: 900px; }
 .field-grid.two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .field-grid.single-column { grid-template-columns: minmax(280px, 520px); }
+.cache-setting-row { display: grid; grid-template-columns: minmax(0, 1fr) min(46%, 240px); align-items: start; gap: 16px; }
+.cache-setting-row label { font-weight: 500; }
+.cache-setting-row .field-help { margin: 4px 0 0; }
 .field-block p, .field-help { margin: 7px 4px 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 .folder-add { display: grid; grid-template-columns: minmax(280px, 560px) auto; align-items: start; gap: 10px; max-width: 760px; margin-bottom: 18px; }
 .folder-add .v-btn { margin-top: 2px; }

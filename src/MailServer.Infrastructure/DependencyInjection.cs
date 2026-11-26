@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.AspNetCore.DataProtection;
 using MailServer.PluginSdk;
 
@@ -45,10 +46,17 @@ public static class DependencyInjection
         services.Configure<MaintenanceOptions>(configuration.GetSection(MaintenanceOptions.SectionName));
         services.AddHttpContextAccessor();
         services.AddSingleton<DeliveryNotificationService>();
+        services.TryAddSingleton<IConfiguration>(configuration);
+        services.AddSingleton<AccountLoginCache>();
+        services.AddSingleton<AccountLoginCacheSettingsService>();
+        if (runtime.Role == "all")
+            services.AddHostedService(provider => provider.GetRequiredService<AccountLoginCacheSettingsService>());
+        services.AddSingleton<AccountLoginCacheInvalidation>();
         services.AddSingleton<AuditStampInterceptor>();
         services.AddPooledDbContextFactory<MailDbContext>((provider, options) =>
         {
-            options.AddInterceptors(provider.GetRequiredService<AuditStampInterceptor>());
+            options.AddInterceptors(provider.GetRequiredService<AuditStampInterceptor>(),
+                provider.GetRequiredService<AccountLoginCacheInvalidation>(), AccountLoginCacheInvalidation.TransactionEnd.Instance);
             var migrationsAssembly = database.Provider.MigrationsAssemblyName();
             switch (database.Provider)
             {
