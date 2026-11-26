@@ -1,4 +1,8 @@
 {
+  "DevelopmentInbox": {
+    "Enabled": false,
+    "SmtpPort": 2526
+  },
   "Database": {
     "Provider": "Sqlite",
     "ContextPoolSize": 32

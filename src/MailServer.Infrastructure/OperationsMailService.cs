@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Net;
+using System.Linq.Expressions;
 using System.Text.RegularExpressions;
 using MailServer.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -30,6 +31,11 @@ public sealed record OperationsDeliveryPage(IReadOnlyList<OperationsDeliveryRow>
 public sealed record OperationsAttemptRow(int AttemptNumber, bool Succeeded, bool PermanentFailure,
     string? RemoteHost, string? SmtpStatusCode, string? Response, DateTimeOffset CreatedAt);
 public sealed record OperationsAttemptPage(IReadOnlyList<OperationsAttemptRow> Items, int TotalCount);
+public sealed record OperationsRecipientDelivery(long Id, DeliveryStatus Status, int Attempts,
+    DateTimeOffset? NextAttemptAt, string? LastError, long? OriginRuleId, OperationsAttemptRow? LatestAttempt,
+    bool? BouncePending);
+public sealed record OperationsRecipientTracking(string Address, bool OriginalRecipient, IReadOnlyList<QuarantineStatus> Quarantine,
+    IReadOnlyList<OperationsMailboxCopy> MailboxCopies, IReadOnlyList<OperationsRecipientDelivery> Deliveries);
 public sealed record OperationsMailContent(string FromHeader, string Subject, string Headers,
     string Text, bool Truncated, IReadOnlyList<string> Attachments);
 
@@ -121,11 +127,8 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
         {
             var records = await db.QuarantineRecords.IgnoreQueryFilters().AsNoTracking()
                 .Where(x => x.MessageId == id).Select(x => x.RecipientsJson).ToArrayAsync(token);
-            var recipients = records.SelectMany(value =>
-            {
-                try { return JsonSerializer.Deserialize<string[]>(value) ?? []; }
-                catch (JsonException) { return Array.Empty<string>(); }
-            }).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            var recipients = records.SelectMany(ReadQuarantineRecipients)
+                .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
             return new(recipients.Skip((page - 1) * pageSize).Take(pageSize).ToArray(), recipients.Length, page, pageSize);
         }
         IQueryable<string> source = kind == "original"
@@ -165,6 +168,101 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
         return new(rows, count);
     }
 
+    public async Task<OperationsRelatedPage<OperationsRecipientTracking>?> GetRecipientTrackingAsync(
+        long id, int page, int pageSize, CancellationToken token)
+    {
+        page = Math.Clamp(page, 1, 100_000);
+        pageSize = Math.Clamp(pageSize, 1, 100);
+        await using var db = await factory.CreateDbContextAsync(token);
+        if (!await db.Messages.AnyAsync(x => x.Id == id, token)) return null;
+
+        var originals = db.MessageRecipients.AsNoTracking().Where(x => x.MessageId == id)
+            .Select(x => x.Address.ToLower());
+        var copies = db.MailboxMessages.IgnoreQueryFilters().AsNoTracking().Where(x => x.MessageId == id)
+            .Select(x => new
+            {
+                Copy = x,
+                Address = (x.Mailbox.Account.LocalPart + "@" + x.Mailbox.Account.Domain.Name).ToLower()
+            });
+        var jobs = db.DeliveryJobs.AsNoTracking().Where(x => x.MessageId == id);
+        var quarantinedRecords = await db.QuarantineRecords.AsNoTracking()
+            .Where(x => x.MessageId == id).Select(x => new { x.RecipientsJson, x.Status }).ToArrayAsync(token);
+        var quarantineByAddress = quarantinedRecords.SelectMany(record => ReadQuarantineRecipients(record.RecipientsJson)
+            .Where(address => !string.IsNullOrWhiteSpace(address))
+            .Select(address => (Address: address.ToLowerInvariant(), record.Status)))
+            .ToLookup(x => x.Address, x => x.Status, StringComparer.Ordinal);
+
+        var addresses = originals.Union(copies.Select(x => x.Address)).Union(jobs.Select(x => x.Recipient.ToLower()));
+        var skip = (page - 1) * pageSize;
+        int totalCount;
+        string[] pageAddresses;
+        if (quarantineByAddress.Count == 0)
+        {
+            totalCount = await addresses.CountAsync(token);
+            pageAddresses = await addresses.OrderBy(x => x).Skip(skip).Take(pageSize).ToArrayAsync(token);
+        }
+        else
+        {
+            // Quarantine recipients are stored as JSON. Merge their addresses before paging.
+            var recipients = (await addresses.ToArrayAsync(token))
+                .Union(quarantineByAddress.Select(x => x.Key), StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal).ToArray();
+            totalCount = recipients.Length;
+            pageAddresses = recipients.Skip(skip).Take(pageSize).ToArray();
+        }
+        if (pageAddresses.Length == 0) return new([], totalCount, page, pageSize);
+
+        var originalOnPage = (await FilterAddresses(originals, x => x, pageAddresses).Distinct()
+            .ToArrayAsync(token)).ToHashSet(StringComparer.Ordinal);
+        var copiesOnPage = (await FilterAddresses(copies, x => x.Address, pageAddresses).OrderBy(x => x.Copy.Id)
+            .Select(x => new OperationsMailboxCopy(x.Copy.Id, x.Copy.MailboxId, x.Copy.Mailbox.Name, x.Address,
+                x.Copy.Uid, x.Copy.DeletedAt)).ToArrayAsync(token)).ToLookup(x => x.AccountAddress, StringComparer.Ordinal);
+        var jobsOnPage = await FilterAddresses(jobs, x => x.Recipient.ToLower(), pageAddresses)
+            .OrderBy(x => x.CreatedAt).ThenBy(x => x.Id)
+            .Select(x => new
+            {
+                x.Id, Address = x.Recipient.ToLower(), x.Status, x.Attempts, x.NextAttemptAt, x.LastError, x.OriginRuleId,
+                BouncePending = db.BounceNotifications.Where(b => b.JobId == x.Id && b.DeliveryAttempt == x.Attempts)
+                    .Select(b => (bool?)(b.AvailableAt != null)).FirstOrDefault()
+            }).ToArrayAsync(token);
+        var jobIds = jobsOnPage.Select(x => x.Id).ToArray();
+        var latestByJob = new Dictionary<long, OperationsAttemptRow>();
+        if (jobIds.Length > 0)
+        {
+            // Attempt details live in the local log database. Capture at most one row per job.
+            var latest = await db.DeliveryAttempts.AsNoTracking().Where(x => jobIds.Contains(x.DeliveryJobId))
+                .GroupBy(x => x.DeliveryJobId)
+                .Select(group => group.OrderByDescending(x => x.AttemptNumber).ThenByDescending(x => x.Id).First())
+                .ToArrayAsync(token);
+            foreach (var attempt in latest)
+            {
+                latestByJob.Add(attempt.DeliveryJobId, new(attempt.AttemptNumber, attempt.Succeeded,
+                    attempt.PermanentFailure, attempt.RemoteHost, attempt.SmtpStatusCode,
+                    DeliverySessionSummary.SanitizeResponse(attempt.Response), attempt.CreatedAt));
+            }
+        }
+        var deliveriesOnPage = jobsOnPage.ToLookup(x => x.Address, x => new OperationsRecipientDelivery(
+            x.Id, x.Status, x.Attempts, x.Status is DeliveryStatus.Pending or DeliveryStatus.Deferred ? x.NextAttemptAt : null,
+            DeliverySessionSummary.SanitizeResponse(x.LastError), x.OriginRuleId, latestByJob.GetValueOrDefault(x.Id),
+            x.Status == DeliveryStatus.Failed ? x.BouncePending : null), StringComparer.Ordinal);
+
+        var rows = pageAddresses.Select(address => new OperationsRecipientTracking(address, originalOnPage.Contains(address),
+            quarantineByAddress[address].Distinct().Order().ToArray(), copiesOnPage[address].ToArray(),
+            deliveriesOnPage[address].ToArray())).ToArray();
+        return new(rows, totalCount, page, pageSize);
+    }
+
+    private static IQueryable<T> FilterAddresses<T>(IQueryable<T> query, Expression<Func<T, string>> address,
+        IReadOnlyList<string> pageAddresses)
+    {
+        // The MySQL provider cannot map a string collection parameter against these computed
+        // address expressions. Build comparisons for the bounded page using typed string values.
+        Expression predicate = Expression.Constant(false);
+        foreach (var value in pageAddresses)
+            predicate = Expression.OrElse(predicate, Expression.Equal(address.Body, Expression.Constant(value)));
+        return query.Where(Expression.Lambda<Func<T, bool>>(predicate, address.Parameters));
+    }
+
     public async Task<OperationsAttemptPage?> GetAttemptsAsync(long id, long jobId, int page, int pageSize, CancellationToken token)
     {
         await using var db = await factory.CreateDbContextAsync(token);
@@ -178,7 +276,13 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
             .Select(x => new OperationsAttemptRow(x.AttemptNumber, x.Succeeded, x.PermanentFailure,
                 x.RemoteHost, x.SmtpStatusCode, x.Response, x.CreatedAt))
             .ToArrayAsync(token);
-        return new(rows, count);
+        return new(rows.Select(x => x with { Response = DeliverySessionSummary.SanitizeResponse(x.Response) }).ToArray(), count);
+    }
+
+    private static string[] ReadQuarantineRecipients(string json)
+    {
+        try { return JsonSerializer.Deserialize<string[]>(json) ?? []; }
+        catch (JsonException) { return []; }
     }
 
     public async Task<OperationsMailContent?> GetContentAsync(long id, string actor, string action, CancellationToken token)
@@ -201,6 +305,27 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
             return new(message.From.ToString(), message.Subject ?? string.Empty,
                 headers, text, truncated, message.Attachments.Take(100)
                     .Select(x => x.ContentDisposition?.FileName ?? x.ContentType.Name ?? "附件").ToArray());
+        }
+        finally { MimeGate.Release(); }
+    }
+
+    public async Task<MailRulePreview?> PreviewRuleAsync(long messageId, long domainId, long? ruleId,
+        MailRuleInput draft, string actor, MailRuleService rules, CancellationToken token)
+    {
+        await using var db = await factory.CreateDbContextAsync(token);
+        var sample = await db.Messages.AsNoTracking().Where(x => x.Id == messageId)
+            .Select(x => new { x.EnvelopeFrom, x.ReceivedAt, x.Size }).SingleOrDefaultAsync(token);
+        if (sample is null) return null;
+        var recipients = await db.MessageRecipients.AsNoTracking().Where(x => x.MessageId == messageId)
+            .Select(x => x.Address).ToArrayAsync(token);
+        await MimeGate.WaitAsync(token);
+        try
+        {
+            await using var stream = await OpenAuditedAsync(messageId, actor, "operations.mail.rule-preview", token);
+            if (stream is null) return null;
+            using var message = await MimeMessage.LoadAsync(stream, token);
+            var facts = MailRuleService.BuildFacts(message, sample.EnvelopeFrom, recipients, sample.Size, sample.ReceivedAt);
+            return await rules.PreviewAsync(domainId, ruleId, draft, facts, token);
         }
         finally { MimeGate.Release(); }
     }

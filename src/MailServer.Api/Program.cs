@@ -26,11 +26,14 @@ builder.Configuration.AddPortableConfiguration();
 using var snowflakeLease = SnowflakeProcess.Acquire(builder.Configuration, builder.Configuration.GetValue("RunAll:Enabled", false) ? "all" : "api");
 builder.Logging.AddMailServerLogging(builder.Configuration);
 var adminCertificate = AdminWebHosting.ConfigureAdminListeners(builder);
+var webmail = WebmailHosting.Configure(builder);
 builder.Services.AddMailServerInfrastructure(builder.Configuration);
+builder.Services.AddSingleton<DomainProbeService>();
 var runAll = builder.Configuration.GetValue("RunAll:Enabled", false);
 // RunAll 模式用于单进程便携部署；生产拆分部署时 API 只加载管理端相关插件和服务。
 builder.Services.AddMailServerPlugins(builder.Configuration, runAll ? "all" : "api");
 builder.Services.AddMailServerAdminWeb(builder.Configuration);
+builder.Services.AddDevelopmentInbox(builder.Configuration);
 builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = context =>
 {
     context.ProblemDetails.Extensions["traceId"] = context.HttpContext.TraceIdentifier;
@@ -154,6 +157,7 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 });
 
 var app = builder.Build();
+webmail?.Map(app);
 app.UseExceptionHandler();
 app.Use(async (context, next) =>
 {
@@ -378,6 +382,8 @@ app.MapPost("/api/v1/auth/token", async (
 
 var api = app.MapGroup("/api/v1").RequireAuthorization("admin")
     .AddEndpointFilterFactory(RequiredInputValidation.Create);
+api.MapDevelopmentInbox(app.Configuration);
+api.MapDomainProbeEndpoints();
 api.MapPerformanceEndpoints();
 api.MapLocalLogEndpoints();
 
@@ -1358,6 +1364,23 @@ api.MapPost("/domains/{id:long}/rules", async (
     { return Results.BadRequest(new { error = exception.Message }); }
 }).RequireDomainPermission(PermissionCodes.DomainRuleCreate);
 
+api.MapPost("/domains/{id:long}/rules/preview", async (long id, MailRulePreviewRequest request,
+    HttpContext http, MailRuleService rules, OperationsMailService mail, CancellationToken token) =>
+{
+    if (request.MessageId <= 0) return Results.BadRequest(new { error = "请选择要试运行的邮件。" });
+    try
+    {
+        var result = await mail.PreviewRuleAsync(request.MessageId, id, request.RuleId, request.Draft,
+            Actor(http), rules, token);
+        return result is null ? Results.NotFound(new { error = "邮件记录或原文不存在。" }) : Results.Ok(result);
+    }
+    catch (KeyNotFoundException) { return Results.NotFound(new { error = "域名或已保存规则不存在。" }); }
+    catch (Exception exception) when (exception is FormatException or InvalidOperationException)
+    { return Results.BadRequest(new { error = exception.Message }); }
+}).RequireDomainPermission(PermissionCodes.DomainRuleList)
+    .RequirePermission(PermissionCodes.OperationsMailRead)
+    .RequirePermission(PermissionCodes.OperationsMailContentRead);
+
 api.MapPut("/domains/{id:long}/rules/{ruleId:long}", async (
     long id,
     long ruleId,
@@ -1921,6 +1944,11 @@ api.MapGet("/operations/messages", async (string? messageId, string? sender, str
 }).RequirePermission(PermissionCodes.OperationsMailRead);
 api.MapGet("/operations/messages/{id:long}", async (long id, OperationsMailService mail, CancellationToken token) =>
     await mail.GetAsync(id, token) is { } result ? Results.Ok(result) : Results.NotFound())
+    .RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/messages/{id:long}/recipient-tracking", async (long id, int? page, int? pageSize,
+    OperationsMailService mail, CancellationToken token) =>
+    await mail.GetRecipientTrackingAsync(id, page ?? 1, pageSize ?? 25, token) is { } result
+        ? Results.Ok(result) : Results.NotFound())
     .RequirePermission(PermissionCodes.OperationsMailRead);
 api.MapGet("/operations/messages/{id:long}/recipients", async (long id, string kind, int? page, int? pageSize,
     OperationsMailService mail, CancellationToken token) =>
@@ -2570,6 +2598,7 @@ public sealed record DeliveryRetryRequest(int? ExpectedAttempts);
 public sealed record AliasModeBatchRequest(long[] Ids, MailAliasMode Mode);
 public sealed record DomainBatchRequest(long[] DomainIds);
 public sealed record ReorderRulesRequest(MailRuleDirection Direction, long[] RuleIds);
+public sealed record MailRulePreviewRequest(long MessageId, long? RuleId, MailRuleInput Draft);
 public sealed record ApiKeyRequest(string Name, PermissionGrantInput[] Grants, DateTimeOffset? ExpiresAt);
 public sealed record PermissionGrantsRequest(PermissionGrantInput[] Grants);
 public sealed record AdminUserRequest(string UserName, string Password, bool IsEnabled, PermissionGrantInput[] Grants);

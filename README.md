@@ -4,6 +4,8 @@
 
 MailServer 是一个基于 .NET 10 的自托管邮件服务器，提供 SMTP 收发、IMAP 邮箱访问、管理 API 和 Vue 管理后台。SMTP、IMAP、API 和投递 Worker 可以由 CLI 一起启动，也可以独立运行。
 
+[Webmail 网关](webmail_src/README.md)可独立构建和部署，通过 MailServer 的 gRPC 服务登录现有邮箱、查找邮件、阅读正文和下载附件。
+
 ## 部署方式
 
 **Windows 源码包。** 解压后双击 `start-windows.cmd`。脚本会检测符合 `global.json` 的 .NET SDK 和 Node.js 24，缺少时下载并解压到项目的 `.cache/windows-tools/`，再构建并启动。SDK、Node.js、NuGet 和 npm 缓存都留在项目的 `.cache/` 中，不修改系统环境。首次运行需要联网。
@@ -27,6 +29,13 @@ chmod +x mailserver
 **分机部署。** 各节点使用同一 MySQL 业务库，邮件原文通过共享目录或 S3 兼容对象存储访问，配置见[分机部署指南](docs/distributed-deployment.md)。SQLite 适用于单机且只运行一个投递 Worker 的场景。
 
 当前版本需要全新的业务数据库，旧版 GUID 数据库无法直接升级，详见[本机日志与雪花 ID](docs/local-logs-and-snowflake-ids.md)。域名、端口和证书配置见[服务配置](docs/configuration.md)。
+
+## 管理后台工作流
+
+- **邮件规则试运行**。在域名的规则编辑页选择最近邮件，或粘贴「运维中心 → 邮件查询」里的邮件记录 ID。对比已保存规则与草稿的逐项命中结果和拟执行动作。试运行按一封邮件、一条规则评估。
+- **按收件人追踪投递**。在邮件详情查看各地址的本地副本、隔离状态、远端投递结果和下次重试时间。远端响应取自当前节点保留的投递尝试日志。
+- **域名收发验收**。在域名的「DNS 与安全」页面提交测试邮件，查看投递路由、TLS 和远端响应，再用关联回信确认入站链路。
+- **开发测试收件箱**。CI 可创建临时地址，通过本机 SMTP 收信，再用 API 等待并读取正文和附件名。默认关闭，启用方式见[配置文档](docs/configuration.md#开发测试收件箱)。
 
 ## 开发文档
 

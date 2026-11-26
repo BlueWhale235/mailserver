@@ -96,6 +96,30 @@ SMTP 和 IMAP 每个端点也可以配置绑定地址：
 
 SMTP 客户端认证支持 `AUTH PLAIN` 和 `AUTH LOGIN`。Thunderbird 通常可直接使用完整邮箱地址作为用户名。
 
+## 开发测试收件箱
+
+在本机开发或单个 CI 实例中，可以启用独立的 SMTP 捕获端口。该功能默认关闭，适用于 CLI 的 `run api` 和 `run all`。
+
+```json
+{
+  "DevelopmentInbox": {
+    "Enabled": true,
+    "SmtpPort": 2526
+  }
+}
+```
+
+捕获端口只监听 `127.0.0.1`，应用在同一个主机或容器内连接该端口，使用明文 SMTP。捕获的内容保存在当前 API 进程的内存中，到期清理，重启即失效。SMTP 服务只接受已分配的临时地址，每次发送面向一个测试收件箱。
+
+CI 可使用仅授予 `development.inbox.manage` 权限的 API Key。API 请求携带 `X-Api-Key`，读取和删除还需要创建时返回的 `X-Test-Inbox-Key`。
+
+1. 向 `POST /api/v1/development/inboxes?ttlSeconds=600` 创建本次运行的收件箱。响应包含 `id`、`address`、`key`、`expiresAt`、`smtpHost` 和 `smtpPort`。有效期支持 10–3600 秒，默认 600 秒。
+2. 让被测应用使用返回的 SMTP 地址和端口，将测试邮件发送到 `address`。
+3. 请求 `GET /api/v1/development/inboxes/{id}/messages?after=0&waitSeconds=15`，将 `key` 放入 `X-Test-Inbox-Key` 请求头。返回 200 时，可以从 `text` 或 `html` 提取验证码，并断言 `subject` 和 `attachmentNames`。下一次读取把上次返回的 `sequence` 作为 `after`。没有新邮件返回 204，最长等待 30 秒。到期后返回 404。
+4. 测试结束后可请求 `DELETE /api/v1/development/inboxes/{id}`，使用相同的请求头提前清理。
+
+每个实例最多同时保留 32 个收件箱。每个收件箱最多接收 16 封邮件，单封大小上限为 1 MiB。正文最多保留 32,768 字符的纯文本和同等长度的 HTML。字段发生截断时，响应的 `truncated` 为 `true`。
+
 ## 日志
 
 默认同时输出控制台和彩色关键字，并写入按日期切分的纯文本文件：

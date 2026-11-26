@@ -207,7 +207,9 @@ public sealed class DeliveryQueue(
             entry.OriginalValues.SetValues(job);
             entry.State = EntityState.Unchanged;
         }
-        if (completionStatus == DeliveryStatus.Failed && !string.IsNullOrWhiteSpace(job.Sender))
+        if (lease.Job.Message?.SourceType == DomainProbeService.SourceType)
+            await DomainProbeService.RecordOutboundAsync(db, job, diagnostic, result.RemoteHost, safeResponse, cancellationToken);
+        else if (completionStatus == DeliveryStatus.Failed && !string.IsNullOrWhiteSpace(job.Sender))
         {
             db.BounceNotifications.Add(new BounceNotification
             {
@@ -234,6 +236,10 @@ public sealed class DeliveryQueue(
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var now = DateTimeOffset.UtcNow;
+        // MySQL stores this schedule in whole seconds. Truncate so "now" never rounds into the future.
+        var nextAttemptAt = _provider == DatabaseProvider.MySql
+            ? DateTimeOffset.FromUnixTimeSeconds(now.ToUnixTimeSeconds())
+            : now;
         if (!db.Database.IsRelational())
         {
             // EF InMemory is used by service tests; relational providers use the guarded single-statement transition below.
@@ -243,7 +249,7 @@ public sealed class DeliveryQueue(
                 || expectedAttempts is not null && job.Attempts != expectedAttempts)
                 throw new DeliveryStateConflictException("Only failed or deferred jobs without a worker lease can be retried.");
             job.Status = DeliveryStatus.Pending;
-            job.NextAttemptAt = now;
+            job.NextAttemptAt = nextAttemptAt;
             job.LeaseUntil = null;
             job.UpdatedAt = now;
             await db.SaveChangesAsync(cancellationToken);
@@ -257,7 +263,7 @@ public sealed class DeliveryQueue(
                 && (expectedAttempts == null || x.Attempts == expectedAttempts))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, DeliveryStatus.Pending)
-                .SetProperty(x => x.NextAttemptAt, now)
+                .SetProperty(x => x.NextAttemptAt, nextAttemptAt)
                 .SetProperty(x => x.LeaseUntil, (DateTimeOffset?)null)
                 .SetProperty(x => x.UpdatedAt, now), cancellationToken);
         if (changed == 0)

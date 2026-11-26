@@ -157,7 +157,7 @@ public sealed class DirectMxTransport(
             ? await resources.HeavyBudget.AcquireAsync(HeavyOperationRole.Outbound, cancellationToken) : null;
         using var message = await OutboundMessage.LoadAndSignAsync(content, job, dbFactory, srs, cancellationToken, persistent: true);
         heavyLease?.ReleaseHeavy();
-        return await DeliverAcrossMxAsync(hosts, async host =>
+        var result = await DeliverAcrossMxAsync(hosts, async host =>
         {
             // DANE 只有在 MX 查询具备可信 DNSSEC 结果时才启用；否则优先使用 MTA-STS 策略。
             var danePolicy = mxDnssecAuthenticated
@@ -181,6 +181,8 @@ public sealed class DirectMxTransport(
                 }
             }
             string? remoteAddress = null;
+            string? tlsProtocol = null;
+            string? tlsCipherSuite = null;
             try
             {
                 var deliverySecurity = danePolicy is not null || stsPolicy?.Mode == "enforce"
@@ -258,6 +260,11 @@ public sealed class DirectMxTransport(
                         profile.SourceAddresses, cancellationToken, remoteAddresses)).ToString();
                 }
                 }
+                if (client.IsSecure)
+                {
+                    tlsProtocol = client.SslProtocol.ToString();
+                    tlsCipherSuite = client.SslCipherSuite.ToString();
+                }
                 string response;
                 try
                 {
@@ -278,8 +285,6 @@ public sealed class DirectMxTransport(
                                 : DeliveryResult.Temporary(failure.Value.Response, host, diagnostic);
                         }
                 }
-                var tlsProtocol = client.IsSecure ? client.SslProtocol.ToString() : null;
-                var tlsCipherSuite = client.IsSecure ? client.SslCipherSuite.ToString() : null;
                 if (!allowConnectionReuse || connectionPool?.Enabled != true)
                     await client.DisconnectAsync(true, cancellationToken);
                 await RecordTlsEventAsync(
@@ -314,10 +319,10 @@ public sealed class DirectMxTransport(
                     job.Recipient);
                 if ((int)exception.StatusCode >= 500)
                 {
-                    return DeliveryResult.Permanent(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress?.ToString(), SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-permanent", SessionSummary: exception.Message));
+                    return DeliveryResult.Permanent(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-permanent", SessionSummary: exception.Message));
                 }
 
-                return DeliveryResult.Temporary(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress?.ToString(), SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-temporary", SessionSummary: exception.Message));
+                return DeliveryResult.Temporary(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-temporary", SessionSummary: exception.Message));
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -343,6 +348,9 @@ public sealed class DirectMxTransport(
                 return DeliveryResult.Temporary(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic(stage, DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: resultType, SessionSummary: exception.Message));
             }
         }, () => DeliveryResult.Temporary("No MX host accepted the message.", diagnostic: new DeliveryDiagnostic("CONNECT", DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "mx-exhausted")));
+        return result.Diagnostic is { } selectedDiagnostic
+            ? result with { Diagnostic = selectedDiagnostic with { Route = useRelay ? "Relay" : "DirectMx" } }
+            : result;
     }
 
     internal static async Task<DeliveryResult> DeliverAcrossMxAsync(

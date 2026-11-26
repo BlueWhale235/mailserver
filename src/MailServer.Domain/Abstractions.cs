@@ -166,7 +166,10 @@ public sealed record DeliveryDiagnostic(
     string? TlsCipherSuite = null,
     long DurationMilliseconds = 0,
     string? FailureCategory = null,
-    string? SessionSummary = null);
+    string? SessionSummary = null)
+{
+    public string? Route { get; init; }
+}
 
 public sealed record DeliveryResult(
     bool Succeeded,

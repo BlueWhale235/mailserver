@@ -464,6 +464,8 @@ public sealed class InboundMessageService(
             InternalDate = receivedAt
         };
         db.MailboxMessages.Add(item);
+        await DomainProbeService.RecordReplyAsync(db, mimeMessage, envelope, account, originalRecipients,
+            storedMessage, cancellationToken);
         MailboxWriteAccounting.ApplyQuotaDelta(account, descriptor.Size);
         db.QuotaLedger.Add(new QuotaLedgerEntry
         {

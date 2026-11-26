@@ -157,6 +157,7 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
     public DbSet<MailRuleCondition> MailRuleConditions => Set<MailRuleCondition>();
     public DbSet<MailRuleAction> MailRuleActions => Set<MailRuleAction>();
     public DbSet<DomainDnsCheck> DomainDnsChecks => Set<DomainDnsCheck>();
+    public DbSet<DomainDeliveryProbe> DomainDeliveryProbes => Set<DomainDeliveryProbe>();
     public DbSet<Mailbox> Mailboxes => Set<Mailbox>();
     public DbSet<MailboxFolderDeletionJob> MailboxFolderDeletionJobs => Set<MailboxFolderDeletionJob>();
     public DbSet<StoredMessage> Messages => Set<StoredMessage>();
@@ -399,6 +400,27 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
             entity.Property(x => x.LastError).HasMaxLength(4096);
             entity.HasOne(x => x.Domain).WithOne().HasForeignKey<DomainDnsCheck>(x => x.DomainId).OnDelete(DeleteBehavior.Cascade);
             entity.HasQueryFilter(x => x.Domain.DeletedAt == null);
+        });
+
+        modelBuilder.Entity<DomainDeliveryProbe>(entity =>
+        {
+            entity.ToTable("domain_delivery_probes");
+            entity.HasKey(x => x.DomainId);
+            entity.Property(x => x.DomainId).ValueGeneratedNever();
+            entity.Property(x => x.InternetMessageId).HasMaxLength(320);
+            entity.Property(x => x.Sender).HasMaxLength(254);
+            entity.Property(x => x.Recipient).HasMaxLength(254);
+            entity.Property(x => x.Status).HasConversion<string>().HasMaxLength(32);
+            entity.Property(x => x.Route).HasMaxLength(32);
+            entity.Property(x => x.Stage).HasMaxLength(32);
+            entity.Property(x => x.RemoteHost).HasMaxLength(320);
+            entity.Property(x => x.RemoteAddress).HasMaxLength(256);
+            entity.Property(x => x.TlsProtocol).HasMaxLength(32);
+            entity.Property(x => x.TlsCipherSuite).HasMaxLength(128);
+            entity.Property(x => x.SmtpStatusCode).HasMaxLength(16);
+            entity.Property(x => x.SmtpResponse).HasMaxLength(4096);
+            entity.HasOne<MailDomain>().WithOne().HasForeignKey<DomainDeliveryProbe>(x => x.DomainId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<Mailbox>(entity =>
