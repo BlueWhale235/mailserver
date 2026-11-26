@@ -177,6 +177,11 @@ public sealed class InboundMessageService(
                     forwarding.LockedDomains.UnionWith(writeDomains);
                     await using var transaction = await MailboxWriteCoordinator.BeginForAccountsAsync(db,
                         db.ChangeTracker.Entries<MailAccount>().Select(x => x.Entity.Id).ToArray(), cancellationToken);
+                    // Consume the claimed outbox row in the same transaction as local and external deliveries.
+                    if (envelope.BounceClaim is { } claim && await db.BounceNotifications
+                        .Where(x => x.Id == claim.Id && x.Claims == claim.Claim)
+                        .ExecuteDeleteAsync(cancellationToken) != 1)
+                        throw new BounceClaimLostException();
                     if (configurationVersions != await ReadDeliveryVersionsAsync(db, cancellationToken))
                         throw new DeliveryConfigurationChangedException();
                     var accounts = db.ChangeTracker.Entries<MailAccount>().Select(x => x.Entity)

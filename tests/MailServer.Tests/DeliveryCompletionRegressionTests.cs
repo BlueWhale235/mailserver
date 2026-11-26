@@ -117,15 +117,20 @@ public sealed class DeliveryCompletionRegressionTests
         var job = await env.SeedAsync(1);
         var lease = new DeliveryLease(job, job.LeaseOwner!, job.Attempts, job.LeaseUntil!.Value);
         var queue = env.Services.GetRequiredService<IDeliveryQueue>();
-        var notifications = env.Services.GetRequiredService<DeliveryNotificationService>();
-        for (var call = 0; call < 2; call++)
-        {
-            var completion = await queue.CompleteAsync(lease, DeliveryResult.Permanent("550 5.1.1 rejected"), CancellationToken.None);
-            if (completion.Applied && completion.FinalFailure)
-                await notifications.CreateAsync(job.Sender, job.Recipient, "550 5.1.1 rejected", job.Id.ToString(),
-                    job.Attempts, DeliveryNotificationKind.PermanentFailure, CancellationToken.None);
-        }
+        Assert.True((await queue.CompleteAsync(lease, DeliveryResult.Permanent("550 rejected"), default)).FinalFailure);
+        Assert.False((await queue.CompleteAsync(lease, DeliveryResult.Permanent("550 rejected"), default)).Applied);
         await using var verify = await env.Factory.CreateDbContextAsync();
+        var pending = await verify.BounceNotifications.AsNoTracking().SingleAsync(x => x.JobId == job.Id);
+        // A worker claimed the notification and exited. The replacement must fence out that old claim.
+        await verify.BounceNotifications.Where(x => x.Id == pending.Id).ExecuteUpdateAsync(set =>
+            set.SetProperty(x => x.Claims, 1).SetProperty(x => x.AvailableAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        using var worker = ActivatorUtilities.CreateInstance<BounceNotificationWorker>(env.Services);
+        using var competingWorker = ActivatorUtilities.CreateInstance<BounceNotificationWorker>(env.Services);
+        await Task.WhenAll(worker.ProcessNextAsync(default), competingWorker.ProcessNextAsync(default));
+        Assert.False(await verify.BounceNotifications.AnyAsync(x => x.JobId == job.Id));
+        var notifications = env.Services.GetRequiredService<DeliveryNotificationService>();
+        await Assert.ThrowsAsync<BounceClaimLostException>(() => notifications.SubmitAsync(job.Sender, job.Recipient,
+            pending.Reason, job.Id.ToString(), job.Attempts, pending.Kind, (pending.Id, 1), default));
         var notification = Assert.Single(await verify.Messages.Where(x => x.SourceType == "bounce")
             .Where(x => verify.MailboxMessages.Any(m => m.MessageId == x.Id && m.Mailbox.AccountId == env.Account.Id)).ToListAsync());
         Assert.Equal(string.Empty, notification.EnvelopeFrom);
@@ -134,6 +139,40 @@ public sealed class DeliveryCompletionRegressionTests
         Assert.Equal("auto-replied", mime.Headers["Auto-Submitted"]);
         Assert.Equal(job.Sender, Assert.Single(mime.To.Mailboxes).Address);
         Assert.Equal(1, await verify.DeliveryAttempts.CountAsync(x => x.DeliveryJobId == job.Id));
+    }
+
+    [Theory]
+    [MemberData(nameof(RelationalProviders))]
+    public async Task NotificationStoreFailureReschedulesAndQuotaFailureStopsRetries(string provider)
+    {
+        await using var env = await TestEnvironment.CreateAsync(provider);
+        var job = await env.SeedAsync(1);
+        var lease = new DeliveryLease(job, job.LeaseOwner!, job.Attempts, job.LeaseUntil!.Value);
+        await env.Services.GetRequiredService<IDeliveryQueue>().CompleteAsync(lease, DeliveryResult.Permanent("550 rejected"), default);
+        var failing = new FailingNotificationStore();
+        var notifications = ActivatorUtilities.CreateInstance<DeliveryNotificationService>(env.Services, failing);
+        using var worker = ActivatorUtilities.CreateInstance<BounceNotificationWorker>(env.Services, notifications);
+        Assert.True(await worker.ProcessNextAsync(default));
+        await using var db = await env.Factory.CreateDbContextAsync();
+        var query = db.BounceNotifications.AsNoTracking().Where(x => x.JobId == job.Id);
+        var retry = await query.SingleAsync();
+        Assert.True(retry.AvailableAt > DateTimeOffset.UtcNow);
+        Assert.Equal("Temporary store failure", retry.LastError);
+        await query.ExecuteUpdateAsync(set => set.SetProperty(x => x.AvailableAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        failing.Error = new MailboxQuotaExceededException(job.Sender);
+        Assert.True(await worker.ProcessNextAsync(default));
+        var terminal = await query.SingleAsync();
+        Assert.Null(terminal.AvailableAt);
+        Assert.Equal(2, terminal.Claims);
+        Assert.Contains("quota exceeded", terminal.LastError);
+    }
+
+    private sealed class FailingNotificationStore : IInboundMessageService
+    {
+        public Exception Error { get; set; } = new IOException("Temporary store failure");
+        public Task<bool> IsLocalRecipientAsync(string address, CancellationToken token) => throw new NotSupportedException();
+        public Task<InboundAcceptance> AcceptAsync(InboundEnvelope envelope, Stream content, CancellationToken token)
+            => Task.FromException<InboundAcceptance>(Error);
     }
 
     [Theory]
@@ -241,6 +280,7 @@ public sealed class DeliveryCompletionRegressionTests
                         .Select(x => new { x.Id, x.MessageId }).ToListAsync();
                     references.AddRange(owned.Select(x => (x.Id, x.MessageId)));
                 }
+                await db.BounceNotifications.Where(x => x.Sender == Account.LocalPart + "@" + Account.Domain.Name).ExecuteDeleteAsync();
                 foreach (var id in _messageIds) await db.DeliveryJobs.IgnoreQueryFilters().Where(x => x.MessageId == id).ExecuteDeleteAsync();
                 // Delete exact owned IDs: navigation-based bulk deletes can produce
                 // a self-referencing target subquery which MySQL rejects.

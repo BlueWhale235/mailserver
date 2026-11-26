@@ -146,6 +146,7 @@ public sealed record InboundEnvelope(
     long? AuthenticatedAccountId = null)
 {
     public string? SourceType { get; init; }
+    internal (long Id, int Claim)? BounceClaim { get; init; }
 }
 
 /// <summary>

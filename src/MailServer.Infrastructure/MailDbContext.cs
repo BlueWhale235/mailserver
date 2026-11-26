@@ -164,6 +164,7 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
     public DbSet<MessageSearchRecord> MessageSearchRecords => Set<MessageSearchRecord>();
     public DbSet<MessageFetchMetadata> MessageFetchMetadata => Set<MessageFetchMetadata>();
     public DbSet<MailboxMessage> MailboxMessages => Set<MailboxMessage>();
+    public DbSet<BounceNotification> BounceNotifications => Set<BounceNotification>();
     public DbSet<DeliveryJob> DeliveryJobs => Set<DeliveryJob>();
     public DbSet<DeliveryAttempt> DeliveryAttempts => Logs.Set<DeliveryAttempt>();
     public DbSet<SrsAddressMapping> SrsAddressMappings => Set<SrsAddressMapping>();
@@ -543,6 +544,16 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
             entity.HasOne(x => x.Mailbox).WithMany().HasForeignKey(x => x.MailboxId).OnDelete(DeleteBehavior.Cascade);
             entity.HasOne(x => x.Message).WithMany().HasForeignKey(x => x.MessageId).OnDelete(DeleteBehavior.Restrict);
             entity.HasQueryFilter(x => x.DeletedAt == null);
+        });
+
+        modelBuilder.Entity<BounceNotification>(entity =>
+        {
+            entity.ToTable("bounce_notifications");
+            entity.HasKey(x => x.Id);
+            entity.HasIndex(x => new { x.JobId, x.DeliveryAttempt }).IsUnique();
+            entity.HasIndex(x => new { x.AvailableAt, x.Id });
+            entity.Property(x => x.Sender).HasMaxLength(320);
+            entity.Property(x => x.Recipient).HasMaxLength(320);
         });
 
         modelBuilder.Entity<DeliveryJob>(entity =>

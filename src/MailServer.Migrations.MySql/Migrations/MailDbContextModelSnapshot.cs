@@ -1631,6 +1631,53 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.ToTable("tls_report_deliveries", (string)null);
                 });
 
+            modelBuilder.Entity("MailServer.Infrastructure.BounceNotification", b =>
+                {
+                    b.Property<long>("Id")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset?>("AvailableAt")
+                        .HasColumnType("datetime");
+
+                    b.Property<int>("Claims")
+                        .HasColumnType("int");
+
+                    b.Property<int>("DeliveryAttempt")
+                        .HasColumnType("int");
+
+                    b.Property<long>("JobId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("int");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("longtext");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasColumnType("longtext");
+
+                    b.Property<string>("Recipient")
+                        .IsRequired()
+                        .HasMaxLength(320)
+                        .HasColumnType("varchar(320)");
+
+                    b.Property<string>("Sender")
+                        .IsRequired()
+                        .HasMaxLength(320)
+                        .HasColumnType("varchar(320)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AvailableAt", "Id");
+
+                    b.HasIndex("JobId", "DeliveryAttempt")
+                        .IsUnique();
+
+                    b.ToTable("bounce_notifications", (string)null);
+                });
+
             modelBuilder.Entity("MailServer.Domain.DeliveryJob", b =>
                 {
                     b.HasOne("MailServer.Domain.StoredMessage", "Message")

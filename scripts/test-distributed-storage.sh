@@ -33,7 +33,7 @@ done
 if [[ "$ready" != true ]]; then echo 'MySQL startup timed out.' >&2; exit 1; fi
 docker run --rm --name "$run-sdk" --network "$run" \
   -v "$repo:/repo:ro" -v "$run-work:/work" -w /work \
-  -e 'MAILSERVER_TEST_MYSQL_CONNECTION=Server=db;Database=mailserver_acceptance;User ID=root;Password=mailserver-test-secret;SslMode=Disabled' \
+  -e 'MAILSERVER_TEST_MYSQL_CONNECTION=Server=db;Database=mailserver_acceptance;User ID=root;Password=mailserver-test-secret;SslMode=Required' \
   -e MAILSERVER_TEST_S3_URL=http://storage:9000 \
   "$sdk_image" bash -lc '
 set -euo pipefail
@@ -43,5 +43,11 @@ for ((i=0; i<60; i++)); do
 done
 curl --fail --silent http://storage:9000/minio/health/ready >/dev/null
 tar -C /repo --exclude=node_modules --exclude=bin --exclude=obj --exclude=builds -cf - src tests Directory.Build.props Directory.Packages.props MailServer.slnx | tar -xf -
-dotnet test tests/MailServer.Tests/MailServer.Tests.csproj -c Release -p:SkipAdminBuild=true --filter "FullyQualifiedName~S3IntegrationTests|FullyQualifiedName~DistributedStorageTests"
+original_connection="$MAILSERVER_TEST_MYSQL_CONNECTION"
+export MAILSERVER_TEST_MYSQL_CONNECTION="${original_connection/mailserver_acceptance/mailserver_acceptance_mysql}"
+dotnet test tests/MailServer.Tests/MailServer.Tests.csproj -c Release -p:SkipAdminBuild=true --filter "FullyQualifiedName~MySqlAcceptanceTests"
+export MAILSERVER_TEST_MYSQL_CONNECTION="${original_connection/mailserver_acceptance/mailserver_acceptance_completion}"
+dotnet test tests/MailServer.Tests/MailServer.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~DeliveryCompletionRegressionTests"
+export MAILSERVER_TEST_MYSQL_CONNECTION="$original_connection"
+dotnet test tests/MailServer.Tests/MailServer.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~S3IntegrationTests|FullyQualifiedName~DistributedStorageTests"
 '

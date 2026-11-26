@@ -68,7 +68,7 @@ if (runAll)
     builder.Services.Configure<SmtpServerOptions>(builder.Configuration.GetSection(SmtpServerOptions.SectionName));
     builder.Services.Configure<SmtpAbuseOptions>(builder.Configuration.GetSection(SmtpAbuseOptions.SectionName));
     builder.Services.Configure<ImapServerOptions>(builder.Configuration.GetSection(ImapServerOptions.SectionName));
-    builder.Services.AddSingleton<BounceService>();
+    builder.Services.AddHostedService<BounceNotificationWorker>();
     builder.Services.AddHostedService<SmtpServerService>();
     builder.Services.AddHostedService<ImapServerService>();
     builder.Services.AddHostedService<DeliveryWorker>();

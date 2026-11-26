@@ -1317,6 +1317,38 @@ public sealed class ProtocolAndPluginTests
     }
 
     [Fact]
+    public async Task SearchSizeBoundariesAndTailFetchPreserveSequenceAndUid()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-search-size-{Guid.NewGuid()}");
+        try
+        {
+            var scenario = await CreateImapInboxScenarioAsync(root);
+            await AddInboxMessageAsync(scenario.Factory, scenario.Store, scenario.MailboxId, 3, "Subject: medium\r\n\r\nmedium");
+            await AddInboxMessageAsync(scenario.Factory, scenario.Store, scenario.MailboxId, 10, "Subject: large\r\n\r\nlarge");
+            await using (var db = await scenario.Factory.CreateDbContextAsync())
+            {
+                foreach (var item in await db.MailboxMessages.Include(x => x.Message)
+                             .Where(x => x.MailboxId == scenario.MailboxId).ToListAsync())
+                    item.Message.Size = item.Uid == 1 ? 99 : item.Uid == 3 ? 100 : 101;
+                await db.SaveChangesAsync();
+            }
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+            foreach (var command in new[] { "A1 SEARCH SMALLER 100", "A2 UID SEARCH LARGER 100",
+                         "A3 SEARCH UNKNOWN", "A4 SEARCH LARGER -2", "A5 FETCH 2:* (UID)" })
+                await scenario.Service.ExecuteLineAsync(connection, scenario.State, command, "local",
+                    ConnectionSecurity.StartTls, true, CancellationToken.None);
+            Assert.Contains("* SEARCH 1\r\n", stream.OutputText);
+            Assert.Contains("* SEARCH 10\r\n", stream.OutputText);
+            Assert.Contains("A3 BAD", stream.OutputText);
+            Assert.Contains("A4 BAD", stream.OutputText);
+            Assert.Contains("* 2 FETCH (UID 3 MODSEQ", stream.OutputText);
+            Assert.Contains("* 3 FETCH (UID 10 MODSEQ", stream.OutputText);
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task ImapEmptyMailboxCommandsReturnEmptyResults()
     {
         var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-empty-{MailServer.Domain.SnowflakeIds.NewId()}");

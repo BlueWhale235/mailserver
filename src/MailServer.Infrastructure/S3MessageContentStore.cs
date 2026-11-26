@@ -18,6 +18,10 @@ public sealed class S3MessageContentStore : IMessageContentStore, IMessageStorag
     private readonly string _root, _prefix;
     private readonly SemaphoreSlim _transfers;
     private readonly SemaphoreSlim _readers;
+    private readonly LinkedList<(string Path, long Size)> _recency = new();
+    private readonly Dictionary<string, LinkedListNode<(string Path, long Size)>> _cached = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private long _cachedBytes;
     private readonly SemaphoreSlim _cacheGate = new(1, 1);
     private readonly AsyncKeyedLock<string> _loads = new();
     private readonly FileStream _directoryLease;
@@ -39,7 +43,9 @@ public sealed class S3MessageContentStore : IMessageContentStore, IMessageStorag
         try
         {
             foreach (var file in Directory.EnumerateFiles(_root, "*.partial")) File.Delete(file);
-            TrimCache(0);
+            foreach (var file in new DirectoryInfo(_root).EnumerateFiles("*.eml").OrderBy(x => x.LastWriteTimeUtc))
+                Track(file.FullName, file.Length);
+            TrimCache(0, 4096);
         }
         catch { _directoryLease.Dispose(); _transfers.Dispose(); _readers.Dispose(); throw; }
     }
@@ -113,11 +119,15 @@ public sealed class S3MessageContentStore : IMessageContentStore, IMessageStorag
         await _cacheGate.WaitAsync(token);
         try
         {
-            if (File.Exists(cached) && new FileInfo(cached).Length == metadata.ContentLength)
+            if (_cached.TryGetValue(cached, out var node) && File.Exists(cached)
+                && node.Value.Size == metadata.ContentLength && new FileInfo(cached).Length == metadata.ContentLength)
             {
                 File.SetLastWriteTimeUtc(cached, DateTime.UtcNow);
+                _recency.Remove(node);
+                _recency.AddLast(node);
                 return Open(cached);
             }
+            if (node is not null) RemoveCached(cached);
         }
         finally { _cacheGate.Release(); }
         await _transfers.WaitAsync(token);
@@ -137,8 +147,9 @@ public sealed class S3MessageContentStore : IMessageContentStore, IMessageStorag
             {
                 if (size <= _options.CacheBytes)
                 {
-                    TrimCache(size);
+                    TrimCache(size, 4095);
                     File.Move(partial, cached, overwrite: true);
+                    Track(cached, size);
                     return Open(cached);
                 }
                 // Large objects bypass retention; their temporary file is deleted with the stream.
@@ -154,17 +165,28 @@ public sealed class S3MessageContentStore : IMessageContentStore, IMessageStorag
     private static FileStream Open(string path) => new(path, FileMode.Open, FileAccess.Read,
         FileShare.Read | FileShare.Delete, 65536, FileOptions.Asynchronous | FileOptions.RandomAccess);
 
-    private void TrimCache(long incoming)
+    // The directory lease makes this process the sole cache writer; the gate protects both indexes.
+    private void Track(string path, long size)
     {
-        var files = new DirectoryInfo(_root).EnumerateFiles("*.eml").OrderBy(x => x.LastWriteTimeUtc).ToArray();
-        var bytes = files.Sum(x => x.Length);
-        var count = files.Length;
-        foreach (var file in files)
+        _cached.Add(path, _recency.AddLast((path, size)));
+        _cachedBytes += size;
+    }
+
+    private void RemoveCached(string path)
+    {
+        File.Delete(path);
+        if (_cached.Remove(path, out var node))
         {
-            if (bytes + incoming <= _options.CacheBytes && count < 4096) break;
-            var length = file.Length;
-            file.Delete(); bytes -= length; count--;
+            _recency.Remove(node);
+            _cachedBytes -= node.Value.Size;
         }
+    }
+
+    private void TrimCache(long incoming, int maximumExisting)
+    {
+        while (_recency.First is { } oldest &&
+               (_cachedBytes > _options.CacheBytes - incoming || _cached.Count > maximumExisting))
+            RemoveCached(oldest.Value.Path);
     }
 
     public async Task<bool> ExistsAsync(string key, CancellationToken token)
@@ -207,7 +229,7 @@ public sealed class S3MessageContentStore : IMessageContentStore, IMessageStorag
         if (await db.Messages.AnyAsync(x => x.ContentKey == key, token)) return false;
         await _client.DeleteObjectAsync(_options.Bucket, objectKey, token);
         await _cacheGate.WaitAsync(token);
-        try { File.Delete(Path.Combine(_root, key + ".eml")); }
+        try { RemoveCached(Path.Combine(_root, key + ".eml")); }
         finally { _cacheGate.Release(); }
         return true;
     }

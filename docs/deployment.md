@@ -4,6 +4,12 @@
 
 [返回文档索引](README.md)
 
+## 升级外发退信队列
+
+已有雪花 ID 数据库升级时，先停旧版 Worker（单进程部署则停整个服务），用新版 CLI 运行 `mailserver db update`，再启动新版服务。SQLite 和 MySQL 都会新增 `bounce_notifications` 表。从新版 Worker 开始处理的最终失败投递会登记退信，历史失败任务不会补发。
+
+退信成功入库后，系统在同一个事务中移除待办。临时存储错误会退避重试。目的邮箱超限等终止情况可通过待办的 `LastError` 查看原因，此时 `AvailableAt` 为空。
+
 ## Docker
 
 Docker Compose 文件面向源码仓库使用，会在本机从 `src` 构建各服务镜像。便携发布包不包含源码、Dockerfile 或 Compose 构建上下文。

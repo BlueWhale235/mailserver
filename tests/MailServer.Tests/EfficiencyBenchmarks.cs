@@ -29,23 +29,27 @@ public sealed class EfficiencyBenchmarks(ITestOutputHelper output)
             .UseSqlite($"Data Source={path};Pooling=False").AddInterceptors(counter).Options);
         try
         {
-            long accountId;
+            long accountId, mailboxId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.EnsureCreatedAsync();
                 var mailbox = new Mailbox { Name = "INBOX", Account = new MailAccount
                 { LocalPart = "bench", PasswordHash = "unused", Domain = new MailDomain { Name = "bench.example" } } };
                 var stored = new StoredMessage { ContentKey = "bench", EnvelopeFrom = "a@bench.example", Size = 1 };
+                mailbox.MessageCount = mailboxSize;
+                mailbox.UnseenCount = mailboxSize / 2;
+                mailbox.UidNext = mailboxSize + 1;
                 db.AddRange(mailbox, stored);
                 db.DeliveryJobs.Add(new DeliveryJob { Message = stored, Sender = "a@bench.example", Recipient = "b@bench.example" });
                 await db.SaveChangesAsync();
                 accountId = mailbox.AccountId;
+                mailboxId = mailbox.Id;
                 var ticks = DateTimeOffset.UtcNow.UtcDateTime.Ticks;
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                     WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < {mailboxSize})
-                    INSERT INTO mailbox_messages (Id, MailboxId, MessageId, Uid, Flags, ModSeq, InternalDate)
+                    INSERT INTO mailbox_messages (Id, MailboxId, MessageId, Uid, Flags, ModSeq, InternalDate, QuotaReleased)
                     SELECT n, {mailbox.Id}, {stored.Id}, n,
-                    CASE WHEN n % 2 = 0 THEN '\Seen' ELSE '' END, 1, {ticks} FROM seq
+                    CASE WHEN n % 2 = 0 THEN '\Seen' ELSE '' END, 1, {ticks}, 0 FROM seq
                     """);
             }
             var admin = new AdminApplicationService(factory, null!, null!, null!, null!, null!, null!, null!, null!);
@@ -58,6 +62,16 @@ public sealed class EfficiencyBenchmarks(ITestOutputHelper output)
                 var result = await mailboxService.SelectAsync(accountId, "INBOX", CancellationToken.None);
                 Assert.Equal(mailboxSize, result!.Exists);
                 Assert.Equal(mailboxSize / 2, result.Unseen);
+            });
+
+            await Measure($"mailbox-tail-fetch-{mailboxSize}", async () =>
+            {
+                var before = counter.Reads;
+                var rows = await mailboxService.FetchAsync(mailboxId, $"{mailboxSize - 9}:*", false, default);
+                Assert.Equal(10, rows.Count);
+                Assert.Equal(mailboxSize - 9, rows[0].Sequence);
+                Assert.Equal(mailboxSize, rows[^1].Uid);
+                Assert.InRange(counter.Reads - before, 1, 3);
             });
 
             async Task Measure(string name, Func<Task> action)

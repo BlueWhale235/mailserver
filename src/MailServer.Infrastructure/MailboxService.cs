@@ -376,6 +376,19 @@ public sealed partial class MailboxService(
                     }
                 }
             }
+            else if (ranges.Count == 1 && ranges[0].Start > 0 && ranges[0].Start <= maximum
+                && maximum - ranges[0].Start < 256)
+            {
+                var (start, end) = ranges[0];
+                var last = Math.Min(maximum, end);
+                var page = await baseQuery.OrderByDescending(x => x.Uid)
+                    .Skip((int)(maximum - last)).Take((int)(last - start + 1))
+                    .Select(x => new MailboxItem(x.Id, 0, x.Uid, x.Flags, x.ModSeq,
+                        x.InternalDate, x.Message.Size, x.Message.ContentKey, x.MessageId))
+                    .ToListAsync(cancellationToken);
+                for (var i = page.Count - 1; i >= 0; i--)
+                    await snapshot.AddAsync(page[i] with { Sequence = last - i }, cancellationToken);
+            }
             else if (ranges.Count > 0)
             {
                 var lastUid = long.MinValue;
@@ -431,16 +444,14 @@ public sealed partial class MailboxService(
             if (searchDb.Database.IsRelational())
                 return await SearchFlagsAsync(searchDb, mailboxId, flag, hasFlag, useUid, cancellationToken);
         }
-        if (TryParseDateSearch(criteria, out var dateOperator, out var searchDate)
-            && searchDate.Year is >= 3 and <= 9997)
+        var dateSearch = TryParseDateSearch(criteria, out var operatorName, out var date);
+        if (dateSearch && date.Year is >= 3 and <= 9997)
         {
             await using var searchDb = await dbFactory.CreateDbContextAsync(cancellationToken);
             if (searchDb.Database.IsSqlite())
-                return await SearchSqliteDatesAsync(searchDb, mailboxId, dateOperator, searchDate,
+                return await SearchSqliteDatesAsync(searchDb, mailboxId, operatorName, date,
                     useUid, cancellationToken);
         }
-        await using var snapshot = await CreateFetchSnapshotAsync(mailboxId, "1:*", false, cancellationToken);
-        var dateSearch = TryParseDateSearch(criteria, out var operatorName, out var date);
         var charset = "UTF-8";
         var headerName = string.Empty;
         var headerNeedle = string.Empty;
@@ -449,6 +460,29 @@ public sealed partial class MailboxService(
         var textSearch = !dateSearch && !headerSearch && TryParseTextSearch(criteria, out charset, out bodyNeedle);
         if ((headerSearch || textSearch) && !IsSupportedSearchCharset(charset))
             throw new InvalidOperationException($"Unsupported search charset: {charset}.");
+        var tokens = criteria.Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 2 && tokens[0].ToUpperInvariant() is "LARGER" or "SMALLER"
+            && long.TryParse(tokens[1], NumberStyles.None, CultureInfo.InvariantCulture, out var size))
+        {
+            var larger = tokens[0].Equals("LARGER", StringComparison.OrdinalIgnoreCase);
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+            var messages = db.MailboxMessages.AsNoTracking().Where(x => x.MailboxId == mailboxId);
+            if (useUid)
+                return await messages.Where(x => larger ? x.Message.Size > size : x.Message.Size < size)
+                    .OrderBy(x => x.Uid).Select(x => x.Uid).ToListAsync(cancellationToken);
+            var sizes = messages.OrderBy(x => x.Uid).Select(x => x.Message.Size).AsAsyncEnumerable();
+            var sequences = new List<long>();
+            long sequence = 0;
+            await foreach (var bytes in sizes.WithCancellation(cancellationToken))
+            {
+                sequence++;
+                if (larger ? bytes > size : bytes < size) sequences.Add(sequence);
+            }
+            return sequences;
+        }
+        if (!dateSearch && !headerSearch && !textSearch && flag.Length == 0 && normalized != "ALL")
+            throw new FormatException("Invalid or unsupported SEARCH criteria.");
+        await using var snapshot = await CreateFetchSnapshotAsync(mailboxId, "1:*", false, cancellationToken);
         var normalizedNeedle = headerSearch ? NormalizeSearchText(headerNeedle)
             : textSearch ? NormalizeSearchText(bodyNeedle) : string.Empty;
         var matches = new List<long>();
@@ -520,21 +554,8 @@ public sealed partial class MailboxService(
                                 .Contains(normalizedNeedle, StringComparison.Ordinal);
                     }
                 }
-                else if (normalized != "ALL")
-                {
-                    selected = normalized switch
-                    {
-                        "SEEN" => HasFlag(item.Flags, "\\Seen"),
-                        "UNSEEN" => !HasFlag(item.Flags, "\\Seen"),
-                        "DELETED" => HasFlag(item.Flags, "\\Deleted"),
-                        "UNDELETED" => !HasFlag(item.Flags, "\\Deleted"),
-                        "FLAGGED" => HasFlag(item.Flags, "\\Flagged"),
-                        "UNFLAGGED" => !HasFlag(item.Flags, "\\Flagged"),
-                        "ANSWERED" => HasFlag(item.Flags, "\\Answered"),
-                        "UNANSWERED" => !HasFlag(item.Flags, "\\Answered"),
-                        _ => true
-                    };
-                }
+                else if (flag.Length > 0)
+                    selected = HasFlag(item.Flags, flag) == hasFlag;
                 if (selected) matches.Add(useUid ? item.Uid : item.Sequence);
             }
             batch.Clear();
@@ -575,7 +596,7 @@ public sealed partial class MailboxService(
             SELECT ranked.Uid, ranked.SequenceNumber
             FROM (
                 SELECT Uid, Flags, ROW_NUMBER() OVER (ORDER BY Uid) AS SequenceNumber
-                FROM mailbox_messages WHERE MailboxId = @mailbox
+                FROM mailbox_messages WHERE MailboxId = @mailbox AND DeletedAt IS NULL
             ) AS ranked
             WHERE {position} {(hasFlag ? ">" : "=")} 0
             ORDER BY ranked.Uid
@@ -603,7 +624,7 @@ public sealed partial class MailboxService(
             SELECT ranked.Uid, ranked.SequenceNumber, ranked.InternalDate
             FROM (
                 SELECT Uid, InternalDate, ROW_NUMBER() OVER (ORDER BY Uid) AS SequenceNumber
-                FROM mailbox_messages WHERE MailboxId = @mailbox
+                FROM mailbox_messages WHERE MailboxId = @mailbox AND DeletedAt IS NULL
             ) AS ranked
             WHERE ranked.InternalDate >= @lower AND ranked.InternalDate < @upper
             ORDER BY ranked.Uid
@@ -1429,6 +1450,7 @@ public sealed partial class MailboxService(
         var result = new List<string>();
         var current = new StringBuilder();
         var quoted = false;
+        var started = false;
         var escaped = false;
         foreach (var character in criteria)
         {
@@ -1447,25 +1469,29 @@ public sealed partial class MailboxService(
 
             if (character == '"')
             {
+                started = true;
                 quoted = !quoted;
                 continue;
             }
 
             if (!quoted && char.IsWhiteSpace(character))
             {
-                if (current.Length > 0)
+                if (started)
                 {
                     result.Add(current.ToString());
                     current.Clear();
+                    started = false;
                 }
 
                 continue;
             }
 
+            started = true;
             current.Append(character);
         }
 
-        if (current.Length > 0)
+        if (quoted || escaped) throw new FormatException("Unterminated SEARCH string.");
+        if (started)
         {
             result.Add(current.ToString());
         }

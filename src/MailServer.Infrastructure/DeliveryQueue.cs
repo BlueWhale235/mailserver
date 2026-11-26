@@ -180,6 +180,9 @@ public sealed class DeliveryQueue(
             var jitter = 0.8 + Random.Shared.NextDouble() * 0.4;
             var delayMinutes = Math.Min(Math.Pow(2, Math.Max(0, job.Attempts - 1)) * jitter, 360);
             job.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(delayMinutes);
+            // MySQL's DATETIME schedule has whole-second precision. Record the same instant in the local attempt log.
+            if (_provider == DatabaseProvider.MySql)
+                job.NextAttemptAt = DateTimeOffset.FromUnixTimeSeconds(job.NextAttemptAt.ToUnixTimeSeconds());
             attempt.NextRetryAt = job.NextAttemptAt;
         }
 
@@ -203,6 +206,14 @@ public sealed class DeliveryQueue(
             var entry = db.Entry(job);
             entry.OriginalValues.SetValues(job);
             entry.State = EntityState.Unchanged;
+        }
+        if (completionStatus == DeliveryStatus.Failed && !string.IsNullOrWhiteSpace(job.Sender))
+        {
+            db.BounceNotifications.Add(new BounceNotification
+            {
+                JobId = job.Id, DeliveryAttempt = job.Attempts, Sender = job.Sender, Recipient = job.Recipient,
+                Reason = safeResponse ?? string.Empty, Kind = DeliveryNotificationService.SelectKind(result.PermanentFailure, diagnostic?.EnhancedStatusCode)
+            });
         }
         await db.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);

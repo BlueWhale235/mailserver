@@ -14,7 +14,6 @@ public sealed class DeliveryWorker(
     IMessageContentStore contentStore,
     IOutboundTransport transport,
     PluginPipeline pipeline,
-    BounceService bounceService,
     SystemSettingsService settings,
     IOptions<DeliveryOptions> deliveryDefaults,
     ILogger<DeliveryWorker> logger,
@@ -249,24 +248,6 @@ public sealed class DeliveryWorker(
                     result.PermanentFailure,
                     result.Response);
             }
-
-            if (!result.Succeeded && completion.FinalFailure)
-            {
-                // 最终失败才生成退信，避免临时网络故障时提前通知发件人。
-                logger.LogWarning(
-                    "Delivery job {JobId} reached final failure state; creating bounce for sender={Sender}, recipient={Recipient}.",
-                    job.Id,
-                    job.Sender,
-                    job.Recipient);
-                try
-                {
-                    await bounceService.CreateAsync(job, result.Response, result.PermanentFailure, cancellationToken, result.Diagnostic?.EnhancedStatusCode);
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    logger.LogError(exception, "Unable to create final bounce for delivery job {JobId}.", job.Id);
-                }
-            }
         }
         finally
         {
@@ -355,15 +336,4 @@ public sealed class DeliveryWorker(
             attemptCancellation.Cancel();
         }
     }
-}
-
-/// <summary>
-/// 退信生成服务。退信重新走入站链路，保证它也会被存储、规则处理和审计记录。
-/// </summary>
-public sealed class BounceService(DeliveryNotificationService notifications)
-{
-    public Task CreateAsync(DeliveryJob failedJob, string reason, bool permanentFailure,
-        CancellationToken cancellationToken, string? enhancedStatusCode = null) =>
-        notifications.CreateAsync(failedJob.Sender, failedJob.Recipient, reason, failedJob.Id.ToString(),
-            failedJob.Attempts, DeliveryNotificationService.SelectKind(permanentFailure, enhancedStatusCode), cancellationToken);
 }

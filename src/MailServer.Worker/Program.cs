@@ -7,7 +7,7 @@ using var snowflakeLease = SnowflakeProcess.Acquire(builder.Configuration, "work
 builder.Logging.AddMailServerLogging(builder.Configuration);
 builder.Services.AddMailServerInfrastructure(builder.Configuration, "worker");
 builder.Services.AddMailServerPlugins(builder.Configuration, "worker");
-builder.Services.AddSingleton<BounceService>();
+builder.Services.AddHostedService<BounceNotificationWorker>();
 builder.Services.AddHostedService<DeliveryWorker>();
 
 var host = builder.Build();

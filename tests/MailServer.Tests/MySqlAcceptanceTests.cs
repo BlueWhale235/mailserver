@@ -7,6 +7,15 @@ using Xunit;
 
 namespace MailServer.Tests;
 
+public sealed class MySqlFactAttribute : FactAttribute
+{
+    public MySqlFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")))
+            Skip = "Requires an isolated MySQL acceptance database.";
+    }
+}
+
 public sealed class MySqlAcceptanceTests
 {
     [Fact]
@@ -52,11 +61,10 @@ public sealed class MySqlAcceptanceTests
             Assert.Equal("text", entity.FindProperty(propertyName)?.GetColumnType());
     }
 
-    [Fact]
+    [MySqlFact]
     public async Task MySqlMigrationVersionContentionAndTwoWorkerLeases()
     {
-        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connection)) return; // Opt-in: the wrapper script requires this value.
+        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")!;
         if (!connection.Contains("mailserver_acceptance", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("MySQL acceptance tests require an isolated mailserver_acceptance database.");
         var root = Path.Combine(Path.GetTempPath(), $"mailserver-mysql-acceptance-{MailServer.Domain.SnowflakeIds.NewId()}");
@@ -221,17 +229,20 @@ public sealed class MySqlAcceptanceTests
             await foreach (var item in snapshot.ReadAsync(CancellationToken.None)) items.Add(item);
             Assert.Equal([(1L, 1L), (3L, 2L)], items.Select(x => (x.Uid, x.Sequence)).ToArray());
         }
+        var tail = await mailboxService.FetchAsync(mailboxId, "2:*", false, default);
+        Assert.Equal([(3L, 2L)], tail.Select(x => (x.Uid, x.Sequence)).ToArray());
+        Assert.Equal([1, 2], await mailboxService.SearchAsync(mailboxId, "UNSEEN", false, default));
+        Assert.Equal([1, 3], await mailboxService.SearchAsync(mailboxId, "SMALLER 1000000", true, default));
         var administration = provider.GetRequiredService<AdminApplicationService>();
         Assert.True((await administration.GetDeliveryQueueSummaryAsync(CancellationToken.None)).Processing >= 4);
         Assert.Equal([1, 3], await indexedMailbox.SearchAsync(mailboxId, "BODY needle", true, CancellationToken.None));
         Assert.Equal(7, (await administration.GetOverviewTrafficAsync(7, CancellationToken.None)).Buckets.Count);
         Assert.True((await administration.GetDashboardAsync(CancellationToken.None)).Domains >= 1);
     }
-    [Fact]
+    [MySqlFact]
     public async Task OrderedDomainWriterLocksKeepConcurrentQuotaUpdatesExact()
     {
-        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")!;
         if (!connection.Contains("mailserver_acceptance", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("An isolated acceptance database is required.");
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -265,11 +276,10 @@ public sealed class MySqlAcceptanceTests
             Assert.Equal(1600, await verify.Domains.Where(x => x.Id == id).Select(x => x.UsedBytes).SingleAsync());
     }
 
-    [Fact]
+    [MySqlFact]
     public async Task SharedDomainAppendCopyMoveQuotaRollbackAndCancellationUseMySql()
     {
-        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")!;
         if (!connection.Contains("mailserver_acceptance", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("An isolated acceptance database is required.");
         var storage = Path.Combine(Path.GetTempPath(), "mailserver-mysql-writes-" + MailServer.Domain.SnowflakeIds.NewId().ToString());
@@ -324,11 +334,10 @@ public sealed class MySqlAcceptanceTests
         finally { if (Directory.Exists(storage)) Directory.Delete(storage, recursive: true); }
     }
 
-    [Fact]
+    [MySqlFact]
     public async Task UidStoreDeletedAndExpungePreserveMySqlQuotaAndCleanupOwnership()
     {
-        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")!;
         if (!connection.Contains("mailserver_acceptance", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("An isolated acceptance database is required.");
         var storage = Path.Combine(Path.GetTempPath(), "mailserver-mysql-expunge-" + MailServer.Domain.SnowflakeIds.NewId().ToString());
@@ -395,13 +404,15 @@ public sealed class MySqlAcceptanceTests
         finally { if (Directory.Exists(storage)) Directory.Delete(storage, recursive: true); }
     }
 
-    [Theory]
-    [InlineData("Sqlite")]
-    [InlineData("MySql")]
-    public async Task LargeCopyKeepsTrackingBoundedAndMidBatchFailureRollsBack(string provider)
+    [Fact]
+    public Task LargeCopyRollsBackOnSqlite() => LargeCopyKeepsTrackingBoundedAndMidBatchFailureRollsBack("Sqlite");
+
+    [MySqlFact]
+    public Task LargeCopyRollsBackOnMySql() => LargeCopyKeepsTrackingBoundedAndMidBatchFailureRollsBack("MySql");
+
+    private static async Task LargeCopyKeepsTrackingBoundedAndMidBatchFailureRollsBack(string provider)
     {
         var connection = Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION");
-        if (provider == "MySql" && string.IsNullOrWhiteSpace(connection)) return;
         if (provider == "MySql" && !connection!.Contains("mailserver_acceptance", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("An isolated acceptance database is required.");
         var path = Path.Combine(Path.GetTempPath(), "mailserver-bounded-copy-" + MailServer.Domain.SnowflakeIds.NewId().ToString() + ".db");

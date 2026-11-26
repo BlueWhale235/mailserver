@@ -26,36 +26,7 @@ public sealed class DeliveryNotificationService(
         if (string.IsNullOrWhiteSpace(sender)) return;
         try
         {
-            var hostName = configuration["Worker:HostName"] ?? configuration["Smtp:HostName"] ?? "mail.localhost";
-            var templates = await settings.GetMessageTemplateSettingsAsync(cancellationToken);
-            var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["recipient"] = recipient, ["reason"] = reason, ["queueId"] = queueId,
-                ["attempts"] = attempts.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            };
-            var (subject, body) = kind switch
-            {
-                DeliveryNotificationKind.QuotaExceeded => (templates.QuotaExceededSubject!, templates.QuotaExceededBody!),
-                DeliveryNotificationKind.PermanentFailure => (templates.PermanentFailureSubject, templates.PermanentFailureBody),
-                _ => (templates.RetryExhaustedSubject, templates.RetryExhaustedBody)
-            };
-            var html = SystemSettingsService.RenderHtmlTemplate(body, variables);
-            var message = new MimeMessage
-            {
-                Sender = new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}"),
-                From = { new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}") },
-                To = { MailboxAddress.Parse(sender) },
-                Subject = SystemSettingsService.RenderTemplate(subject, variables),
-                MessageId = MimeUtils.GenerateMessageId(hostName), Date = DateTimeOffset.UtcNow,
-                Body = new BodyBuilder { TextBody = SystemSettingsService.HtmlToPlainText(html), HtmlBody = html }.ToMessageBody()
-            };
-            message.Headers.Add("Auto-Submitted", "auto-replied");
-            await using var memory = new MemoryStream();
-            await message.WriteToAsync(memory, cancellationToken);
-            memory.Position = 0;
-            await inbound.AcceptAsync(new InboundEnvelope(string.Empty, [sender], "system", "local", hostName)
-                { SourceType = "bounce" },
-                memory, cancellationToken);
+            await SubmitAsync(sender, recipient, reason, queueId, attempts, kind, null, cancellationToken);
         }
         catch (Exception exception) when (exception is MailboxQuotaExceededException or DomainQuotaExceededException)
         {
@@ -65,5 +36,40 @@ public sealed class DeliveryNotificationService(
         {
             logger.LogError(exception, "Unable to create delivery notification to {Sender}; reference={QueueId}.", sender, queueId);
         }
+    }
+
+    internal async Task SubmitAsync(string sender, string recipient, string reason, string queueId, int attempts,
+        DeliveryNotificationKind kind, (long Id, int Claim)? claim, CancellationToken cancellationToken)
+    {
+        var hostName = configuration["Worker:HostName"] ?? configuration["Smtp:HostName"] ?? "mail.localhost";
+        var templates = await settings.GetMessageTemplateSettingsAsync(cancellationToken);
+        var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["recipient"] = recipient, ["reason"] = reason, ["queueId"] = queueId,
+            ["attempts"] = attempts.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+        var (subject, body) = kind switch
+        {
+            DeliveryNotificationKind.QuotaExceeded => (templates.QuotaExceededSubject!, templates.QuotaExceededBody!),
+            DeliveryNotificationKind.PermanentFailure => (templates.PermanentFailureSubject, templates.PermanentFailureBody),
+            _ => (templates.RetryExhaustedSubject, templates.RetryExhaustedBody)
+        };
+        var html = SystemSettingsService.RenderHtmlTemplate(body, variables);
+        using var message = new MimeMessage
+        {
+            Sender = new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}"),
+            From = { new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}") },
+            To = { MailboxAddress.Parse(sender) },
+            Subject = SystemSettingsService.RenderTemplate(subject, variables),
+            MessageId = MimeUtils.GenerateMessageId(hostName), Date = DateTimeOffset.UtcNow,
+            Body = new BodyBuilder { TextBody = SystemSettingsService.HtmlToPlainText(html), HtmlBody = html }.ToMessageBody()
+        };
+        message.Headers.Add("Auto-Submitted", "auto-replied");
+        await using var memory = new MemoryStream();
+        await message.WriteToAsync(memory, cancellationToken);
+        memory.Position = 0;
+        await inbound.AcceptAsync(new InboundEnvelope(string.Empty, [sender], "system", "local", hostName)
+            { SourceType = "bounce", BounceClaim = claim },
+            memory, cancellationToken);
     }
 }

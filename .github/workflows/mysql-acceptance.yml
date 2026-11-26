@@ -1,0 +1,43 @@
+name: MySQL acceptance
+
+on:
+  pull_request:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mysql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mailserver-test-secret
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: mailserver_acceptance
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.301'
+      - name: Run MySQL acceptance tests
+        env:
+          MAILSERVER_TEST_MYSQL_CONNECTION: Server=127.0.0.1;Database=mailserver_acceptance;User ID=root;Password=mailserver-test-secret;SslMode=Required
+        run: dotnet test tests/MailServer.Tests --filter FullyQualifiedName~MySqlAcceptanceTests
+      - name: Verify delivery and bounce recovery
+        env:
+          MAILSERVER_TEST_MYSQL_CONNECTION: Server=127.0.0.1;Database=mailserver_acceptance_completion;User ID=root;Password=mailserver-test-secret;SslMode=Required
+        run: dotnet test tests/MailServer.Tests --no-build --filter FullyQualifiedName~DeliveryCompletionRegressionTests

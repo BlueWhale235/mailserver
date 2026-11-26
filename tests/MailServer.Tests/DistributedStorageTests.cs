@@ -15,7 +15,7 @@ using Xunit;
 
 namespace MailServer.Tests;
 
-public sealed class DistributedStorageTests
+public sealed class DistributedStorageTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private static TestMailDbContextFactory Factory() => new(new DbContextOptionsBuilder<MailDbContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
@@ -170,6 +170,50 @@ public sealed class DistributedStorageTests
         Assert.Equal("online", nodes.Single(x => x.InstanceId == "live").State);
         Assert.Equal("offline", nodes.Single(x => x.InstanceId == "old").State);
         Assert.Equal("unknown", nodes.Single(x => x.InstanceId == "invalid").State);
+    }
+
+    [Fact]
+    public async Task RestartedCacheRebuildsRecencyAndEvictsWithinByteLimit()
+    {
+        using var temp = new Temp();
+        using var client = new FakeS3();
+        var first = client.Seed("one");
+        var second = client.Seed("two");
+        var third = client.Seed("new");
+        using (var store = CreateS3(client, temp.Path, cacheBytes: 6))
+        {
+            await using (await store.OpenReadAsync(first, default)) { }
+            await using (await store.OpenReadAsync(second, default)) { }
+        }
+        using var restarted = CreateS3(client, temp.Path, cacheBytes: 6);
+        await using (await restarted.OpenReadAsync(first, default)) { }
+        await using (await restarted.OpenReadAsync(third, default)) { }
+        Assert.Equal(3, client.Downloads);
+        Assert.False(File.Exists(System.IO.Path.Combine(temp.Path, second + ".eml")));
+        Assert.True(File.Exists(System.IO.Path.Combine(temp.Path, first + ".eml")));
+    }
+
+    [Fact]
+    [Trait("Category", "Performance")]
+    public async Task FullCacheColdReadBenchmark()
+    {
+        if (Environment.GetEnvironmentVariable("MAILSERVER_EFFICIENCY_BENCHMARK") != "1") return;
+        using var temp = new Temp();
+        for (var i = 0; i < 4096; i++)
+            File.WriteAllText(System.IO.Path.Combine(temp.Path, $"{i:x64}.eml"), "x");
+        using var client = new FakeS3();
+        using var store = CreateS3(client, temp.Path, cacheBytes: 65536);
+        var elapsed = new List<double>();
+        for (var i = 0; i < 41; i++)
+        {
+            var key = client.Seed($"cold-cache-read-{i}");
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            await using var stream = await store.OpenReadAsync(key, default);
+            if (i > 0) elapsed.Add(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        }
+        elapsed.Sort();
+        Assert.Equal(4096, Directory.EnumerateFiles(temp.Path, "*.eml").Count());
+        output.WriteLine($"4096 cached files, 40 cold reads with in-memory S3: median {elapsed[19]:F2} ms, P95 {elapsed[37]:F2} ms");
     }
 
     private static S3MessageContentStore CreateS3(IAmazonS3 client, string path, long cacheBytes = 32, long maximumBytes = 1024) => new(client, Factory(),
