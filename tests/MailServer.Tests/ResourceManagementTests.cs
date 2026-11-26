@@ -1,5 +1,4 @@
 using System.Data.Common;
-using System.Text.Json;
 using MailServer.Domain;
 using MailServer.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -40,37 +39,57 @@ public sealed class ResourceManagementTests
     }
 
     [Fact]
-    public async Task ConnectionProtectionStatusUsesAppliedConfigurationAndHeartbeatAge()
+    public async Task ConnectionProtectionStatusUsesCurrentInProcessConfigurationWithoutHeartbeatRows()
     {
         await using var fixture = new SqliteFixture();
         await fixture.InitializeAsync();
         using var cache = Cache();
         var config = new ConfigurationBuilder().Build();
-        var settings = new ConnectionProtectionSettingsService(fixture.Factory, cache, config);
+        var runtime = new ResourceRuntime("imap", config);
+        var protection = new ConnectionProtection(config);
+        var settings = new ConnectionProtectionSettingsService(fixture.Factory, cache, config, runtime, protection);
         var desired = await settings.SaveAsync(ConnectionProtectionSettings.Default with
         { ImapLogin = new LoginProtection(10, 3, 20) }, "test", CancellationToken.None);
-        var runtime = new ResourceRuntime("imap", config);
-        await using (var db = await fixture.Factory.CreateDbContextAsync())
-        {
-            db.ConfigurationProcessStatuses.Add(new ConfigurationProcessStatus
-            {
-                ProcessId = "imap-status", InstanceName = "mail-1", Roles = "imap",
-                LastSeenAt = DateTimeOffset.UtcNow.AddMinutes(-2),
-                ResourceStatusJson = JsonSerializer.Serialize(runtime.Snapshot() with
-                { ProtectionConfigurationId = JsonSerializer.Serialize(desired) })
-            });
-            await db.SaveChangesAsync();
-        }
-        Assert.Equal("offline", (await settings.StatusAsync(CancellationToken.None)).Processes.Single().State);
-        await using (var db = await fixture.Factory.CreateDbContextAsync())
-        {
-            var process = await db.ConfigurationProcessStatuses.SingleAsync();
-            process.LastSeenAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync();
-        }
+        Assert.Equal("applying", (await settings.StatusAsync(CancellationToken.None)).Processes.Single().State);
+        protection.Apply(desired);
         Assert.Equal("applied", (await settings.StatusAsync(CancellationToken.None)).Processes.Single().State);
         await settings.SaveAsync(desired with { MaximumTrackedSources = 256 }, "test", CancellationToken.None);
         Assert.Equal("applying", (await settings.StatusAsync(CancellationToken.None)).Processes.Single().State);
+        await using (var db = await fixture.Factory.CreateDbContextAsync())
+            Assert.Empty(await db.ConfigurationProcessStatuses.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ConfigurationMonitorPollsWithoutPersistingProcessSamples()
+    {
+        await using var fixture = new SqliteFixture();
+        await fixture.InitializeAsync();
+        var config = new ConfigurationBuilder().Build();
+        using var cache = Cache();
+        var runtime = new ResourceRuntime("all", config);
+        var protection = new ConnectionProtection(config);
+        var resources = new ResourceSettingsService(fixture.Factory, cache, runtime);
+        var protectionSettings = new ConnectionProtectionSettingsService(
+            fixture.Factory, cache, config, runtime, protection);
+        var versions = new ConfigurationVersionService(
+            fixture.Factory, Options.Create(new ConfigurationCacheOptions()),
+            NullLogger<ConfigurationVersionService>.Instance, cache, runtime);
+        var monitor = new ConfigurationCacheMonitor(
+            versions, cache, NullLogger<ConfigurationCacheMonitor>.Instance,
+            resources, runtime, protectionSettings, protection);
+
+        await monitor.StartAsync(CancellationToken.None);
+        try
+        {
+            await Task.Delay(250);
+        }
+        finally
+        {
+            await monitor.StopAsync(CancellationToken.None);
+        }
+
+        await using var db = await fixture.Factory.CreateDbContextAsync();
+        Assert.Empty(await db.ConfigurationProcessStatuses.ToListAsync());
     }
 
     [Theory]
@@ -78,17 +97,21 @@ public sealed class ResourceManagementTests
     [InlineData("1gb", 8, 2, 16, 32)]
     [InlineData("2gb", 16, 4, 32, 64)]
     [InlineData("4gb", 32, 8, 64, 128)]
-    [InlineData("8gb", 64, 16, 128, 256)]
-    [InlineData("16gb", 128, 32, 256, 512)]
+    [InlineData("8gb", 64, 16, 1024, 256)]
+    [InlineData("16gb", 128, 32, 2048, 512)]
+    [InlineData("32gb", 256, 64, 4096, 1024)]
     public void ProfilesApplyWithoutDisconnectingExistingWork(string id, int mib, int workers, int smtp, int imap)
     {
         var config = new ConfigurationBuilder().Build();
         var runtime = new ResourceRuntime("all", config);
         using var cache = Cache();
         runtime.Apply(id, cache);
-        Assert.Equal(mib * 1024L * 1024, cache.Options.SizeLimitBytes);
+        Assert.Equal(mib * 1024L * 1024 / 2, cache.Options.SizeLimitBytes);
+        Assert.Equal(mib * 1024L * 1024, runtime.Snapshot().CacheBudgetBytes);
         Assert.Equal(workers, runtime.Delivery.Limit);
-        Assert.Equal(smtp, runtime.Smtp.Limit);
+        var memoryBound = (int)Math.Clamp(
+            GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (512L * 1024), 8, int.MaxValue);
+        Assert.Equal(Math.Min(smtp, memoryBound), runtime.Smtp.Limit);
         Assert.Equal(imap, runtime.Imap.Limit);
         using var first = runtime.Delivery.TryAcquire();
         using var second = runtime.Delivery.TryAcquire();
@@ -116,6 +139,29 @@ public sealed class ResourceManagementTests
             Assert.Equal(3, runtime.Smtp.Limit);
         }
         Assert.Equal(128 * 1024L * 1024, total);
+    }
+
+    [Fact]
+    public void ActiveSmtpMessageLimitDoesNotConsumeConnectionCapacity()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Smtp:MaximumConnections"] = "4096",
+            ["Smtp:MaximumActiveMessages"] = "1"
+        }).Build();
+        using var cache = Cache();
+        var runtime = new ResourceRuntime("smtp", config);
+        runtime.Apply("32gb", cache);
+        Assert.Equal(Math.Min(4096, (int)Math.Clamp(
+            GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (512L * 1024), 8, int.MaxValue)), runtime.Smtp.Limit);
+        Assert.Equal(1, runtime.SmtpMessages.Limit);
+        using var activeMessage = runtime.SmtpMessages.TryAcquire();
+        Assert.NotNull(activeMessage);
+        Assert.Null(runtime.SmtpMessages.TryAcquire());
+        using var idleConnection = runtime.Smtp.TryAcquire();
+        Assert.NotNull(idleConnection);
+        Assert.Equal(1, runtime.Snapshot().ActiveSmtpMessages);
+        Assert.Equal(1, runtime.Snapshot().SmtpMessageLimit);
     }
 
     [Fact]
@@ -220,37 +266,29 @@ public sealed class ResourceManagementTests
     }
 
     [Fact]
-    public async Task SelectionIsPersistedAuditedAndStatusReflectsApplicationNotObservedVersion()
+    public async Task SelectionIsPersistedAuditedAndStatusUsesCurrentProcessWithoutHeartbeatRows()
     {
         await using var fixture = new SqliteFixture();
         await fixture.InitializeAsync();
         using var cache = Cache();
-        var service = new ResourceSettingsService(fixture.Factory, cache);
+        var config = new ConfigurationBuilder().Build();
+        var runtime = new ResourceRuntime("worker", config);
+        var service = new ResourceSettingsService(fixture.Factory, cache, runtime);
         Assert.Null((await service.ReadAsync(CancellationToken.None)).ProfileId);
         await service.SaveAsync("4gb", "test", CancellationToken.None);
         using var restartedCache = Cache();
-        var restarted = new ResourceSettingsService(fixture.Factory, restartedCache);
+        var restartedRuntime = new ResourceRuntime("worker", config);
+        var restarted = new ResourceSettingsService(fixture.Factory, restartedCache, restartedRuntime);
         Assert.Equal("4gb", (await restarted.ReadAsync(CancellationToken.None)).ProfileId);
         await using (var db = await fixture.Factory.CreateDbContextAsync())
         {
             Assert.True(await db.AuditRecords.AnyAsync(x => x.Action == "settings.resources.update"));
-            var runtime = new ResourceRuntime("worker", new ConfigurationBuilder().Build());
-            runtime.Apply("1gb", cache);
-            db.ConfigurationProcessStatuses.Add(new ConfigurationProcessStatus {
-                ProcessId = "worker", InstanceName = "test", Roles = "worker", LastSeenAt = DateTimeOffset.UtcNow,
-                ResourceStatusJson = JsonSerializer.Serialize(runtime.Snapshot()) });
-            await db.SaveChangesAsync();
+            Assert.Empty(await db.ConfigurationProcessStatuses.ToListAsync());
         }
         Assert.Equal("applying", (await restarted.StatusAsync(CancellationToken.None)).Processes.Single().State);
-        await using (var db = await fixture.Factory.CreateDbContextAsync())
-        {
-            var row = await db.ConfigurationProcessStatuses.SingleAsync();
-            row.LastSeenAt = DateTimeOffset.UtcNow.AddMinutes(-2);
-            await db.SaveChangesAsync();
-        }
-        var stale = await restarted.StatusAsync(CancellationToken.None);
-        Assert.Equal("unreported", stale.Processes.Single().State);
-        Assert.Equal(0, stale.TotalCacheBudgetBytes);
+        restartedRuntime.Apply(await restarted.ReadAsync(CancellationToken.None), restartedCache);
+        restartedRuntime.SetServiceState("worker", "working");
+        Assert.Equal("applied", (await restarted.StatusAsync(CancellationToken.None)).Processes.Single().State);
         await Assert.ThrowsAsync<ArgumentException>(() => service.SaveAsync("bad", "test", CancellationToken.None));
         Assert.Equal("4gb", (await restarted.ReadAsync(CancellationToken.None)).ProfileId);
     }
@@ -285,18 +323,11 @@ public sealed class ResourceManagementTests
         await using var fixture = new SqliteFixture();
         await fixture.InitializeAsync();
         using var cache = Cache();
-        var service = new ResourceSettingsService(fixture.Factory, cache);
-        var original = await service.SaveAsync("1gb", "test", CancellationToken.None);
         var runtime = new ResourceRuntime("worker", new ConfigurationBuilder().Build());
+        var service = new ResourceSettingsService(fixture.Factory, cache, runtime);
+        var original = await service.SaveAsync("1gb", "test", CancellationToken.None);
         runtime.Apply(original, cache);
         runtime.SetServiceState("worker", "working");
-        await using (var db = await fixture.Factory.CreateDbContextAsync())
-        {
-            db.ConfigurationProcessStatuses.Add(new ConfigurationProcessStatus {
-                ProcessId = "worker-custom", InstanceName = "test", Roles = "worker", LastSeenAt = DateTimeOffset.UtcNow,
-                ResourceStatusJson = JsonSerializer.Serialize(runtime.Snapshot()) });
-            await db.SaveChangesAsync();
-        }
         var initialStatus = await service.StatusAsync(CancellationToken.None);
         Assert.Equal("applied", initialStatus.Processes.Single().State);
         Assert.Equal("1gb", initialStatus.ProfileId);
@@ -305,12 +336,6 @@ public sealed class ResourceManagementTests
         await service.SaveAsync(new ResourceSelection("1gb", custom), "test", CancellationToken.None);
         Assert.Equal("applying", (await service.StatusAsync(CancellationToken.None)).Processes.Single().State);
         runtime.Apply(await service.ReadAsync(CancellationToken.None), cache);
-        await using (var db = await fixture.Factory.CreateDbContextAsync())
-        {
-            var process = await db.ConfigurationProcessStatuses.SingleAsync();
-            process.ResourceStatusJson = JsonSerializer.Serialize(runtime.Snapshot());
-            await db.SaveChangesAsync();
-        }
         Assert.Equal("applied", (await service.StatusAsync(CancellationToken.None)).Processes.Single().State);
         Assert.Equal(3, runtime.Delivery.Limit);
         Assert.Equal(4, cache.Options.VersionPollSeconds);
@@ -367,13 +392,13 @@ public sealed class ResourceManagementTests
     }
     private sealed class SqliteFixture : IAsyncDisposable
     {
-        private readonly string _path = Path.Combine(Path.GetTempPath(), $"mailserver-resources-{Guid.NewGuid():N}.db");
+        private readonly string _path = Path.Combine(Path.GetTempPath(), $"mailserver-resources-{MailServer.Domain.SnowflakeIds.NewId()}.db");
         public readonly ReadCounter Counter = new();
         public IDbContextFactory<MailDbContext> Factory { get; }
         public SqliteFixture()
         {
             SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_e_sqlite3());
-            Factory = new PooledDbContextFactory<MailDbContext>(new DbContextOptionsBuilder<MailDbContext>()
+            Factory = new TestMailDbContextFactory(new DbContextOptionsBuilder<MailDbContext>()
                 .UseSqlite($"Data Source={_path};Pooling=False").AddInterceptors(Counter).Options);
         }
         public async Task InitializeAsync()

@@ -29,21 +29,21 @@ public sealed record MailRuleInput(
     IReadOnlyList<MailRuleActionInput>? Actions = null);
 
 public sealed record MailRuleConditionView(
-    Guid Id,
+    long Id,
     MailRuleField Field,
     MailRuleOperator Operator,
     IReadOnlyList<string> Values,
     int Position);
 
 public sealed record MailRuleActionView(
-    Guid Id,
+    long Id,
     MailRuleActionKind Kind,
     IReadOnlyList<string> Values,
     int Position);
 
 public sealed record MailRuleView(
-    Guid Id,
-    Guid DomainId,
+    long Id,
+    long DomainId,
     string Name,
     MailRuleDirection Direction,
     MailRuleMatchMode MatchMode,
@@ -54,6 +54,14 @@ public sealed record MailRuleView(
     IReadOnlyList<MailRuleActionView> Actions);
 
 public sealed record RuleFolderCoverage(string Name, int AvailableAccounts, int TotalAccounts);
+
+public sealed record MailRulePreviewCondition(MailRuleField Field, MailRuleOperator Operator,
+    IReadOnlyList<string> Values, bool Matched);
+
+public sealed record MailRulePreviewOutcome(string Name, MailRuleMatchMode MatchMode, bool IsEnabled,
+    bool Matched, IReadOnlyList<MailRulePreviewCondition> Conditions, IReadOnlyList<MailRuleActionInput> Actions);
+
+public sealed record MailRulePreview(MailRulePreviewOutcome? Current, MailRulePreviewOutcome Draft);
 
 public sealed class MailRuleFacts
 {
@@ -94,7 +102,7 @@ public sealed class MailRuleFacts
 }
 
 public sealed record MailRuleMatch(
-    Guid RuleId,
+    long RuleId,
     string RuleName,
     string TargetMailboxName,
     IReadOnlyList<MailRuleActionView> Actions);
@@ -102,7 +110,7 @@ public sealed record MailRuleMatch(
 /// <summary>
 /// 发信规则命中「拒绝发信」后的结果，Reason 可回传给发信客户端。
 /// </summary>
-public sealed record MailRuleRejection(Guid RuleId, string RuleName, string? Reason);
+public sealed record MailRuleRejection(long RuleId, string RuleName, string? Reason);
 
 public sealed partial class MailRuleService(
     IDbContextFactory<MailDbContext> dbFactory,
@@ -117,9 +125,9 @@ public sealed partial class MailRuleService(
     private const int EstimatedConditionResultBytes = 128;
     private sealed class EvaluationScope
     {
-        public readonly Dictionary<(Guid DomainId, MailRuleDirection Direction), RuleSnapshot> Snapshots = new();
-        public readonly Dictionary<(Guid DomainId, MailRuleDirection Direction, MailRuleFacts Facts), MailRuleMatch?> Matches = new();
-        public readonly Dictionary<(Guid AccountId, MailRuleFacts Facts), MailRuleRejection?> Rejections = new();
+        public readonly Dictionary<(long DomainId, MailRuleDirection Direction), RuleSnapshot> Snapshots = new();
+        public readonly Dictionary<(long DomainId, MailRuleDirection Direction, MailRuleFacts Facts), MailRuleMatch?> Matches = new();
+        public readonly Dictionary<(long AccountId, MailRuleFacts Facts), MailRuleRejection?> Rejections = new();
         public readonly Dictionary<MimeMessage, (Lazy<string> Body, Lazy<IReadOnlyList<string>> Attachments)> MimeContent = new();
         public readonly Dictionary<(MimeMessage Message, string Sender, string Recipients),
             (IReadOnlyList<string> Senders, IReadOnlyList<string> Domains,
@@ -175,7 +183,7 @@ public sealed partial class MailRuleService(
         IReadOnlyList<CompiledPattern> Values, long? Number, DateTimeOffset? FirstTime,
         DateTimeOffset? SecondTime, bool? Boolean);
     private sealed record CompiledRule(
-        Guid Id,
+        long Id,
         string Name,
         MailRuleMatchMode MatchMode,
         string TargetMailboxName,
@@ -201,7 +209,7 @@ public sealed partial class MailRuleService(
     }
 
     public async Task<IReadOnlyList<MailRuleView>> GetRulesAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         CancellationToken cancellationToken)
     {
@@ -220,8 +228,56 @@ public sealed partial class MailRuleService(
         return rules.Select(ToView).ToArray();
     }
 
+    public async Task<MailRulePreview> PreviewAsync(long domainId, long? ruleId, MailRuleInput input,
+        MailRuleFacts facts, CancellationToken token)
+    {
+        if (!Enum.IsDefined(input.Direction) || !Enum.IsDefined(input.MatchMode))
+            throw new FormatException("Invalid rule direction or match mode.");
+        var draft = Validate(input);
+        await using var db = await dbFactory.CreateDbContextAsync(token);
+        if (!await db.Domains.AnyAsync(x => x.Id == domainId, token))
+            throw new KeyNotFoundException("Domain not found.");
+
+        MailRulePreviewOutcome? current = null;
+        if (ruleId is not null)
+        {
+            var rule = await db.MailRules.AsNoTracking().Include(x => x.Conditions).Include(x => x.Actions)
+                .AsSplitQuery().SingleOrDefaultAsync(x => x.Id == ruleId && x.DomainId == domainId, token)
+                ?? throw new KeyNotFoundException("Mail rule not found.");
+            if (rule.Direction != draft.Direction)
+                throw new InvalidOperationException("Rule direction cannot be changed.");
+            var saved = ToView(rule);
+            var actions = saved.Actions.Select(x => new MailRuleActionInput(x.Kind, x.Values)).ToArray();
+            current = EvaluatePreview(saved.Name, saved.MatchMode, saved.IsEnabled,
+                saved.Conditions.Select(x => new MailRuleConditionInput(x.Field, x.Operator, x.Values)),
+                actions.Length == 0 ? [new(MailRuleActionKind.MoveToFolder, [saved.TargetMailboxName])] : actions,
+                facts, token);
+        }
+
+        return new(current, EvaluatePreview(draft.Name, draft.MatchMode, draft.IsEnabled,
+            draft.Conditions, draft.Actions!, facts, token));
+    }
+
+    private static MailRulePreviewOutcome EvaluatePreview(string name, MailRuleMatchMode mode, bool enabled,
+        IEnumerable<MailRuleConditionInput> conditions, IReadOnlyList<MailRuleActionInput> actions,
+        MailRuleFacts facts, CancellationToken token)
+    {
+        var results = new List<MailRulePreviewCondition>();
+        foreach (var condition in conditions)
+        {
+            token.ThrowIfCancellationRequested();
+            var compiled = CompileCondition(condition.Field, condition.Operator, condition.Values);
+            results.Add(new(condition.Field, condition.Operator, condition.Values, Matches(compiled, facts)));
+        }
+        var matched = mode == MailRuleMatchMode.All ? results.All(x => x.Matched) : results.Any(x => x.Matched);
+        if (!enabled || !matched)
+            return new(name, mode, enabled, matched, results, []);
+        var rejection = actions.FirstOrDefault(x => x.Kind == MailRuleActionKind.Reject);
+        return new(name, mode, enabled, matched, results, rejection is null ? actions : [rejection]);
+    }
+
     public async Task<IReadOnlyList<RuleFolderCoverage>> GetFolderCoverageAsync(
-        Guid domainId,
+        long domainId,
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -240,7 +296,7 @@ public sealed partial class MailRuleService(
     }
 
     public async Task<MailRuleView> CreateAsync(
-        Guid domainId,
+        long domainId,
         MailRuleInput input,
         string actor,
         CancellationToken cancellationToken)
@@ -287,8 +343,8 @@ public sealed partial class MailRuleService(
     }
 
     public async Task<MailRuleView> UpdateAsync(
-        Guid domainId,
-        Guid ruleId,
+        long domainId,
+        long ruleId,
         MailRuleInput input,
         string actor,
         CancellationToken cancellationToken)
@@ -349,8 +405,8 @@ public sealed partial class MailRuleService(
     }
 
     public async Task DeleteAsync(
-        Guid domainId,
-        Guid ruleId,
+        long domainId,
+        long ruleId,
         string actor,
         CancellationToken cancellationToken)
     {
@@ -371,9 +427,9 @@ public sealed partial class MailRuleService(
     }
 
     public async Task ReorderAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
-        IReadOnlyList<Guid> ruleIds,
+        IReadOnlyList<long> ruleIds,
         string actor,
         CancellationToken cancellationToken)
     {
@@ -400,12 +456,13 @@ public sealed partial class MailRuleService(
     }
 
     public async Task<MailRuleMatch?> MatchAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         MailRuleFacts facts,
         CancellationToken cancellationToken)
     {
         var evaluation = CurrentScope.Value;
+        using var performance = PerformanceTelemetry.Stage("rules.match");
         var resultKey = (domainId, direction, facts);
         if (evaluation is not null && evaluation.Matches.TryGetValue(resultKey, out var prior)) return prior;
         var snapshot = await GetSnapshotAsync(domainId, direction, cancellationToken);
@@ -429,7 +486,7 @@ public sealed partial class MailRuleService(
                 var actions = rule.Actions;
                 if (actions.Count == 0)
                 {
-                    actions = [new MailRuleActionView(Guid.Empty, MailRuleActionKind.MoveToFolder, [rule.TargetMailboxName], 0)];
+                    actions = [new MailRuleActionView(0, MailRuleActionKind.MoveToFolder, [rule.TargetMailboxName], 0)];
                 }
                 var match = new MailRuleMatch(rule.Id, rule.Name, rule.TargetMailboxName, actions);
                 if (evaluation is not null) evaluation.Matches[resultKey] = match;
@@ -446,7 +503,7 @@ public sealed partial class MailRuleService(
     /// 调用方据此在落库前用 550 拒绝整封信。
     /// </summary>
     public async Task<MailRuleRejection?> EvaluateOutgoingRejectionAsync(
-        Guid accountId,
+        long accountId,
         MailRuleFacts facts,
         CancellationToken cancellationToken)
     {
@@ -455,7 +512,7 @@ public sealed partial class MailRuleService(
         if (evaluation is not null && evaluation.Rejections.TryGetValue(resultKey, out var prior)) return prior;
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var domainId = await db.Accounts.Where(x => x.Id == accountId)
-            .Select(x => (Guid?)x.DomainId)
+            .Select(x => (long?)x.DomainId)
             .SingleOrDefaultAsync(cancellationToken);
         if (domainId is null) return null;
         var snapshot = await GetSnapshotAsync(domainId.Value, MailRuleDirection.Outgoing, cancellationToken);
@@ -487,7 +544,7 @@ public sealed partial class MailRuleService(
     }
 
     private async Task<RuleSnapshot> GetSnapshotAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         CancellationToken cancellationToken)
     {
@@ -496,7 +553,7 @@ public sealed partial class MailRuleService(
         if (evaluation is not null && evaluation.Snapshots.TryGetValue(key, out var pinned)) return pinned;
         if (cache is not null) evaluation?.CheckVersion(cache.Versions.Rules);
         var snapshot = cache is null ? (await LoadSnapshotAsync(domainId, direction, cancellationToken)).Value : await cache.GetAsync(
-            $"rules:{domainId:N}:{direction}",
+            $"rules:{domainId}:{direction}",
             ConfigurationScopes.Rules,
             token => LoadSnapshotAsync(domainId, direction, token),
             cancellationToken);
@@ -505,7 +562,7 @@ public sealed partial class MailRuleService(
     }
 
     private async Task<(RuleSnapshot Value, long Size)> LoadSnapshotAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         CancellationToken cancellationToken)
     {
@@ -522,36 +579,45 @@ public sealed partial class MailRuleService(
     }
 
     private async Task<(RuleSnapshot Value, long Size)> LoadSnapshotOnceAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var candidates = db.MailRules.AsNoTracking()
             .Where(x => x.DomainId == domainId && x.Direction == direction && x.IsEnabled);
-        var count = await candidates.CountAsync(cancellationToken);
+        int count;
+        using (PerformanceTelemetry.Stage("rules.snapshot.count"))
+            count = await candidates.CountAsync(cancellationToken);
         if (count == 0) return (new RuleSnapshot([], false), 128);
-        var estimate = 512L + await candidates.Select(x =>
-            512L + x.Name.Length * 2L + x.TargetMailboxName.Length * 2L
-            + x.Conditions.Sum(condition => 128L + condition.ValuesJson.Length * 2L)
-            + x.Actions.Sum(action => 96L + action.ValuesJson.Length * 2L))
-            .SumAsync(cancellationToken);
+        long estimate;
+        using (PerformanceTelemetry.Stage("rules.snapshot.estimate"))
+            estimate = 512L + await candidates.Select(x =>
+                512L + x.Name.Length * 2L + x.TargetMailboxName.Length * 2L
+                + x.Conditions.Sum(condition => 128L + condition.ValuesJson.Length * 2L)
+                + x.Actions.Sum(action => 96L + action.ValuesJson.Length * 2L))
+                .SumAsync(cancellationToken);
         if (cache is not null && estimate > cache.Options.MaximumEntryBytes)
             return (new RuleSnapshot([], true), Math.Max(1, Math.Min(128, cache.Options.MaximumEntryBytes)));
-        var rows = await LoadRuleBatchAsync(db, domainId, direction, 0, Math.Max(1, count), cancellationToken);
-        var sharedConditions = new Dictionary<(MailRuleField, MailRuleOperator, string), CompiledCondition>();
-        var rules = rows.Select(row => Compile(row, sharedConditions)).ToArray();
-        estimate = 512L + rows.Sum(EstimateRuleSize);
-        var oversized = estimate > (cache?.Options.MaximumEntryBytes ?? long.MaxValue);
-        if (oversized) return (new RuleSnapshot([], true), Math.Max(1, Math.Min(128, cache!.Options.MaximumEntryBytes)));
-        var indexBudget = cache is null ? long.MaxValue
-            : Math.Min(cache.Options.MaximumEntryBytes / 4, Math.Max(0, cache.Options.MaximumEntryBytes - estimate));
-        var (index, indexSize) = BuildIndex(rules, indexBudget);
-        return (new RuleSnapshot(rules, false, index), estimate + indexSize);
+        List<MailRule> rows;
+        using (PerformanceTelemetry.Stage("rules.snapshot.fetch"))
+            rows = await LoadRuleBatchAsync(db, domainId, direction, 0, Math.Max(1, count), cancellationToken);
+        using (PerformanceTelemetry.Stage("rules.snapshot.compile"))
+        {
+            var sharedConditions = new Dictionary<(MailRuleField, MailRuleOperator, string), CompiledCondition>();
+            var rules = rows.Select(row => Compile(row, sharedConditions)).ToArray();
+            estimate = 512L + rows.Sum(EstimateRuleSize);
+            var oversized = estimate > (cache?.Options.MaximumEntryBytes ?? long.MaxValue);
+            if (oversized) return (new RuleSnapshot([], true), Math.Max(1, Math.Min(128, cache!.Options.MaximumEntryBytes)));
+            var indexBudget = cache is null ? long.MaxValue
+                : Math.Min(cache.Options.MaximumEntryBytes / 4, Math.Max(0, cache.Options.MaximumEntryBytes - estimate));
+            var (index, indexSize) = BuildIndex(rules, indexBudget);
+            return (new RuleSnapshot(rules, false, index), estimate + indexSize);
+        }
     }
 
     private async Task<object?> MatchBatchedAsync(
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         MailRuleFacts facts,
         bool rejectionOnly,
@@ -582,7 +648,7 @@ public sealed partial class MailRuleService(
                         continue;
                     }
                     IReadOnlyList<MailRuleActionView> actions = rule.Actions.Count == 0
-                        ? [new MailRuleActionView(Guid.Empty, MailRuleActionKind.MoveToFolder, [rule.TargetMailboxName], 0)]
+                        ? [new MailRuleActionView(0, MailRuleActionKind.MoveToFolder, [rule.TargetMailboxName], 0)]
                         : rule.Actions;
                     candidate = new MailRuleMatch(rule.Id, rule.Name, rule.TargetMailboxName, actions);
                     break;
@@ -601,7 +667,7 @@ public sealed partial class MailRuleService(
 
     private static Task<List<MailRule>> LoadRuleBatchAsync(
         MailDbContext db,
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         int offset,
         int count,
@@ -704,19 +770,21 @@ public sealed partial class MailRuleService(
         return selected.Order().Select(position => snapshot.Rules[position]);
     }
 
-    private static CompiledCondition CompileCondition(MailRuleCondition condition)
+    private static CompiledCondition CompileCondition(MailRuleCondition condition) =>
+        CompileCondition(condition.Field, condition.Operator, DeserializeValues(condition.ValuesJson));
+
+    private static CompiledCondition CompileCondition(MailRuleField field, MailRuleOperator operation, IReadOnlyList<string> values)
     {
-        var values = DeserializeValues(condition.ValuesJson);
         long? number = long.TryParse(values.FirstOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNumber)
             ? parsedNumber : null;
         DateTimeOffset? first = DateTimeOffset.TryParse(values.FirstOrDefault(), CultureInfo.InvariantCulture,
             DateTimeStyles.RoundtripKind, out var parsedFirst) ? parsedFirst : null;
-        DateTimeOffset? second = values.Length > 1 && DateTimeOffset.TryParse(values[1], CultureInfo.InvariantCulture,
+        DateTimeOffset? second = values.Count > 1 && DateTimeOffset.TryParse(values[1], CultureInfo.InvariantCulture,
             DateTimeStyles.RoundtripKind, out var parsedSecond) ? parsedSecond : null;
         bool? boolean = bool.TryParse(values.FirstOrDefault(), out var parsedBoolean) ? parsedBoolean : null;
-        CompiledPattern[] patterns = condition.Field is MailRuleField.MessageSize or MailRuleField.MessageTime or MailRuleField.HasAttachment
-            ? [] : values.Select(value => CompilePattern(condition.Field == MailRuleField.SenderDomain ? NormalizeDomain(value) : value)).ToArray();
-        return new(condition.Field, condition.Operator, patterns, number, first, second, boolean);
+        CompiledPattern[] patterns = field is MailRuleField.MessageSize or MailRuleField.MessageTime or MailRuleField.HasAttachment
+            ? [] : values.Select(value => CompilePattern(field == MailRuleField.SenderDomain ? NormalizeDomain(value) : value)).ToArray();
+        return new(field, operation, patterns, number, first, second, boolean);
     }
 
     private static CompiledPattern CompilePattern(string value)
@@ -1101,7 +1169,7 @@ public sealed partial class MailRuleService(
 
     private static async Task NormalizePrioritiesAsync(
         MailDbContext db,
-        Guid domainId,
+        long domainId,
         MailRuleDirection direction,
         CancellationToken cancellationToken)
     {

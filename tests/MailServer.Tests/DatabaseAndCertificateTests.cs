@@ -24,7 +24,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task RecycleBinRestoresMovedAndExpungedMailOnSqlite()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-recycle-mail-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-recycle-mail-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -41,9 +41,9 @@ public sealed class DatabaseAndCertificateTests
             collection.AddMailServerInfrastructure(configuration);
             await using var services = collection.BuildServiceProvider();
             var factory = services.GetRequiredService<IDbContextFactory<MailDbContext>>();
-            Guid inboxId;
-            Guid trashId;
-            Guid accountId;
+            long inboxId;
+            long trashId;
+            long accountId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.MigrateAsync();
@@ -83,6 +83,8 @@ public sealed class DatabaseAndCertificateTests
             var mailbox = services.GetRequiredService<IMailboxService>();
             var recycle = services.GetRequiredService<IRecycleBinService>();
             await mailbox.CopyAsync(inboxId, "1", true, "Trash", true, CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+                Assert.Equal(36, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
             var moved = await recycle.SearchAsync(null, CleanupResourceType.MailboxMessage, null,
                 null, null, null, null, 1, 20, CancellationToken.None);
             Assert.Single(moved.Items);
@@ -94,14 +96,31 @@ public sealed class DatabaseAndCertificateTests
 
             await mailbox.StoreFlagsAsync(inboxId, "2", true, "+", ["\\Deleted"], CancellationToken.None);
             await mailbox.ExpungeAsync(inboxId, CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+            {
+                var account = await db.Accounts.SingleAsync(x => x.Id == accountId);
+                account.QuotaBytes = 24;
+                var domain = await db.Domains.SingleAsync();
+                domain.QuotaBytes = 24;
+                Assert.Equal(24, account.UsedBytes);
+                Assert.Equal(24, domain.UsedBytes);
+                await db.SaveChangesAsync();
+            }
             var expunged = await recycle.SearchAsync(null, CleanupResourceType.MailboxMessage, null,
                 null, null, null, null, 1, 20, CancellationToken.None);
             Assert.Single(expunged.Items);
             await recycle.RestoreAsync(expunged.Items[0].QueueId, "admin", CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+            {
+                Assert.Equal(36, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
+                Assert.Equal(36, (await db.Domains.SingleAsync()).UsedBytes);
+            }
 
             await mailbox.CopyAsync(inboxId, "3", true, "Trash", true, CancellationToken.None);
             await mailbox.StoreFlagsAsync(trashId, "1", false, "+", ["\\Deleted"], CancellationToken.None);
             await mailbox.ExpungeAsync(trashId, CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+                Assert.Equal(24, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
             var trashExpunged = await recycle.SearchAsync(null, CleanupResourceType.MailboxMessage, null,
                 null, null, null, null, 1, 20, CancellationToken.None);
             Assert.Single(trashExpunged.Items);
@@ -136,6 +155,71 @@ public sealed class DatabaseAndCertificateTests
             }
             await Assert.ThrowsAsync<RecycleBinConflictException>(() =>
                 recycle.RestoreAsync(moved.Items[0].QueueId, "admin", CancellationToken.None));
+
+            long purgeUid;
+            await using (var db = await factory.CreateDbContextAsync())
+                purgeUid = await db.MailboxMessages.Where(x => x.MailboxId == inboxId)
+                    .OrderBy(x => x.Uid).Select(x => x.Uid).FirstAsync();
+            await mailbox.StoreFlagsAsync(inboxId, purgeUid.ToString(), true, "+", ["\\Deleted"], CancellationToken.None);
+            await mailbox.ExpungeAsync(inboxId, CancellationToken.None);
+            var pendingPurge = await recycle.SearchAsync(null, CleanupResourceType.MailboxMessage, null,
+                null, null, null, null, 1, 20, CancellationToken.None);
+            Assert.Single(pendingPurge.Items);
+            await using (var db = await factory.CreateDbContextAsync())
+                Assert.Equal(24, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
+            await recycle.PurgeAsync(pendingPurge.Items[0].QueueId, "admin", CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+            {
+                Assert.Equal(24, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
+                Assert.Equal(24, (await db.Domains.SingleAsync()).UsedBytes);
+            }
+
+            long legacyQueueId;
+            long legacyMessageId;
+            await using (var db = await factory.CreateDbContextAsync())
+            {
+                var now = DateTimeOffset.UtcNow;
+                var legacy = new MailboxMessage
+                {
+                    MailboxId = inboxId,
+                    Message = new StoredMessage
+                    {
+                        ContentKey = new string('f', 64), EnvelopeFrom = "legacy@example.net", Size = 10
+                    },
+                    Uid = 999,
+                    DeletedAt = now,
+                    PurgeAfter = now.AddDays(30)
+                };
+                var queue = new CleanupQueueItem
+                {
+                    ResourceType = CleanupResourceType.MailboxMessage,
+                    ResourceId = legacy.Id,
+                    AccountId = accountId,
+                    EstimatedBytes = 10,
+                    PurgeAfter = now.AddDays(30)
+                };
+                db.MailboxMessages.Add(legacy);
+                db.CleanupQueue.Add(queue);
+                (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes += 10;
+                (await db.Domains.SingleAsync()).UsedBytes += 10;
+                await db.SaveChangesAsync();
+                legacyQueueId = queue.Id;
+                legacyMessageId = legacy.Id;
+            }
+            await services.GetRequiredService<IQuotaReconciliationService>().ReconcileAsync(CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+            {
+                Assert.Equal(24, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
+                Assert.True((await db.MailboxMessages.IgnoreQueryFilters()
+                    .SingleAsync(x => x.Id == legacyMessageId)).QuotaReleased);
+            }
+            await recycle.RestoreAsync(legacyQueueId, "admin", CancellationToken.None);
+            await using (var db = await factory.CreateDbContextAsync())
+            {
+                Assert.Equal(34, (await db.Accounts.SingleAsync(x => x.Id == accountId)).UsedBytes);
+                Assert.Equal(34, (await db.Domains.SingleAsync()).UsedBytes);
+                Assert.False((await db.MailboxMessages.SingleAsync(x => x.Id == legacyMessageId)).QuotaReleased);
+            }
         }
         finally
         {
@@ -147,7 +231,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task RecycleBinSearchPagesAndFiltersDeletedRecordsOnSqlite()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-recycle-search-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-recycle-search-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -165,10 +249,10 @@ public sealed class DatabaseAndCertificateTests
             await using var services = collection.BuildServiceProvider();
             var factory = services.GetRequiredService<IDbContextFactory<MailDbContext>>();
             var now = DateTimeOffset.UtcNow;
-            Guid expiredQueueId;
-            Guid accountQueueId;
-            Guid processingQueueId;
-            Guid manualPurgeQueueId;
+            long expiredQueueId;
+            long accountQueueId;
+            long processingQueueId;
+            long manualPurgeQueueId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.MigrateAsync();
@@ -219,11 +303,12 @@ public sealed class DatabaseAndCertificateTests
             await Assert.ThrowsAsync<RecycleBinConflictException>(() => recycle.RestoreAsync(expiredQueueId, "tester", CancellationToken.None));
             await Assert.ThrowsAsync<RecycleBinConflictException>(() => recycle.RestoreAsync(accountQueueId, "tester", CancellationToken.None));
             await Assert.ThrowsAsync<RecycleBinConflictException>(() => recycle.PurgeAsync(processingQueueId, "tester", CancellationToken.None));
-            await Assert.ThrowsAsync<KeyNotFoundException>(() => recycle.RestoreAsync(Guid.NewGuid(), "tester", CancellationToken.None));
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => recycle.RestoreAsync(MailServer.Domain.SnowflakeIds.NewId(), "tester", CancellationToken.None));
             var contentDirectory = Path.Combine(root, "messages", "aa", "aa");
             Directory.CreateDirectory(contentDirectory);
             var contentPath = Path.Combine(contentDirectory, $"{new string('a', 64)}.eml");
             await File.WriteAllTextAsync(contentPath, "isolated test content");
+            File.SetLastWriteTimeUtc(contentPath, DateTime.UtcNow.AddMinutes(-6));
             await recycle.PurgeAsync(manualPurgeQueueId, "tester", CancellationToken.None);
             Assert.False(File.Exists(contentPath));
             await using (var db = await factory.CreateDbContextAsync())
@@ -243,7 +328,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task TaskExecutionSearchPagesFiltersAndRejectsActiveLease()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-task-search-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-task-search-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -263,7 +348,7 @@ public sealed class DatabaseAndCertificateTests
             var now = DateTimeOffset.UtcNow;
             var first = new ScheduledTask { Type = "test.first", Name = "First" };
             var second = new ScheduledTask { Type = "test.second", Name = "Second" };
-            Guid detailId;
+            long detailId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.MigrateAsync();
@@ -293,7 +378,7 @@ public sealed class DatabaseAndCertificateTests
             var secondOnly = await tasks.SearchExecutionsAsync(second.Id, null, now.AddHours(-1), now, 1, 20, CancellationToken.None);
             Assert.Equal(5, secondOnly.TotalCount);
             Assert.NotNull(await tasks.GetExecutionAsync(detailId, CancellationToken.None));
-            Assert.Null(await tasks.GetExecutionAsync(Guid.NewGuid(), CancellationToken.None));
+            Assert.Null(await tasks.GetExecutionAsync(MailServer.Domain.SnowflakeIds.NewId(), CancellationToken.None));
             await Assert.ThrowsAsync<TaskBusyException>(() => tasks.UpdateAsync(first.Id, true, 60, 600, 100, CancellationToken.None));
             await Assert.ThrowsAsync<TaskBusyException>(() => tasks.RunNowAsync(first.Id, CancellationToken.None));
             await tasks.UpdateAsync(second.Id, true, 45, 300, 20, CancellationToken.None, "qa-admin");
@@ -317,7 +402,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task OverviewTrafficUsesStoredMessagesAndDeliveryAttempts()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-overview-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-overview-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -392,7 +477,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task PermissionDelegationCannotExceedActorCapabilitiesOrDomainScope()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-delegation-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-delegation-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -477,7 +562,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task PermissionDomainOptionsPageBeyondOneHundredAndRespectScope()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-permission-domains-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-permission-domains-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -493,8 +578,8 @@ public sealed class DatabaseAndCertificateTests
             collection.AddMailServerInfrastructure(configuration);
             await using var services = collection.BuildServiceProvider();
             var factory = services.GetRequiredService<IDbContextFactory<MailDbContext>>();
-            Guid hiddenId;
-            Guid allowedId;
+            long hiddenId;
+            long allowedId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.MigrateAsync();
@@ -507,7 +592,7 @@ public sealed class DatabaseAndCertificateTests
             }
 
             var administration = services.GetRequiredService<AdminApplicationService>();
-            var all = new PermittedDomainScope(true, new HashSet<Guid>());
+            var all = new PermittedDomainScope(true, new HashSet<long>());
             var last = await administration.SearchPermissionDomainsAsync(null, 7, 20, all, CancellationToken.None);
             Assert.Equal(125, last.TotalCount);
             Assert.Equal(5, last.Items.Count);
@@ -515,7 +600,7 @@ public sealed class DatabaseAndCertificateTests
             Assert.Equal(1, (await administration.SearchPermissionDomainsAsync(
                 "DOMAIN-125", 1, 20, all, CancellationToken.None)).TotalCount);
 
-            var restricted = new PermittedDomainScope(false, new HashSet<Guid> { allowedId });
+            var restricted = new PermittedDomainScope(false, new HashSet<long> { allowedId });
             var visible = await administration.SearchPermissionDomainsAsync(null, 1, 20, restricted, CancellationToken.None);
             Assert.Single(visible.Items);
             Assert.Equal(allowedId, visible.Items[0].Id);
@@ -534,7 +619,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task ApiKeySearchPaginatesAndFiltersPersistedKeys()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-api-keys-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-api-keys-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -591,7 +676,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task ReadinessReflectsStorageAndPendingMigrationsWithoutExposingPaths()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-readiness-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-readiness-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -662,7 +747,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task SqliteMigrationsAndQueueLeaseWorkEndToEnd()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-sqlite-tests-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-sqlite-tests-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -709,7 +794,7 @@ public sealed class DatabaseAndCertificateTests
             await Assert.ThrowsAsync<DeliveryStateConflictException>(() =>
                 queue.DeleteAsync(leased[0].Id, CancellationToken.None));
 
-            Guid failedId;
+            long failedId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 var failed = new DeliveryJob
@@ -726,12 +811,12 @@ public sealed class DatabaseAndCertificateTests
             var administration = services.GetRequiredService<AdminApplicationService>();
             var retry = await administration.BatchRetryDeliveriesAsync(
                 [failedId, leased[0].Id], "test", CancellationToken.None,
-                expectedAttempts: new Dictionary<Guid, int> { [failedId] = 0, [leased[0].Id] = 1 });
+                expectedAttempts: new Dictionary<long, int> { [failedId] = 0, [leased[0].Id] = 1 });
             Assert.Equal(1, retry.Succeeded);
             Assert.Equal("Conflict", retry.Items[1].Status);
             var repeated = await administration.BatchRetryDeliveriesAsync(
                 [failedId], "test", CancellationToken.None,
-                expectedAttempts: new Dictionary<Guid, int> { [failedId] = 0 });
+                expectedAttempts: new Dictionary<long, int> { [failedId] = 0 });
             Assert.Equal("Conflict", repeated.Items[0].Status);
             var retriedLease = await queue.LeaseAsync("test-retry", 1, TimeSpan.FromMinutes(1), CancellationToken.None);
             var failedLease = Assert.Single(retriedLease);
@@ -739,15 +824,15 @@ public sealed class DatabaseAndCertificateTests
             await queue.CompleteAsync(failedLease, DeliveryResult.Permanent("550 rejected"), CancellationToken.None);
             var staleAfterWorker = await administration.BatchRetryDeliveriesAsync(
                 [failedId], "test", CancellationToken.None,
-                expectedAttempts: new Dictionary<Guid, int> { [failedId] = 0 });
+                expectedAttempts: new Dictionary<long, int> { [failedId] = 0 });
             Assert.Equal("Conflict", staleAfterWorker.Items[0].Status);
             var freshAfterWorker = await administration.BatchRetryDeliveriesAsync(
                 [failedId], "test", CancellationToken.None,
-                expectedAttempts: new Dictionary<Guid, int> { [failedId] = 1 });
+                expectedAttempts: new Dictionary<long, int> { [failedId] = 1 });
             Assert.Equal("Succeeded", freshAfterWorker.Items[0].Status);
             await Assert.ThrowsAsync<ArgumentException>(() => administration.BatchRetryDeliveriesAsync(
                 [failedId], "test", CancellationToken.None,
-                expectedAttempts: new Dictionary<Guid, int>()));
+                expectedAttempts: new Dictionary<long, int>()));
             var deletion = await administration.BatchDeleteDeliveriesAsync(
                 [failedId, leased[0].Id], "test", CancellationToken.None);
             Assert.Equal("Succeeded", deletion.Items[0].Status);
@@ -758,8 +843,8 @@ public sealed class DatabaseAndCertificateTests
                 Assert.False(await db.DeliveryJobs.AnyAsync(x => x.Id == failedId));
                 Assert.Contains(await db.AuditRecords.ToListAsync(), x => x.Action == "queue.batch-delete");
             }
-            Guid unreferencedJobId;
-            Guid unreferencedMessageId;
+            long unreferencedJobId;
+            long unreferencedMessageId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 var message = new StoredMessage
@@ -831,10 +916,10 @@ public sealed class DatabaseAndCertificateTests
                 db.TlsReportDeliveries.Add(report);
                 await db.SaveChangesAsync();
             }
-            var retryKey = Guid.NewGuid().ToString();
+            var retryKey = System.Guid.NewGuid().ToString("N");
             Assert.True((await administration.RetryTlsReportDeliveryAsync(report.Id, retryKey, "test", CancellationToken.None)).Scheduled);
             Assert.True((await administration.RetryTlsReportDeliveryAsync(report.Id, retryKey, "test", CancellationToken.None)).Replayed);
-            Assert.False((await administration.RetryTlsReportDeliveryAsync(report.Id, Guid.NewGuid().ToString(), "test", CancellationToken.None)).Scheduled);
+            Assert.False((await administration.RetryTlsReportDeliveryAsync(report.Id, System.Guid.NewGuid().ToString("N"), "test", CancellationToken.None)).Scheduled);
             await Assert.ThrowsAsync<FormatException>(() => administration.RetryTlsReportDeliveryAsync(report.Id, "invalid", "test", CancellationToken.None));
             await using (var db = await factory.CreateDbContextAsync())
             {
@@ -847,7 +932,7 @@ public sealed class DatabaseAndCertificateTests
                 saved.LeaseUntil = DateTimeOffset.UtcNow.AddMinutes(5);
                 await db.SaveChangesAsync();
             }
-            await Assert.ThrowsAsync<InvalidOperationException>(() => administration.RetryTlsReportDeliveryAsync(report.Id, Guid.NewGuid().ToString(), "test", CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => administration.RetryTlsReportDeliveryAsync(report.Id, System.Guid.NewGuid().ToString("N"), "test", CancellationToken.None));
             await using (var db = await factory.CreateDbContextAsync())
             {
                 var saved = await db.TlsReportDeliveries.SingleAsync(x => x.Id == report.Id);
@@ -896,7 +981,7 @@ public sealed class DatabaseAndCertificateTests
             AcceptCount++;
             Entered.TrySetResult();
             await Release.Task.WaitAsync(cancellationToken);
-            return new InboundAcceptance(Guid.NewGuid(), new string('a', 64), 0, 1);
+            return new InboundAcceptance(MailServer.Domain.SnowflakeIds.NewId(), new string('a', 64), 0, 1);
         }
     }
 
@@ -992,7 +1077,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task DomainCertificateUploadPersistsMetadataAndSupportsSniSelection()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-domain-cert-tests-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-domain-cert-tests-{MailServer.Domain.SnowflakeIds.NewId()}");
         var certificateRoot = CreateCertificateFiles(encrypted: true, mismatched: false, expired: false);
         Directory.CreateDirectory(root);
         try
@@ -1012,7 +1097,7 @@ public sealed class DatabaseAndCertificateTests
             services.AddMailServerInfrastructure(configuration);
             await using var provider = services.BuildServiceProvider();
             var factory = provider.GetRequiredService<IDbContextFactory<MailDbContext>>();
-            Guid domainId;
+            long domainId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.MigrateAsync();
@@ -1105,7 +1190,7 @@ public sealed class DatabaseAndCertificateTests
     [Fact]
     public async Task GeneratedDkimKeySignsOutboundMessage()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-dkim-tests-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-dkim-tests-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -1123,7 +1208,7 @@ public sealed class DatabaseAndCertificateTests
             services.AddMailServerInfrastructure(configuration);
             await using var provider = services.BuildServiceProvider();
             var factory = provider.GetRequiredService<IDbContextFactory<MailDbContext>>();
-            Guid domainId;
+            long domainId;
             await using (var db = await factory.CreateDbContextAsync())
             {
                 await db.Database.MigrateAsync();
@@ -1139,7 +1224,7 @@ public sealed class DatabaseAndCertificateTests
             message.From.Add(MailboxAddress.Parse("sender@example.test"));
             message.To.Add(MailboxAddress.Parse("recipient@example.net"));
             message.Subject = "DKIM test";
-            message.Body = new TextPart("plain") { Text = "hello" };
+            message.Body = new TextPart("plain") { Text = "hello 中文 résumé" };
             await using var input = new MemoryStream();
             await message.WriteToAsync(input);
             input.Position = 0;
@@ -1151,6 +1236,17 @@ public sealed class DatabaseAndCertificateTests
                 CancellationToken.None);
 
             Assert.NotNull(signed.Headers[HeaderId.DkimSignature]);
+            await using var keyDb = await factory.CreateDbContextAsync();
+            var publicKey = await keyDb.Domains.Where(x => x.Id == domainId).Select(x => x.DkimPublicKey).SingleAsync();
+            var verifier = new MimeKit.Cryptography.DkimVerifier(new TestDkimKeyLocator(publicKey!));
+            Assert.True(await verifier.VerifyAsync(signed, signed.Headers.First(x => x.Id == HeaderId.DkimSignature)));
+            // A backup MX that lacks 8BITMIME must not change the signed body.
+            signed.Prepare(EncodingConstraint.SevenBit);
+            using var wire = new MemoryStream();
+            await signed.WriteToAsync(wire);
+            wire.Position = 0;
+            var received = await MimeMessage.LoadAsync(wire);
+            Assert.True(await verifier.VerifyAsync(received, received.Headers.First(x => x.Id == HeaderId.DkimSignature)));
         }
         finally
         {
@@ -1159,9 +1255,20 @@ public sealed class DatabaseAndCertificateTests
         }
     }
 
+    private sealed class TestDkimKeyLocator(string publicKey) : MimeKit.Cryptography.DkimPublicKeyLocatorBase
+    {
+        public override Org.BouncyCastle.Crypto.AsymmetricKeyParameter LocatePublicKey(
+            string methods, string domain, string selector, CancellationToken cancellationToken = default) =>
+            GetPublicKey($"v=DKIM1; k=rsa; p={publicKey}");
+
+        public override Task<Org.BouncyCastle.Crypto.AsymmetricKeyParameter> LocatePublicKeyAsync(
+            string methods, string domain, string selector, CancellationToken cancellationToken = default) =>
+            Task.FromResult(LocatePublicKey(methods, domain, selector, cancellationToken));
+    }
+
     private static string CreateCertificateFiles(bool encrypted, bool mismatched, bool expired)
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-pem-tests-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-pem-tests-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         using var issuerKey = RSA.Create(2048);
         var issuerRequest = new CertificateRequest(

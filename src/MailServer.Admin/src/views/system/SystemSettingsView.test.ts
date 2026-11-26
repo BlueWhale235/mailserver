@@ -76,6 +76,7 @@ beforeEach(() => {
   leaveGuard = undefined
   vi.mocked(api).mockReset()
   vi.mocked(api).mockImplementation(async path => {
+    if (path === '/settings/local-logs') return { machine: 'node-a', path: 'data/logs.db', retentionDays: 30, failedWrites: 0, lastError: null } as never
     if (path.startsWith('/settings/resources')) return mockApi(path) as never
     if (path === '/settings/delivery') return { ...delivery } as never
     if (path === '/settings/smtp') return { commandTimeoutSeconds: 300 } as never
@@ -100,6 +101,32 @@ afterEach(() => {
 })
 
 describe('system settings safeguards', () => {
+
+  it('saves retention only for the local log section and validates its range', async () => {
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (path === '/settings/local-logs') return {
+        machine: 'node-a', path: 'data/logs.db', retentionDays: init?.method === 'PUT' ? JSON.parse(String(init.body)).retentionDays : 30,
+        failedWrites: 0, lastError: null,
+      } as never
+      return mockApi(path, init) as never
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('.settings-nav button').find(button => button.text().includes('本机日志'))!.trigger('click')
+    expect(wrapper.text()).toContain('node-a')
+    expect(wrapper.text()).not.toContain('服务应用情况')
+    const field = wrapper.findAllComponents(TextField).find(component => component.props('label') === '日志保留天数')!
+    field.vm.$emit('update:modelValue', 0)
+    await nextTick()
+    expect(wrapper.findAll('button').find(button => button.text() === '保存当前设置')!.attributes('disabled')).toBeDefined()
+    field.vm.$emit('update:modelValue', 90)
+    await nextTick()
+    await wrapper.findAll('button').find(button => button.text() === '保存当前设置')!.trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('/settings/local-logs', { method: 'PUT', body: JSON.stringify({ retentionDays: 90 }) })
+    expect(wrapper.text()).toContain('本机日志已保存')
+    wrapper.unmount()
+  })
   it('saves relay capacity on the main server settings page', async () => {
     const previous = vi.mocked(api).getMockImplementation()!
     vi.mocked(api).mockImplementation(async (path, init) => {
@@ -140,6 +167,7 @@ describe('system settings safeguards', () => {
           lastSeenAt: new Date().toISOString(), estimatedCacheBytes: 1024, state: 'applied', message: null,
           usage: { profileId: '1gb', cacheBudgetBytes: 8388608, deliveryLimit: 2,
             smtpLimit: 16, imapLimit: 32, activeDeliveries: 0, activeSmtp: 1, activeImap: 2,
+            smtpMessageLimit: 2, activeSmtpMessages: 1,
             serviceStates: { smtp: 'listening', imap: 'listening' } } }],
       } as never
       return previous(path, init)
@@ -150,6 +178,7 @@ describe('system settings safeguards', () => {
     expect(wrapper.text()).toContain('SMTP 服务状态')
     expect(wrapper.text()).toContain('IMAP 服务状态')
     expect(wrapper.text()).toContain('正在监听')
+    expect(wrapper.text()).toContain('活跃邮件处理 / 上限')
     expect(wrapper.text()).not.toContain('规则版本')
     wrapper.unmount()
   })
@@ -163,7 +192,7 @@ describe('system settings safeguards', () => {
     const wrapper = mountView()
     await flushPromises()
     await wrapper.findAll('.settings-nav button').find(x => x.text().includes('资源与性能'))!.trigger('click')
-    expect(wrapper.findAll('[role="radio"]')).toHaveLength(6)
+    expect(wrapper.findAll('[role="radio"]')).toHaveLength(7)
     expect(wrapper.text()).not.toContain('命中统计')
     expect(wrapper.text()).not.toContain('规则版本')
     await wrapper.findAll('[role="radio"]').find(x => x.text().includes('16 GB'))!.trigger('click')
@@ -171,7 +200,7 @@ describe('system settings safeguards', () => {
     const cacheField = wrapper.findAllComponents(TextField).find(x => x.props('label') === '配置缓存总预算（MiB）')!
     cacheField.vm.$emit('update:modelValue', 96)
     await nextTick()
-    expect(wrapper.text()).toContain('自定义（基于大型 · 16 GB 以上）')
+    expect(wrapper.text()).toContain('自定义（基于大型 · 16 GB）')
     await wrapper.findAll('button').find(x => x.text() === '恢复该预设')!.trigger('click')
     expect(wrapper.find('.cache-summary').text()).toContain('128.00 MiB')
     expect(wrapper.text()).toContain('当前分区有未保存修改')
@@ -181,7 +210,7 @@ describe('system settings safeguards', () => {
     await wrapper.findAll('button').find(x => x.text() === '保存当前设置')!.trigger('click')
     await flushPromises()
     expect(api).toHaveBeenCalledWith('/settings/resources', { method: 'PUT', body: JSON.stringify({ profileId: '16gb', values: {
-      cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 256,
+      cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 2048,
       imapConnections: 512, versionPollSeconds: 3, absoluteRefreshSeconds: 60,
       maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64,
     } }) })
@@ -198,7 +227,7 @@ describe('system settings safeguards', () => {
     const wrapper = mountView()
     await flushPromises()
     await wrapper.findAll('.settings-nav button').find(x => x.text().includes('资源与性能'))!.trigger('click')
-    expect(wrapper.findAll('[role="radio"]')).toHaveLength(6)
+    expect(wrapper.findAll('[role="radio"]')).toHaveLength(7)
     expect(wrapper.text()).toContain('暂时无法获取服务状态')
     expect(wrapper.text()).not.toContain('database details')
     wrapper.unmount()

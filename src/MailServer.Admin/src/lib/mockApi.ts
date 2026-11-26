@@ -503,6 +503,7 @@ const previewSettings: Record<string, Record<string, unknown>> = {
     imap: { perMinute: 60, burst: 20, maximumConcurrent: 20 },
     maximumTrackedSources: 4096, tlsHandshakeSeconds: 10, preAuthenticationSeconds: 120,
   },
+  '/settings/local-logs': { machine: '本机预览', path: 'data/logs.db', retentionDays: 30, failedWrites: 0, lastError: null },
   '/settings/delivery': { batchSize: 20, leaseSeconds: 120, maximumAttempts: 5, pollIntervalSeconds: 5 },
   '/settings/smtp': { commandTimeoutSeconds: 300 },
   '/settings/relay': { host: '', port: 18443, pairingHost: '', pairingPort: 18444,
@@ -525,8 +526,9 @@ const previewSettings: Record<string, Record<string, unknown>> = {
       { id: '1gb', label: '小型 · 1 GB', cacheBytes: 8388608, entryBytes: 1048576, deliveryConcurrency: 2, smtpConnections: 16, imapConnections: 32 },
       { id: '2gb', label: '轻量 · 2 GB', cacheBytes: 16777216, entryBytes: 2097152, deliveryConcurrency: 4, smtpConnections: 32, imapConnections: 64 },
       { id: '4gb', label: '标准 · 4 GB', cacheBytes: 33554432, entryBytes: 4194304, deliveryConcurrency: 8, smtpConnections: 64, imapConnections: 128 },
-      { id: '8gb', label: '增强 · 8 GB', cacheBytes: 67108864, entryBytes: 8388608, deliveryConcurrency: 16, smtpConnections: 128, imapConnections: 256 },
-      { id: '16gb', label: '大型 · 16 GB 以上', cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 256, imapConnections: 512 },
+      { id: '8gb', label: '增强 · 8 GB', cacheBytes: 67108864, entryBytes: 8388608, deliveryConcurrency: 16, smtpConnections: 1024, imapConnections: 256 },
+      { id: '16gb', label: '大型 · 16 GB', cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 2048, imapConnections: 512 },
+      { id: '32gb', label: '超大型 · 32 GB', cacheBytes: 268435456, entryBytes: 33554432, deliveryConcurrency: 64, smtpConnections: 4096, imapConnections: 1024 },
     ],
   },
   '/settings/message-templates': { senderDisplayName: '邮件投递系统', permanentFailureSubject: '邮件投递失败', permanentFailureBody: '<p>收件人：{recipient}</p><p>失败原因：{reason}</p>', retryExhaustedSubject: '邮件重试次数已用尽', retryExhaustedBody: '<p>向 {recipient} 投递已尝试 {attempts} 次。</p><p>{reason}</p>', quotaExceededSubject: '邮件投递失败：收件方容量超限', quotaExceededBody: '<p>收件人：{recipient}</p><p>{reason}</p><p>请您手动联系收件人，请其清理邮箱或增加容量后再重新发送邮件。</p>' },
@@ -1494,6 +1496,10 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
           cacheBytes: profile.cacheBytes, entryBytes: profile.entryBytes, deliveryConcurrency: profile.deliveryConcurrency,
           smtpConnections: profile.smtpConnections, imapConnections: profile.imapConnections,
           versionPollSeconds: 3, absoluteRefreshSeconds: 60, maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64 } }
+      } else if (url.pathname === '/settings/local-logs') {
+        const days = Number(input.retentionDays)
+        if (!Number.isInteger(days) || days < 1 || days > 3650) throw new Error('日志保留天数必须为 1～3650 天。')
+        previewSettings[url.pathname] = { ...previewSettings[url.pathname], retentionDays: days }
       } else if (url.pathname === '/settings/delivery') {
         const batchSize = Number(input.batchSize)
         const leaseSeconds = Number(input.leaseSeconds)

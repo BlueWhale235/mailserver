@@ -6,8 +6,31 @@ namespace MailServer.Infrastructure;
 public sealed class StorageOptions
 {
     public const string SectionName = "Storage";
+    public string Provider { get; set; } = "File";
+    public bool RequireExistingRoot { get; set; }
+    public string? RequiredMarkerFile { get; set; }
+    public S3StorageOptions S3 { get; set; } = new();
     public string RootPath { get; set; } = "data/messages";
+    public bool PreparedInboundEnabled { get; set; }
+    public string? InboundTemporaryPath { get; set; }
     public long MaximumMessageBytes { get; set; } = 52_428_800;
+}
+
+public sealed class S3StorageOptions
+{
+    public string? ServiceUrl { get; set; }
+    public string Region { get; set; } = "us-east-1";
+    public string Bucket { get; set; } = "";
+    public string Prefix { get; set; } = "mailserver/";
+    public bool ForcePathStyle { get; set; } = true;
+    public string? AccessKey { get; set; }
+    public string? SecretKey { get; set; }
+    public string? SessionToken { get; set; }
+    public string CachePath { get; set; } = "data/object-cache";
+    public long CacheBytes { get; set; } = 256L * 1024 * 1024;
+    public int MaximumConcurrentTransfers { get; set; } = 2;
+    public int MaximumOpenReaders { get; set; } = 16;
+    public int RequestTimeoutSeconds { get; set; } = 120;
 }
 
 /// <summary>
@@ -20,6 +43,29 @@ public sealed class DeliveryOptions
     public int LeaseSeconds { get; set; } = 120;
     public int MaximumAttempts { get; set; } = 12;
     public int PollIntervalSeconds { get; set; } = 5;
+}
+
+public sealed class MessageSearchOptions
+{
+    public const string SectionName = "MessageSearch";
+    public bool Enabled { get; set; } = true;
+    public bool UseCompleteHeaders { get; set; } = true;
+    public bool UsePersistentSearchStreams { get; set; }
+    public bool CacheDecodedSearchBodies { get; set; } = true;
+    public bool UseAsciiSearchNormalization { get; set; } = true;
+    public int BackfillBatchSize { get; set; } = 16;
+    public int BackfillDelaySeconds { get; set; } = 1;
+}
+
+public sealed class SmtpConnectionReuseOptions
+{
+    public const string SectionName = "SmtpConnectionReuse";
+    public bool Enabled { get; set; }
+    public int MaximumIdleConnections { get; set; } = 64;
+    public int MaximumIdleConnectionsPerKey { get; set; } = 8;
+    public int IdleSeconds { get; set; } = 30;
+    public int MaximumLifetimeSeconds { get; set; } = 300;
+    public int MaximumMessages { get; set; } = 50;
 }
 
 /// <summary>
@@ -54,9 +100,7 @@ public sealed class ConfigurationCacheOptions
     public int AbsoluteRefreshSeconds { get; set; } = 60;
     public int MaximumConcurrentLoads { get; set; } = 2;
     public int RuleFallbackBatchSize { get; set; } = 64;
-    public int StatusHeartbeatSeconds { get; set; } = 30;
     public int ProcessStaleSeconds { get; set; } = 90;
-    public int ProcessRetentionHours { get; set; } = 24;
 }
 
 /// <summary>

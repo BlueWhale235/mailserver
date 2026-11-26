@@ -60,9 +60,9 @@ function deferred<T>() {
 
 const mounted: Array<{ unmount: () => void }> = []
 
-function mountWorkspace(realInputs = false) {
+function mountWorkspace(realInputs = false, canPreview = false) {
   const wrapper = (realInputs ? mount : shallowMount)(DomainRuleWorkspace, {
-    props: { domainId: 'domain-1', domainName: 'example.test', canManage: true },
+    props: { domainId: 'domain-1', domainName: 'example.test', canManage: true, canPreview },
     global: { plugins: realInputs ? [createVuetify({ components: { VForm, VTextField } })] : [], stubs: {
       StatusPill, VIcon: true, VSpacer: true, VProgressLinear: true, VAlert: SlotWrapper,
       VCard: SlotWrapper, VCardText: true, VCardActions: true, VSwitch: true,
@@ -100,6 +100,48 @@ beforeEach(() => {
 afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.unstubAllGlobals() })
 
 describe('mail rule workspace safeguards', () => {
+  it('compares the saved rule with an unsaved draft using the full message ID', async () => {
+    const [saved] = rulesFor('Incoming')
+    const current = { ...saved!, matched: true, conditions: saved!.conditions.map(condition => ({ ...condition, matched: true })) }
+    const messageId = '918273645546372819'
+    vi.mocked(api).mockImplementation(async (path, options) => {
+      if (path === '/operations/messages?page=1&pageSize=20')
+        return { items: [{ id: messageId, internetMessageId: '<sample@example.test>', envelopeFrom: 'user@example.test',
+          receivedAt: '2026-11-26T00:00:00Z' }] } as never
+      if (path.endsWith('/rules/preview'))
+        return { current, draft: { ...current, name: '规则草稿', matched: false, actions: [],
+          conditions: current.conditions.map(condition => ({ ...condition, matched: false })) } } as never
+      return apiHandler(() => rulesFor('Incoming'))(path, options)
+    })
+    const wrapper = mountWorkspace(false, true)
+    await flushPromises()
+    await rowButton(wrapper, '编辑规则')!.trigger('click')
+    await wrapper.findComponent({ name: 'VTextField' }).setValue('规则草稿')
+    await wrapper.findAll('button').find(button => button.text() === '选择最近邮件')!.trigger('click')
+    await flushPromises()
+    const recent = wrapper.findAllComponents({ name: 'VSelect' })
+      .find(field => field.attributes('label') === '最近邮件')!
+    expect(recent.exists()).toBe(true)
+    recent.vm.$emit('update:modelValue', messageId)
+    await wrapper.vm.$nextTick()
+    const sample = wrapper.findAllComponents({ name: 'VTextField' })
+      .find(field => field.props('label') === '邮件记录 ID')!
+    expect(sample.props('modelValue')).toBe(messageId)
+    await wrapper.findAll('button').find(button => button.text() === '试运行')!.trigger('click')
+    await flushPromises()
+
+    const request = vi.mocked(api).mock.calls.find(([path]) => path.endsWith('/rules/preview'))!
+    expect(JSON.parse(request[1]!.body as string)).toMatchObject({
+      messageId, ruleId: 'rule-in', draft: { name: '规则草稿' },
+    })
+    expect(wrapper.text()).toContain('已保存规则 · 收信归档')
+    expect(wrapper.text()).toContain('草稿规则 · 规则草稿')
+    expect(wrapper.text()).toContain('条件未命中')
+    expect(wrapper.text()).toContain('无拟执行动作')
+    await sample.setValue('918273645546372820')
+    expect(wrapper.text()).not.toContain('草稿规则 · 规则草稿')
+  })
+
   it('disables real Vuetify inputs during a pending save and restores the draft after failure', async () => {
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
     const wrapper = mountWorkspace(true)

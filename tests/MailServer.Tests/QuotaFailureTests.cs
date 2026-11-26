@@ -96,7 +96,11 @@ public sealed class QuotaFailureTests
             var failure = await Assert.ThrowsAsync<MailboxQuotaExceededException>(() => env.Inbound.AcceptAsync(Envelope(), content, CancellationToken.None));
             Assert.Equal("alice@example.test", failure.Address);
             await env.AssertOriginalRolledBackAsync();
-            Assert.Empty(Directory.GetFiles(Path.Combine(env.Root, "messages"), "*.eml", SearchOption.AllDirectories));
+            // Rejected content remains briefly to protect another writer of the same hash.
+            var path = Assert.Single(Directory.GetFiles(Path.Combine(env.Root, "messages"), "*.eml", SearchOption.AllDirectories));
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-6));
+            await env.Services.GetRequiredService<IMessageContentStore>().DeleteIfUnreferencedAsync(Path.GetFileNameWithoutExtension(path), CancellationToken.None);
+            Assert.False(File.Exists(path));
         }
     }
 
@@ -124,8 +128,8 @@ public sealed class QuotaFailureTests
         await using var env = await Environment.CreateAsync();
         // Original recipient is bob; the failed forwarding target is alice.
         await env.SetQuotaAsync(1, false);
-        Guid ruleDomainId;
-        Guid senderId;
+        long ruleDomainId;
+        long senderId;
         await using (var db = await env.Factory.CreateDbContextAsync())
         {
             ruleDomainId = (await db.Domains.SingleAsync(x => x.Name == (direction == MailRuleDirection.Incoming ? "example.test" : "origin.test"))).Id;
@@ -208,6 +212,25 @@ public sealed class QuotaFailureTests
         Assert.StartsWith("552 5.2.2", await session.SendMessageAsync("", ["alice@example.test"]));
         Assert.StartsWith("250", await session.CommandAsync("NOOP"));
         await env.AssertOriginalRolledBackAsync();
+    }
+
+    [Fact]
+    public async Task ActiveDataLimitDefersWorkWithoutClosingIdleSmtpConnections()
+    {
+        await using var env = await Environment.CreateAsync();
+        var runtime = env.Services.GetRequiredService<ResourceRuntime>();
+        runtime.SmtpMessages.Resize(1);
+        await using var first = await SmtpSession.ConnectAsync(env, false, resources: runtime);
+        await using var second = await SmtpSession.ConnectAsync(env, false, resources: runtime);
+        Assert.StartsWith("250", await first.CommandAsync("MAIL FROM:<sender@origin.test>"));
+        Assert.StartsWith("250", await first.CommandAsync("RCPT TO:<alice@example.test>"));
+        Assert.StartsWith("354", await first.CommandAsync("DATA"));
+        Assert.StartsWith("250", await second.CommandAsync("MAIL FROM:<sender@origin.test>"));
+        Assert.StartsWith("250", await second.CommandAsync("RCPT TO:<bob@example.test>"));
+        Assert.StartsWith("451 4.3.2", await second.CommandAsync("DATA"));
+        Assert.StartsWith("250", await second.CommandAsync("NOOP"));
+        Assert.StartsWith("250 2.0.0", await first.CompleteDataAsync());
+        Assert.StartsWith("250 2.0.0", await second.SendMessageAsync("sender@origin.test", ["bob@example.test"]));
     }
 
     [Fact]
@@ -328,6 +351,45 @@ public sealed class QuotaFailureTests
     }
 
     [Fact]
+    public async Task ConcurrentSameMailboxDeliveriesKeepUidAndQuotaConsistent()
+    {
+        await using var env = await Environment.CreateAsync();
+        const int attempts = 8;
+        var size = Encoding.UTF8.GetByteCount(Message);
+        await env.SetQuotaAsync(size * 3L, false);
+        await env.SetQuotaAsync(size * 3L, true);
+        using var start = new ManualResetEventSlim();
+        async Task<Exception?> Attempt(int index)
+        {
+            start.Wait();
+            var raw = Message.Replace("hello", $"body{index}", StringComparison.Ordinal);
+            await using var content = new MemoryStream(Encoding.UTF8.GetBytes(raw));
+            try { await env.Inbound.AcceptAsync(Envelope(), content, CancellationToken.None); return null; }
+            catch (Exception exception) { return exception; }
+        }
+
+        var tasks = Enumerable.Range(0, attempts).Select(index => Task.Run(() => Attempt(index))).ToArray();
+        start.Set();
+        var results = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(45));
+        var accepted = results.Count(exception => exception is null);
+        Assert.InRange(accepted, 1, 3);
+        Assert.All(results.Where(exception => exception is not null), exception =>
+            Assert.True(exception is MailboxQuotaExceededException or DomainQuotaExceededException
+                || DatabaseFailurePolicy.IsConcurrencyConflict(exception!), exception!.ToString()));
+
+        await using var db = await env.Factory.CreateDbContextAsync();
+        var mailbox = await db.Mailboxes.SingleAsync(x => x.Account.LocalPart == "alice" && x.Name == "INBOX");
+        var uids = await db.MailboxMessages.Where(x => x.MailboxId == mailbox.Id)
+            .OrderBy(x => x.Uid).Select(x => x.Uid).ToListAsync();
+        Assert.Equal(Enumerable.Range(1, accepted).Select(x => (long)x), uids);
+        Assert.Equal(accepted + 1, mailbox.UidNext);
+        Assert.Equal(accepted * size, (await db.Accounts.SingleAsync(x => x.LocalPart == "alice")).UsedBytes);
+        Assert.Equal(accepted * size, (await db.Domains.SingleAsync(x => x.Name == "example.test")).UsedBytes);
+        Assert.Equal(accepted, await db.QuotaLedger.CountAsync());
+        Assert.Equal(accepted, await db.Messages.CountAsync());
+    }
+
+    [Fact]
     public void DatabaseConflictClassificationDoesNotTreatQuotaOrOtherErrorsAsTransient()
     {
         Assert.True(DatabaseFailurePolicy.IsConcurrencyConflict(new DbUpdateException("conflict", new SqliteException("busy", 5))));
@@ -346,9 +408,10 @@ public sealed class QuotaFailureTests
         public IInboundMessageService Inbound => services.GetRequiredService<IInboundMessageService>();
         public CaptureLogger<SmtpServerService> SmtpLog { get; } = new();
 
-        public static async Task<Environment> CreateAsync(bool concurrencyFailure = false)
+        public static async Task<Environment> CreateAsync(bool concurrencyFailure = false,
+            Action<IServiceCollection>? configure = null)
         {
-            var root = Path.Combine(Path.GetTempPath(), $"mailserver-quota-{Guid.NewGuid():N}");
+            var root = Path.Combine(Path.GetTempPath(), $"mailserver-quota-{MailServer.Domain.SnowflakeIds.NewId()}");
             Directory.CreateDirectory(root);
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -363,6 +426,7 @@ public sealed class QuotaFailureTests
             collection.AddSingleton<IConfiguration>(configuration);
             collection.AddMailServerInfrastructure(configuration);
             if (concurrencyFailure) collection.AddSingleton<IInboundMessageService>(new ConflictInboundService());
+            configure?.Invoke(collection);
             var services = collection.BuildServiceProvider();
             var env = new Environment(root, services);
             await using var db = await env.Factory.CreateDbContextAsync();
@@ -423,7 +487,8 @@ public sealed class QuotaFailureTests
         private readonly StreamReader _reader = new(stream, Encoding.UTF8, false, 1024, true);
         private readonly StreamWriter _writer = new(stream, new UTF8Encoding(false), 1024, true) { NewLine = "\r\n", AutoFlush = true };
 
-        public static async Task<SmtpSession> ConnectAsync(Environment env, bool authenticated, long maximumMessageBytes = 1_000_000)
+        public static async Task<SmtpSession> ConnectAsync(Environment env, bool authenticated,
+            long maximumMessageBytes = 1_000_000, ResourceRuntime? resources = null)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -432,7 +497,8 @@ public sealed class QuotaFailureTests
             var peer = await listener.AcceptTcpClientAsync();
             var service = new SmtpServerService(env.Services.GetRequiredService<IServiceScopeFactory>(),
                 Options.Create(new SmtpServerOptions { MaximumMessageBytes = maximumMessageBytes, CommandTimeoutSeconds = 10 }),
-                env.Services.GetRequiredService<DomainCertificateProvider>(), env.SmtpLog);
+                env.Services.GetRequiredService<DomainCertificateProvider>(), env.SmtpLog,
+                resources: resources);
             var endpoint = new SmtpEndpointOptions
             {
                 RequireAuthentication = authenticated,
@@ -477,6 +543,11 @@ public sealed class QuotaFailureTests
             Assert.StartsWith("250", await CommandAsync($"MAIL FROM:<{sender}>"));
             foreach (var recipient in recipients) Assert.StartsWith("250", await CommandAsync($"RCPT TO:<{recipient}>"));
             Assert.StartsWith("354", await CommandAsync("DATA"));
+            return await CompleteDataAsync();
+        }
+
+        public async Task<string> CompleteDataAsync()
+        {
             await _writer.WriteAsync(Message + ".\r\n");
             await _writer.FlushAsync();
             return await ReadReplyAsync();

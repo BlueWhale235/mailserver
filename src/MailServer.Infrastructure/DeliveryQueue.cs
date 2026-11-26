@@ -16,7 +16,8 @@ public sealed class DeliveryQueue(
     IDbContextFactory<MailDbContext> dbFactory,
     SystemSettingsService settings,
     IOptions<DatabaseOptions> databaseOptions,
-    ILogger<DeliveryQueue> logger) : IDeliveryQueue
+    ILogger<DeliveryQueue> logger,
+    DeliveryWakeSignal? deliveryWake = null) : IDeliveryQueue
 {
     private readonly DatabaseProvider _provider = databaseOptions.Value.Provider;
 
@@ -61,6 +62,9 @@ public sealed class DeliveryQueue(
             _ => throw new ArgumentOutOfRangeException()
         };
 
+        var timings = jobs.ToDictionary(job => job.Id, job => (
+            Wait: (now - job.NextAttemptAt).TotalMilliseconds,
+            Backoff: job.Status == DeliveryStatus.Deferred ? (job.NextAttemptAt - job.UpdatedAt).TotalMilliseconds : 0));
         foreach (var job in jobs)
         {
             // 租约过期后 Processing 任务可被其它 Worker 重新领取，用于进程崩溃后的自动恢复。
@@ -82,7 +86,11 @@ public sealed class DeliveryQueue(
                 now.Add(duration));
         }
 
-        return jobs.Select(job => new DeliveryLease(job, owner, job.Attempts, job.LeaseUntil!.Value)).ToArray();
+        return jobs.Select(job => new DeliveryLease(job, owner, job.Attempts, job.LeaseUntil!.Value)
+        {
+            QueueWaitMilliseconds = timings[job.Id].Wait,
+            RetryBackoffMilliseconds = timings[job.Id].Backoff
+        }).ToArray();
     }
 
     public async Task<bool> RenewAsync(DeliveryLease lease, TimeSpan duration, CancellationToken cancellationToken)
@@ -172,9 +180,13 @@ public sealed class DeliveryQueue(
             var jitter = 0.8 + Random.Shared.NextDouble() * 0.4;
             var delayMinutes = Math.Min(Math.Pow(2, Math.Max(0, job.Attempts - 1)) * jitter, 360);
             job.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(delayMinutes);
+            // MySQL's DATETIME schedule has whole-second precision. Record the same instant in the local attempt log.
+            if (_provider == DatabaseProvider.MySql)
+                job.NextAttemptAt = DateTimeOffset.FromUnixTimeSeconds(job.NextAttemptAt.ToUnixTimeSeconds());
             attempt.NextRetryAt = job.NextAttemptAt;
         }
 
+        var completionStatus = job.Status;
         if (db.Database.IsRelational())
         {
             // The read above is not a lock on MySQL: recheck ownership in the write itself.
@@ -182,34 +194,52 @@ public sealed class DeliveryQueue(
             var applied = await db.DeliveryJobs.Where(x => x.Id == job.Id && x.Status == DeliveryStatus.Processing
                     && x.LeaseOwner == lease.Owner && x.Attempts == lease.Attempt && x.LeaseUntil > now)
                 .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(x => x.Status, job.Status)
+                    .SetProperty(x => x.Status, completionStatus)
                     .SetProperty(x => x.LeaseOwner, (string?)null)
                     .SetProperty(x => x.LeaseUntil, (DateTimeOffset?)null)
                     .SetProperty(x => x.LastError, job.LastError)
                     .SetProperty(x => x.UpdatedAt, job.UpdatedAt)
                     .SetProperty(x => x.NextAttemptAt, job.NextAttemptAt), cancellationToken);
             if (applied == 0) return new DeliveryCompletion(false, null, false);
-            db.Entry(job).State = EntityState.Unchanged;
+            // ExecuteUpdate bypasses tracked values. Accept this successful guarded write
+            // before marking unchanged; otherwise EF restores the original Processing state.
+            var entry = db.Entry(job);
+            entry.OriginalValues.SetValues(job);
+            entry.State = EntityState.Unchanged;
+        }
+        if (lease.Job.Message?.SourceType == DomainProbeService.SourceType)
+            await DomainProbeService.RecordOutboundAsync(db, job, diagnostic, result.RemoteHost, safeResponse, cancellationToken);
+        else if (completionStatus == DeliveryStatus.Failed && !string.IsNullOrWhiteSpace(job.Sender))
+        {
+            db.BounceNotifications.Add(new BounceNotification
+            {
+                JobId = job.Id, DeliveryAttempt = job.Attempts, Sender = job.Sender, Recipient = job.Recipient,
+                Reason = safeResponse ?? string.Empty, Kind = DeliveryNotificationService.SelectKind(result.PermanentFailure, diagnostic?.EnhancedStatusCode)
+            });
         }
         await db.SaveChangesAsync(cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         logger.LogInformation(
             "Delivery job {JobId} completed: status={Status}, succeeded={Succeeded}, permanentFailure={PermanentFailure}, attempts={Attempts}, nextAttemptAt={NextAttemptAt}, remoteHost={RemoteHost}, response={Response}.",
             job.Id,
-            job.Status,
+            completionStatus,
             result.Succeeded,
             result.PermanentFailure,
             job.Attempts,
             job.NextAttemptAt,
             result.RemoteHost ?? string.Empty,
             safeResponse);
-        return new DeliveryCompletion(true, job.Status, job.Status == DeliveryStatus.Failed);
+        return new DeliveryCompletion(true, completionStatus, completionStatus == DeliveryStatus.Failed);
     }
 
-    public async Task RetryNowAsync(Guid jobId, CancellationToken cancellationToken, int? expectedAttempts = null)
+    public async Task RetryNowAsync(long jobId, CancellationToken cancellationToken, int? expectedAttempts = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var now = DateTimeOffset.UtcNow;
+        // MySQL stores this schedule in whole seconds. Truncate so "now" never rounds into the future.
+        var nextAttemptAt = _provider == DatabaseProvider.MySql
+            ? DateTimeOffset.FromUnixTimeSeconds(now.ToUnixTimeSeconds())
+            : now;
         if (!db.Database.IsRelational())
         {
             // EF InMemory is used by service tests; relational providers use the guarded single-statement transition below.
@@ -219,10 +249,11 @@ public sealed class DeliveryQueue(
                 || expectedAttempts is not null && job.Attempts != expectedAttempts)
                 throw new DeliveryStateConflictException("Only failed or deferred jobs without a worker lease can be retried.");
             job.Status = DeliveryStatus.Pending;
-            job.NextAttemptAt = now;
+            job.NextAttemptAt = nextAttemptAt;
             job.LeaseUntil = null;
             job.UpdatedAt = now;
             await db.SaveChangesAsync(cancellationToken);
+            deliveryWake?.Pulse();
             return;
         }
         var changed = await db.DeliveryJobs
@@ -232,7 +263,7 @@ public sealed class DeliveryQueue(
                 && (expectedAttempts == null || x.Attempts == expectedAttempts))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, DeliveryStatus.Pending)
-                .SetProperty(x => x.NextAttemptAt, now)
+                .SetProperty(x => x.NextAttemptAt, nextAttemptAt)
                 .SetProperty(x => x.LeaseUntil, (DateTimeOffset?)null)
                 .SetProperty(x => x.UpdatedAt, now), cancellationToken);
         if (changed == 0)
@@ -242,9 +273,10 @@ public sealed class DeliveryQueue(
             throw new DeliveryStateConflictException("Only failed or deferred jobs without a worker lease can be retried.");
         }
         logger.LogInformation("Delivery job {JobId} was reset for immediate retry.", jobId);
+        deliveryWake?.Pulse();
     }
 
-    public async Task DeleteAsync(Guid jobId, CancellationToken cancellationToken)
+    public async Task DeleteAsync(long jobId, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         if (!db.Database.IsRelational())

@@ -14,7 +14,7 @@ public sealed class OperationsMailTests
     [Fact]
     public async Task SqliteMigrationAndSearchReuseExistingMessagesCopiesAndRawContent()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"mailserver-operations-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-operations-{MailServer.Domain.SnowflakeIds.NewId()}");
         Directory.CreateDirectory(root);
         try
         {
@@ -22,6 +22,7 @@ public sealed class OperationsMailTests
             {
                 ["Database:Provider"] = "Sqlite",
                 ["ConnectionStrings:MailDatabase"] = $"Data Source={Path.Combine(root, "mail.db")}",
+                ["LocalLogs:Path"] = Path.Combine(root, "logs.db"),
                 ["Storage:RootPath"] = Path.Combine(root, "content"),
                 ["SecurityAssets:RootPath"] = Path.Combine(root, "security")
             }).Build();
@@ -33,9 +34,11 @@ public sealed class OperationsMailTests
             var factory = provider.GetRequiredService<IDbContextFactory<MailDbContext>>();
             var contentStore = provider.GetRequiredService<IMessageContentStore>();
             var mail = provider.GetRequiredService<OperationsMailService>();
+            var rules = provider.GetRequiredService<MailRuleService>();
             await using (var db = await factory.CreateDbContextAsync())
                 await db.Database.MigrateAsync();
-            var ids = new List<Guid>();
+            var ids = new List<long>();
+            long domainId = 0;
             for (var index = 0; index < 2; index++)
             {
                 await using var raw = new MemoryStream(Encoding.UTF8.GetBytes(
@@ -73,6 +76,7 @@ public sealed class OperationsMailTests
                 ids.Add(message.Id);
                 if (account is not null)
                 {
+                    domainId = domain!.Id;
                     account.DeletedAt = DateTimeOffset.UtcNow;
                     await db.SaveChangesAsync();
                 }
@@ -107,6 +111,83 @@ public sealed class OperationsMailTests
             Assert.NotNull(downloaded);
             await using var check = await factory.CreateDbContextAsync();
             Assert.Equal(2, await check.AuditRecords.CountAsync());
+
+            var savedInput = new MailRuleInput("Saved", MailRuleDirection.Incoming, MailRuleMatchMode.All, "Archive", true,
+                [new(MailRuleField.Subject, MailRuleOperator.EqualsAny, ["report *"])]);
+            var rule = await rules.CreateAsync(domainId, savedInput, "operator", CancellationToken.None);
+            var draft = savedInput with
+            {
+                IsEnabled = false,
+                Conditions =
+                [
+                    new(MailRuleField.Subject, MailRuleOperator.EqualsAny, ["report 0"]),
+                    new(MailRuleField.Recipient, MailRuleOperator.EqualsAny, ["recipient-059@example.test"])
+                ]
+            };
+            var trial = Assert.IsType<MailRulePreview>(await mail.PreviewRuleAsync(ids[0], domainId, rule.Id,
+                draft, "operator", rules, CancellationToken.None));
+            Assert.Equal("Archive", Assert.Single(trial.Current!.Actions).Values[0]);
+            Assert.True(trial.Draft.Matched);
+            Assert.All(trial.Draft.Conditions, condition => Assert.True(condition.Matched));
+            Assert.Empty(trial.Draft.Actions);
+            Assert.True((await rules.GetRulesAsync(domainId, MailRuleDirection.Incoming, CancellationToken.None)).Single().IsEnabled);
+            Assert.Equal(2, await check.MailboxMessages.IgnoreQueryFilters().CountAsync());
+            Assert.Equal(1, await check.DeliveryJobs.CountAsync());
+            Assert.Single(await check.AuditRecords.Where(x => x.Action == "operations.mail.rule-preview").ToListAsync());
+
+            var retryAt = new DateTimeOffset(2026, 11, 26, 12, 30, 0, TimeSpan.Zero);
+            var retry = new DeliveryJob
+            {
+                MessageId = ids[0], Sender = "actual@example.test", Recipient = "RETRY@remote.test",
+                Status = DeliveryStatus.Deferred, Attempts = 1, NextAttemptAt = retryAt, OriginRuleId = rule.Id
+            };
+            var failed = new DeliveryJob
+            {
+                MessageId = ids[0], Sender = "actual@example.test", Recipient = "failed@remote.test",
+                Status = DeliveryStatus.Failed, Attempts = 2
+            };
+            check.DeliveryJobs.AddRange(retry, failed);
+            check.MessageRecipients.Add(new StoredMessageRecipient { MessageId = ids[1], Address = "other@example.test" });
+            check.BounceNotifications.Add(new BounceNotification
+            {
+                JobId = failed.Id, DeliveryAttempt = 2, Sender = failed.Sender, Recipient = failed.Recipient,
+                Reason = "Mail rejected", Kind = DeliveryNotificationKind.PermanentFailure
+            });
+            check.DeliveryAttempts.Add(new DeliveryAttempt
+            {
+                DeliveryJobId = retry.Id, AttemptNumber = 1, SmtpStatusCode = "451",
+                Response = "Try again later. token=hidden-value"
+            });
+            await check.SaveChangesAsync();
+
+            var recipients = await mail.GetRecipientTrackingAsync(ids[0], 1, 3, CancellationToken.None);
+            Assert.Equal(64, recipients!.TotalCount);
+            Assert.Equal(new[] { "alice@example.test", "failed@remote.test", "forward@remote.test" },
+                recipients.Items.Select(x => x.Address));
+            var alice = recipients.Items[0];
+            Assert.True(alice.OriginalRecipient);
+            Assert.Equal(QuarantineStatus.PendingReview, Assert.Single(alice.Quarantine));
+            Assert.Equal(2, alice.MailboxCopies.Count);
+            Assert.Contains(alice.MailboxCopies, copy => copy.DeletedAt is not null);
+            var failure = Assert.Single(recipients.Items[1].Deliveries);
+            Assert.Equal(DeliveryStatus.Failed, failure.Status);
+            Assert.True(failure.BouncePending);
+            Assert.Null(failure.NextAttemptAt);
+            var accepted = Assert.Single(recipients.Items[2].Deliveries);
+            Assert.Equal(DeliveryStatus.Delivered, accepted.Status);
+            Assert.Equal(60, accepted.LatestAttempt!.AttemptNumber);
+
+            var lastPage = await mail.GetRecipientTrackingAsync(ids[0], 22, 3, CancellationToken.None);
+            var deferred = Assert.Single(Assert.Single(lastPage!.Items).Deliveries);
+            Assert.Equal(DeliveryStatus.Deferred, deferred.Status);
+            Assert.Equal(rule.Id, deferred.OriginRuleId);
+            Assert.Equal(retryAt, deferred.NextAttemptAt);
+            Assert.Equal("451", deferred.LatestAttempt!.SmtpStatusCode);
+            Assert.DoesNotContain("hidden-value", deferred.LatestAttempt.Response);
+            var withoutQuarantine = await mail.GetRecipientTrackingAsync(ids[1], 1, 1, CancellationToken.None);
+            Assert.Equal(1, withoutQuarantine!.TotalCount);
+            Assert.Equal("other@example.test", Assert.Single(withoutQuarantine.Items).Address);
+            Assert.Null(await mail.GetRecipientTrackingAsync(0, 1, 25, CancellationToken.None));
         }
         finally
         {

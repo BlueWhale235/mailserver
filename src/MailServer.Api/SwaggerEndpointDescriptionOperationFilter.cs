@@ -114,6 +114,15 @@ public sealed class SwaggerEndpointDescriptionOperationFilter : IOperationFilter
             ["PUT /api/v1/domains/{id}/aliases/{aliasId}"] = new(
                 "更新域名别名",
                 "修改指定域名下别名的本地部分、目标账号或收发模式。"),
+            ["GET /api/v1/domains/{id}/dns/mail-test"] = new(
+                "查询域名收发验收",
+                "返回最新一封验收邮件的外发状态、路由、TLS 和回信确认。"),
+            ["POST /api/v1/domains/{id}/dns/mail-test"] = new(
+                "发起域名收发验收",
+                "使用当前域名的已启用邮箱作为回信地址，向指定站外地址投递一封验收邮件。"),
+            ["GET /api/v1/operations/messages/{id}/recipient-tracking"] = new(
+                "按收件人查询邮件投递",
+                "分页返回原始收件地址、本地邮箱副本、隔离记录和远端投递结果。"),
             ["GET /api/v1/domains/{id}/rules"] = new(
                 "查询邮件规则",
                 "返回指定域名下的收信或发信邮件规则；direction=Incoming 为收信规则，Outgoing 为发信规则。"),
@@ -126,6 +135,9 @@ public sealed class SwaggerEndpointDescriptionOperationFilter : IOperationFilter
             ["POST /api/v1/domains/{id}/rules"] = new(
                 "创建邮件规则",
                 "在指定域名下创建邮件处理规则。"),
+            ["POST /api/v1/domains/{id}/rules/preview"] = new(
+                "试运行邮件规则",
+                "用现存邮件对比已保存规则和草稿，返回逐项条件结果及拟执行动作。需要域规则列表及运维邮件原文权限。"),
             ["PUT /api/v1/domains/{id}/rules/{ruleId}"] = new(
                 "更新邮件规则",
                 "修改指定域名下邮件规则的条件、动作和启用状态。"),

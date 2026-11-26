@@ -13,6 +13,8 @@ public static class PermissionCodes
     public const string IamManage = "iam.manage";
     public const string DashboardRead = "dashboard.read";
     public const string AuditRead = "audit.read";
+    public const string PerformanceRead = "performance.read";
+    public const string PerformanceManage = "performance.manage";
     public const string DomainRead = "domain.read";
     public const string DomainManage = "domain.manage";
     public const string DomainQuarantineRead = "domain.quarantine.read";
@@ -26,6 +28,7 @@ public static class PermissionCodes
     public const string QueueRead = "queue.read";
     public const string OperationsMailRead = "operations.mail.read";
     public const string OperationsMailContentRead = "operations.mail.content.read";
+    public const string DevelopmentInboxManage = "development.inbox.manage";
     public const string QueueManage = "queue.manage";
     public const string SettingsRead = "settings.read";
     public const string SettingsManage = "settings.manage";
@@ -147,19 +150,19 @@ public sealed record PermissionGrantInput(
 
 public sealed record PermissionGrantView(
     PermissionSubjectType SubjectType,
-    Guid SubjectId,
+    long SubjectId,
     string PermissionCode,
     string ResourceType,
     string ResourceKey,
     string CreatedBy,
     DateTimeOffset CreatedAt);
 
-public sealed record PermissionSubject(PermissionSubjectType Type, Guid Id);
+public sealed record PermissionSubject(PermissionSubjectType Type, long Id);
 
 /// <summary>
 /// 当前主体可访问的域范围。AllDomains 为 true 时 DomainIds 不再限制访问。
 /// </summary>
-public sealed record PermittedDomainScope(bool AllDomains, IReadOnlySet<Guid> DomainIds)
+public sealed record PermittedDomainScope(bool AllDomains, IReadOnlySet<long> DomainIds)
 {
     public bool HasAny => AllDomains || DomainIds.Count > 0;
 }
@@ -172,9 +175,9 @@ public sealed class PermissionSnapshot
     public bool FullAccess { get; set; }
     public HashSet<string> SystemPermissions { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> AllDomainPermissions { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public Dictionary<string, HashSet<Guid>> DomainPermissions { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, HashSet<long>> DomainPermissions { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    public bool Has(string code, Guid? domainId = null)
+    public bool Has(string code, long? domainId = null)
     {
         if (FullAccess) return true;
         var canonical = code.Trim().ToLowerInvariant();
@@ -218,7 +221,7 @@ public sealed class PermissionSnapshot
         };
     }
 
-    private bool HasDomainPermission(string code, Guid domainId)
+    private bool HasDomainPermission(string code, long domainId)
     {
         if (AllDomainPermissions.Contains(code)
             || (DomainPermissions.TryGetValue(code, out var ids) && ids.Contains(domainId)))
@@ -274,11 +277,14 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
         [
             Item(PermissionCodes.DashboardRead, "概览只读", "查看后台概览。", domainScope: false),
             Item(PermissionCodes.AuditRead, "审计日志只读", "查看全局审计日志、详情和导出审计 JSON。", domainScope: false),
+            Item(PermissionCodes.PerformanceRead, "性能分析只读", "查看全局慢操作、阶段计时和脱敏 SQL。", domainScope: false),
+            Item(PermissionCodes.PerformanceManage, "性能采集管理", "修改性能采集配置及限时全量诊断。", domainScope: false),
             Item(PermissionCodes.FirewallRead, "防火墙只读", "查看防火墙规则。", domainScope: false),
             Item(PermissionCodes.FirewallManage, "防火墙管理", "创建、启停、编辑和删除防火墙规则。", domainScope: false),
             Item(PermissionCodes.QueueRead, "投递队列只读", "查看外发投递队列和原始邮件。", domainScope: false),
             Item(PermissionCodes.OperationsMailRead, "运维邮件查询", "查看全部现存邮件的元数据和收发记录。", domainScope: false),
             Item(PermissionCodes.OperationsMailContentRead, "运维邮件内容", "预览和下载现存邮件原文；还需运维邮件查询权限。", domainScope: false),
+            Item(PermissionCodes.DevelopmentInboxManage, "开发测试收件箱", "创建和读取临时测试收件箱。", domainScope: false),
             Item(PermissionCodes.QueueManage, "投递队列管理", "立即重试或删除投递任务。", domainScope: false),
             Item(PermissionCodes.SettingsRead, "系统设置只读", "查看系统设置和通知模板。", domainScope: false),
             Item(PermissionCodes.SettingsManage, "系统设置管理", "修改系统设置和通知模板。", domainScope: false),
@@ -317,13 +323,13 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
         return BuildSnapshot(grants);
     }
 
-    public async Task<bool> IsPrimaryAdminAsync(Guid adminId, CancellationToken cancellationToken)
+    public async Task<bool> IsPrimaryAdminAsync(long adminId, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var primaryAdminId = await db.AdminUsers.AsNoTracking()
             .OrderBy(x => x.CreatedAt)
             .ThenBy(x => x.Id)
-            .Select(x => (Guid?)x.Id)
+            .Select(x => (long?)x.Id)
             .FirstOrDefaultAsync(cancellationToken);
         return primaryAdminId == adminId;
     }
@@ -331,7 +337,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
     public async Task<bool> HasPermissionAsync(
         ClaimsPrincipal principal,
         string permissionCode,
-        Guid? domainId,
+        long? domainId,
         CancellationToken cancellationToken)
     {
         var snapshot = await GetSnapshotAsync(principal, cancellationToken);
@@ -355,12 +361,12 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
         var snapshot = await GetSnapshotAsync(principal, cancellationToken);
         if (snapshot.HasAllDomains(permissionCode))
         {
-            return new PermittedDomainScope(true, new HashSet<Guid>());
+            return new PermittedDomainScope(true, new HashSet<long>());
         }
 
         var canonical = permissionCode.Trim().ToLowerInvariant();
         var management = PermissionCodes.ManagementPermissionFor(canonical);
-        var result = new HashSet<Guid>();
+        var result = new HashSet<long>();
         if (snapshot.DomainPermissions.TryGetValue(canonical, out var ids))
         {
             result.UnionWith(ids);
@@ -406,7 +412,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
                 {
                     if (!snapshot.HasAllDomains(grant.PermissionCode)) return false;
                 }
-                else if (!Guid.TryParse(grant.ResourceKey, out var domainId)
+                else if (!long.TryParse(grant.ResourceKey, out var domainId)
                          || !snapshot.Has(grant.PermissionCode, domainId))
                 {
                     return false;
@@ -422,7 +428,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     public async Task<IReadOnlyList<PermissionGrantView>> GetGrantsAsync(
         PermissionSubjectType subjectType,
-        Guid subjectId,
+        long subjectId,
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -445,7 +451,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     public async Task<IReadOnlyList<PermissionGrantView>> ReplaceGrantsAsync(
         PermissionSubjectType subjectType,
-        Guid subjectId,
+        long subjectId,
         IReadOnlyCollection<PermissionGrantInput> grants,
         string actor,
         CancellationToken cancellationToken)
@@ -507,7 +513,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
     }
 
     public async Task EnsureAdminCanBeDisabledOrDeletedAsync(
-        Guid adminId,
+        long adminId,
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -524,7 +530,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     public async Task GrantFullAccessIfMissingAsync(
         PermissionSubjectType subjectType,
-        Guid subjectId,
+        long subjectId,
         string actor,
         CancellationToken cancellationToken)
     {
@@ -554,7 +560,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
     {
         var idValue = principal.FindFirstValue(ClaimTypes.NameIdentifier)
                       ?? principal.FindFirstValue("sub");
-        if (!Guid.TryParse(idValue, out var id)) return null;
+        if (!long.TryParse(idValue, out var id)) return null;
         var authType = principal.FindFirstValue("auth_type");
         var subjectType = string.Equals(authType, "api_key", StringComparison.OrdinalIgnoreCase)
             ? PermissionSubjectType.ApiKey
@@ -587,7 +593,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
                     ? AllResources
                     : input.ResourceKey.Trim();
                 if (!string.Equals(resourceKey, AllResources, StringComparison.Ordinal)
-                    && !Guid.TryParse(resourceKey, out _))
+                    && !long.TryParse(resourceKey, out _))
                 {
                     throw new InvalidOperationException("Domain-scoped permissions require a valid domain id.");
                 }
@@ -602,7 +608,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     private async Task<IReadOnlyList<PermissionGrant>> LoadGrantsAsync(
         PermissionSubjectType subjectType,
-        Guid subjectId,
+        long subjectId,
         CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -628,7 +634,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
                 {
                     snapshot.AllDomainPermissions.Add(grant.PermissionCode);
                 }
-                else if (Guid.TryParse(grant.ResourceKey, out var domainId))
+                else if (long.TryParse(grant.ResourceKey, out var domainId))
                 {
                     if (!snapshot.DomainPermissions.TryGetValue(grant.PermissionCode, out var ids))
                     {
@@ -668,7 +674,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
     private static async Task EnsureSubjectExistsAsync(
         MailDbContext db,
         PermissionSubjectType subjectType,
-        Guid subjectId,
+        long subjectId,
         CancellationToken cancellationToken)
     {
         var exists = subjectType switch
@@ -688,7 +694,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
         var domainIds = grants
             .Where(x => string.Equals(x.ResourceType, DomainResourceType, StringComparison.OrdinalIgnoreCase)
                         && !string.Equals(x.ResourceKey, AllResources, StringComparison.Ordinal))
-            .Select(x => Guid.Parse(x.ResourceKey!))
+            .Select(x => long.Parse(x.ResourceKey!))
             .Distinct()
             .ToArray();
         if (domainIds.Length == 0) return;
@@ -699,7 +705,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     private static async Task EnsureAdminKeepsManagerAsync(
         MailDbContext db,
-        Guid adminId,
+        long adminId,
         IReadOnlyList<PermissionGrantInput> proposed,
         CancellationToken cancellationToken)
     {
@@ -718,20 +724,20 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     private static async Task<bool> IsPrimaryAdminAsync(
         MailDbContext db,
-        Guid adminId,
+        long adminId,
         CancellationToken cancellationToken)
     {
         var primaryAdminId = await db.AdminUsers.AsNoTracking()
             .OrderBy(x => x.CreatedAt)
             .ThenBy(x => x.Id)
-            .Select(x => (Guid?)x.Id)
+            .Select(x => (long?)x.Id)
             .FirstOrDefaultAsync(cancellationToken);
         return primaryAdminId == adminId;
     }
 
     private static Task<bool> HasManagementGrantAsync(
         MailDbContext db,
-        Guid adminId,
+        long adminId,
         CancellationToken cancellationToken) =>
         db.PermissionGrants.AnyAsync(
             x => x.SubjectType == PermissionSubjectType.AdminUser
@@ -741,7 +747,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
 
     private static Task<bool> HasOtherEnabledManagerAsync(
         MailDbContext db,
-        Guid adminId,
+        long adminId,
         CancellationToken cancellationToken) =>
         db.AdminUsers.AnyAsync(
             admin => admin.IsEnabled

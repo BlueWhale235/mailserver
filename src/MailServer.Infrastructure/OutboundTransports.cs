@@ -26,7 +26,10 @@ public sealed class DirectMxTransport(
     TransportSecurityPolicyService transportSecurity,
     ILogger<DirectMxTransport> logger,
     RelaySettingsService? relaySettings = null,
-    RelayRootService? relay = null) : IOutboundTransport
+    RelayRootService? relay = null,
+    SmtpConnectionPool? connectionPool = null,
+    ResourceRuntime? resources = null,
+    ConfigurationSnapshotCache? configurationCache = null) : IBatchOutboundTransport
 {
     internal static string? ExtractEnhancedStatusCode(string response)
     {
@@ -35,13 +38,33 @@ public sealed class DirectMxTransport(
         return match.Success ? match.Value : null;
     }
 
+    // An explicit empty mailbox encodes SMTP's legal MAIL FROM:<> without
+    // substituting the message's From header as the envelope sender.
+    internal static MailboxAddress ParseEnvelopeSender(string sender) =>
+        sender == string.Empty ? new MailboxAddress(string.Empty, string.Empty) : MailboxAddress.Parse(sender);
+
     internal const int DeliveryPort = 25;
     internal const SecureSocketOptions DeliverySecurity = SecureSocketOptions.StartTlsWhenAvailable;
 
-    public async Task<DeliveryResult> DeliverAsync(
-        DeliveryJob job,
-        Stream content,
-        CancellationToken cancellationToken)
+    public Task<DeliveryResult> DeliverAsync(DeliveryJob job, Stream content, CancellationToken cancellationToken) =>
+        DeliverCoreAsync(job, content, [job.Recipient], null, cancellationToken);
+
+    public async Task<IReadOnlyDictionary<long, DeliveryResult>> DeliverBatchAsync(
+        IReadOnlyList<DeliveryJob> jobs, Stream content, CancellationToken cancellationToken)
+    {
+        if (jobs.Count == 0) return new Dictionary<long, DeliveryResult>();
+        var first = jobs[0];
+        static string Domain(DeliveryJob value) => AddressParser.TrySplit(value.Recipient, out _, out var domain) ? domain : string.Empty;
+        if (jobs.Any(x => x.MessageId != first.MessageId || x.Sender != first.Sender || x.RouteDomainId != first.RouteDomainId
+            || x.OriginRuleId != first.OriginRuleId || x.ForwardDepth != first.ForwardDepth || Domain(x) != Domain(first)))
+            throw new ArgumentException("Batch jobs must share content, sender, recipient domain, route and forwarding trace.", nameof(jobs));
+        var rejected = new Dictionary<string, DeliveryResult>(StringComparer.OrdinalIgnoreCase);
+        var result = await DeliverCoreAsync(first, content, jobs.Select(x => x.Recipient).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), rejected, cancellationToken);
+        return jobs.ToDictionary(x => x.Id, x => rejected.GetValueOrDefault(x.Recipient) ?? result);
+    }
+
+    private async Task<DeliveryResult> DeliverCoreAsync(DeliveryJob job, Stream content,
+        IReadOnlyList<string> recipients, Dictionary<string, DeliveryResult>? rejected, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
         if (!AddressParser.TrySplit(job.Recipient, out _, out var domain))
@@ -54,7 +77,7 @@ public sealed class DirectMxTransport(
         try
         {
             // MX 解析失败通常是临时性 DNS 问题；没有 MX 时按 SMTP 标准回退到域名本身。
-            var response = await lookupClient.QueryAsync(domain, QueryType.MX, cancellationToken: cancellationToken);
+            var response = await PerformanceTelemetry.MeasureAsync("dns.mx", () => lookupClient.QueryAsync(domain, QueryType.MX, cancellationToken: cancellationToken));
             mxDnssecAuthenticated = transportSecurity.IsTrustedDnssecResponse(response);
             var mxRecords = response.Answers.MxRecords().ToArray();
             if (mxRecords.Any(x => x.Exchange.Value == "."))
@@ -92,11 +115,29 @@ public sealed class DirectMxTransport(
             hosts.Count,
             domain,
             job.Recipient);
-        var messageBytes = await ReadAllAsync(content, cancellationToken);
-        var suppressTlsReporting = Encoding.ASCII.GetString(
-                messageBytes,
-                0,
-                Math.Min(messageBytes.Length, 64 * 1024))
+        // The content store supplies a seekable file. Spool other streams to disk so a
+        // large message never needs a second complete managed-memory copy.
+        await using var spool = content.CanSeek ? null : new FileStream(
+            Path.Combine(Path.GetTempPath(), $"mailserver-outbound-{System.Guid.NewGuid()}.tmp"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 64 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
+        if (spool is not null)
+        {
+            await content.CopyToAsync(spool, cancellationToken);
+            spool.Position = 0;
+            content = spool;
+        }
+        var start = content.Position;
+        var header = new byte[64 * 1024];
+        var headerLength = 0;
+        while (headerLength < header.Length)
+        {
+            var read = await content.ReadAsync(header.AsMemory(headerLength), cancellationToken);
+            if (read == 0) break;
+            headerLength += read;
+        }
+        content.Position = start;
+        var suppressTlsReporting = Encoding.ASCII.GetString(header, 0, headerLength)
             .Contains("TLS-Report-Submitter:", StringComparison.OrdinalIgnoreCase);
         // TLS 报告本身不再触发 TLS-RPT 事件，避免报告投递失败形成反馈循环。
         Task RecordTlsEventAsync(
@@ -109,10 +150,14 @@ public sealed class DirectMxTransport(
                 ? Task.CompletedTask
                 : transportSecurity.RecordEventAsync(
                     domain, mxHost, policyType, policyString, resultType, failureReason, cancellationToken);
-        var profile = await OutboundDeliveryProfile.ResolveAsync(dbFactory, job, cancellationToken);
+        var profile = await OutboundDeliveryProfile.ResolveAsync(dbFactory, job, cancellationToken, configurationCache);
         var useRelay = relaySettings is not null && (await relaySettings.ReadAsync(cancellationToken)).SendEnabled;
         var stsPolicy = await transportSecurity.ResolveMtaStsAsync(domain, cancellationToken);
-        return await DeliverAcrossMxAsync(hosts, async host =>
+        using var heavyLease = resources?.AdaptiveOptions.Enabled == true
+            ? await resources.HeavyBudget.AcquireAsync(HeavyOperationRole.Outbound, cancellationToken) : null;
+        using var message = await OutboundMessage.LoadAndSignAsync(content, job, dbFactory, srs, cancellationToken, persistent: true);
+        heavyLease?.ReleaseHeavy();
+        var result = await DeliverAcrossMxAsync(hosts, async host =>
         {
             // DANE 只有在 MX 查询具备可信 DNSSEC 结果时才启用；否则优先使用 MTA-STS 策略。
             var danePolicy = mxDnssecAuthenticated
@@ -136,11 +181,37 @@ public sealed class DirectMxTransport(
                 }
             }
             string? remoteAddress = null;
+            string? tlsProtocol = null;
+            string? tlsCipherSuite = null;
             try
             {
-                await using var messageStream = new MemoryStream(messageBytes, writable: false);
-                var message = await OutboundMessage.LoadAndSignAsync(messageStream, job, dbFactory, srs, cancellationToken);
-                using var client = new SmtpClient();
+                var deliverySecurity = danePolicy is not null || stsPolicy?.Mode == "enforce"
+                    ? SecureSocketOptions.StartTls
+                    : DeliverySecurity;
+                // Testing-mode TLS reports need the validation result of each handshake.
+                var allowConnectionReuse = !useRelay && stsPolicy?.Mode != "testing";
+                // A hostname can keep its MX identity while its A/AAAA route changes.
+                // Resolve on every attempt and isolate idle sockets by that route too.
+                var remoteAddresses = useRelay ? null : await Dns.GetHostAddressesAsync(host, cancellationToken);
+                var poolKey = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    domain, Host = host.ToLowerInvariant(), Port = DeliveryPort,
+                    profile.HeloName,
+                    Source = profile.SourceAddresses.Select(x => x.ToString()).ToArray(),
+                    Route = remoteAddresses?.Select(x => x.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToArray(),
+                    policyType, policyString, Mode = stsPolicy?.Mode, deliverySecurity
+                });
+                using var lease = connectionPool?.Rent(poolKey, allowConnectionReuse)
+                    ?? new SmtpConnectionPool.Lease(null,
+                        new SmtpConnectionPool.Entry(poolKey, new RecipientSmtpClient(), DateTimeOffset.UtcNow), false);
+                var client = lease.Client;
+                var recipientClient = client as RecipientSmtpClient;
+                if (recipientClient is not null)
+                {
+                    recipientClient.CollectRecipientFailures = rejected is not null;
+                    recipientClient.Rejected.Clear();
+                }
+                rejected?.Clear();
                 client.Timeout = 60_000;
                 client.LocalDomain = profile.HeloName;
                 SslPolicyErrors? testingPolicyErrors = null;
@@ -157,9 +228,6 @@ public sealed class DirectMxTransport(
                         return true;
                     };
                 }
-                var deliverySecurity = danePolicy is not null || stsPolicy?.Mode == "enforce"
-                    ? SecureSocketOptions.StartTls
-                    : DeliverySecurity;
                 logger.LogInformation(
                     "Direct MX delivery job {JobId} connecting to {Host}:{Port} for recipient={Recipient}, security={Security}, helo={HeloName}, sourceIps={SourceIps}.",
                     job.Id,
@@ -173,7 +241,14 @@ public sealed class DirectMxTransport(
                     ? await (relay ?? throw new IOException("Relay process is not available."))
                         .OpenOutboundAsync(host, cancellationToken)
                     : null;
-                if (relayConnection is not null)
+                using (PerformanceTelemetry.Stage("smtp.connect-and-tls"))
+                {
+                if (lease.Reused)
+                {
+                    remoteAddress = lease.RemoteAddress;
+                    await client.NoOpAsync(cancellationToken);
+                }
+                else if (relayConnection is not null)
                 {
                     await client.ConnectAsync(relayConnection.Stream, host, DeliveryPort, deliverySecurity, cancellationToken);
                     remoteAddress = $"{relayConnection.RemoteAddress}（中继出口 {relayConnection.SourceAddress}）";
@@ -182,16 +257,36 @@ public sealed class DirectMxTransport(
                 {
                     remoteAddress = (await OutboundDeliveryProfile.ConnectAsync(
                         client, host, DeliveryPort, deliverySecurity,
-                        profile.SourceAddresses, cancellationToken)).ToString();
+                        profile.SourceAddresses, cancellationToken, remoteAddresses)).ToString();
                 }
-                var response = await client.SendAsync(
-                    message,
-                    MailboxAddress.Parse(job.Sender),
-                    [MailboxAddress.Parse(job.Recipient)],
-                    cancellationToken);
-                var tlsProtocol = client.IsSecure ? client.SslProtocol.ToString() : null;
-                var tlsCipherSuite = client.IsSecure ? client.SslCipherSuite.ToString() : null;
-                await client.DisconnectAsync(true, cancellationToken);
+                }
+                if (client.IsSecure)
+                {
+                    tlsProtocol = client.SslProtocol.ToString();
+                    tlsCipherSuite = client.SslCipherSuite.ToString();
+                }
+                string response;
+                try
+                {
+                    response = await PerformanceTelemetry.MeasureAsync("smtp.send-and-peer-response", () => client.SendAsync(
+                        message, ParseEnvelopeSender(job.Sender), recipients.Select(MailboxAddress.Parse).ToArray(), cancellationToken));
+                }
+                finally
+                {
+                    if (rejected is not null && recipientClient is not null)
+                        foreach (var failure in recipientClient.Rejected)
+                        {
+                            var diagnostic = new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress,
+                                SmtpStatusCode: ((int)failure.Value.StatusCode).ToString(),
+                                EnhancedStatusCode: ExtractEnhancedStatusCode(failure.Value.Response),
+                                FailureCategory: "recipient-rejected", SessionSummary: failure.Value.Response);
+                            rejected[failure.Key] = (int)failure.Value.StatusCode >= 500
+                                ? DeliveryResult.Permanent(failure.Value.Response, host, diagnostic)
+                                : DeliveryResult.Temporary(failure.Value.Response, host, diagnostic);
+                        }
+                }
+                if (!allowConnectionReuse || connectionPool?.Enabled != true)
+                    await client.DisconnectAsync(true, cancellationToken);
                 await RecordTlsEventAsync(
                     host,
                     policyType,
@@ -207,6 +302,7 @@ public sealed class DirectMxTransport(
                     DeliveryPort,
                     job.Recipient,
                     response);
+                if (allowConnectionReuse && connectionPool?.Enabled == true) lease.MarkSuccessful(remoteAddress);
                 return DeliveryResult.Success(response, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: "250", TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, SessionSummary: response));
             }
             catch (SmtpCommandException exception)
@@ -223,10 +319,10 @@ public sealed class DirectMxTransport(
                     job.Recipient);
                 if ((int)exception.StatusCode >= 500)
                 {
-                    return DeliveryResult.Permanent(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress?.ToString(), SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-permanent", SessionSummary: exception.Message));
+                    return DeliveryResult.Permanent(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-permanent", SessionSummary: exception.Message));
                 }
 
-                return DeliveryResult.Temporary(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress?.ToString(), SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-temporary", SessionSummary: exception.Message));
+                return DeliveryResult.Temporary(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: ((int)exception.StatusCode).ToString(), EnhancedStatusCode: ExtractEnhancedStatusCode(exception.Message), TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-temporary", SessionSummary: exception.Message));
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -252,6 +348,9 @@ public sealed class DirectMxTransport(
                 return DeliveryResult.Temporary(exception.Message, $"{host}:{DeliveryPort}", new DeliveryDiagnostic(stage, DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: resultType, SessionSummary: exception.Message));
             }
         }, () => DeliveryResult.Temporary("No MX host accepted the message.", diagnostic: new DeliveryDiagnostic("CONNECT", DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "mx-exhausted")));
+        return result.Diagnostic is { } selectedDiagnostic
+            ? result with { Diagnostic = selectedDiagnostic with { Route = useRelay ? "Relay" : "DirectMx" } }
+            : result;
     }
 
     internal static async Task<DeliveryResult> DeliverAcrossMxAsync(
@@ -269,12 +368,6 @@ public sealed class DirectMxTransport(
         return lastResult ?? noHostsResult();
     }
 
-    private static async Task<byte[]> ReadAllAsync(Stream content, CancellationToken cancellationToken)
-    {
-        await using var memory = new MemoryStream();
-        await content.CopyToAsync(memory, cancellationToken);
-        return memory.ToArray();
-    }
 }
 
 internal sealed record OutboundDeliveryProfile(
@@ -284,8 +377,12 @@ internal sealed record OutboundDeliveryProfile(
     public static async Task<OutboundDeliveryProfile> ResolveAsync(
         IDbContextFactory<MailDbContext> dbFactory,
         DeliveryJob job,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ConfigurationSnapshotCache? cache = null)
     {
+        if (cache is not null)
+            return await cache.GetAsync($"outbound-profile:{job.RouteDomainId}:{job.Sender}", ConfigurationScopes.Routing,
+                async token => (await ResolveAsync(dbFactory, job, token), 1024L), cancellationToken);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var query = db.Domains.AsNoTracking();
         MailDomain? domain = job.RouteDomainId is { } routeDomainId
@@ -349,6 +446,29 @@ internal sealed record OutboundDeliveryProfile(
 
 internal static class OutboundMessage
 {
+    private sealed record SignerEntry(DkimSigner Signer);
+    private static readonly Microsoft.Extensions.Caching.Memory.MemoryCache Signers = new(
+        new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 256 });
+    private static readonly object SignerGate = new();
+    private static SignerEntry GetSigner(MailDomain domain)
+    {
+        var file = new FileInfo(domain.DkimPrivateKeyPath!);
+        var key = (domain.Id, domain.Name, domain.DkimSelector, file.FullName, file.LastWriteTimeUtc, file.Length);
+        lock (SignerGate)
+        {
+            if (Signers.TryGetValue(key, out var value)) return (SignerEntry)value!;
+            var entry = new SignerEntry(new DkimSigner(file.FullName, domain.Name, domain.DkimSelector!)
+            {
+                SignatureAlgorithm = DkimSignatureAlgorithm.RsaSha256,
+                AgentOrUserIdentifier = $"@{domain.Name}"
+            });
+            using var cached = Signers.CreateEntry(key);
+            cached.Value = entry;
+            cached.Size = 1;
+            cached.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(10);
+            return entry;
+        }
+    }
     public static Task<MimeMessage> LoadAndSignAsync(
         Stream content,
         string sender,
@@ -361,8 +481,9 @@ internal static class OutboundMessage
         DeliveryJob job,
         IDbContextFactory<MailDbContext> dbFactory,
         SrsService srs,
-        CancellationToken cancellationToken) =>
-        LoadAndSignAsync(content, job.Sender, job, dbFactory, srs, cancellationToken);
+        CancellationToken cancellationToken,
+        bool persistent = false) =>
+        LoadAndSignAsync(content, job.Sender, job, dbFactory, srs, cancellationToken, persistent);
 
     private static async Task<MimeMessage> LoadAndSignAsync(
         Stream content,
@@ -370,9 +491,11 @@ internal static class OutboundMessage
         DeliveryJob? job,
         IDbContextFactory<MailDbContext> dbFactory,
         SrsService? srs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool persistent = false)
     {
-        var message = await MimeMessage.LoadAsync(content, cancellationToken);
+        using var performance = PerformanceTelemetry.Stage("mime.parse-and-sign");
+        var message = await MimeMessage.LoadAsync(content, persistent, cancellationToken);
         var hasSenderDomain = AddressParser.TrySplit(sender, out _, out var domainName);
         var hasForwardingTrace = job?.OriginRuleId is not null && job.ForwardDepth > 0 && srs is not null;
         if (!hasSenderDomain && !hasForwardingTrace)
@@ -400,13 +523,11 @@ internal static class OutboundMessage
             return message;
         }
 
-        var signer = new DkimSigner(domain.DkimPrivateKeyPath, domain.Name, domain.DkimSelector)
-        {
-            SignatureAlgorithm = DkimSignatureAlgorithm.RsaSha256,
-            AgentOrUserIdentifier = $"@{domain.Name}"
-        };
-        message.Prepare(EncodingConstraint.EightBit);
-        signer.Sign(
+        var signer = GetSigner(domain);
+        // Prepare once for the least-capable MX before signing. A fallback server
+        // without 8BITMIME must not force a body re-encoding after DKIM signing.
+        message.Prepare(EncodingConstraint.SevenBit);
+        lock (signer) signer.Signer.Sign(
             message,
             [
                 HeaderId.From,

@@ -14,7 +14,10 @@ public sealed class SentCopyService(
     IMessageContentStore contentStore,
     IOptions<MailRulesOptions> options,
     IClock clock,
-    ILogger<SentCopyService> logger)
+    ILogger<SentCopyService> logger,
+    MailboxChangeSignal? mailboxChanges = null,
+    SearchBackfillWakeSignal? searchWake = null,
+    ResourceRuntime? resources = null)
 {
     private readonly TimeSpan _clientGrace = TimeSpan.FromSeconds(Math.Clamp(options.Value.SentCopyGraceSeconds, 5, 600));
     private readonly TimeSpan _deduplicationWindow = TimeSpan.FromMinutes(Math.Clamp(options.Value.SentCopyDeduplicationMinutes, 1, 1440));
@@ -34,7 +37,7 @@ public sealed class SentCopyService(
         StoredMessage message,
         MimeMessage mimeMessage,
         string targetMailboxName,
-        Guid? ruleId)
+        long? ruleId)
     {
         var now = clock.UtcNow;
         var job = new SentCopyJob
@@ -52,13 +55,14 @@ public sealed class SentCopyService(
     }
 
     public async Task<AppendResult> AppendAsync(
-        Guid accountId,
+        long accountId,
         string mailboxName,
         Stream content,
         IReadOnlyCollection<string> flags,
         DateTimeOffset? internalDate,
         CancellationToken cancellationToken)
     {
+        using var heavyPermit = resources is not null ? await resources.LargeMime.AcquireAsync(cancellationToken) : null;
         var descriptor = await contentStore.SaveAsync(content, cancellationToken);
         MimeMessage? mimeMessage = null;
         try
@@ -74,7 +78,7 @@ public sealed class SentCopyService(
         try
         {
             await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+            await using var transaction = await MailboxWriteCoordinator.BeginForAccountAsync(db, accountId, cancellationToken);
             var normalizedMailboxName = MailboxNames.Normalize(mailboxName);
             var mailbox = await db.Mailboxes.Include(x => x.Account).ThenInclude(x => x.Domain).SingleAsync(
                 x => x.AccountId == accountId && x.Name == normalizedMailboxName,
@@ -130,7 +134,7 @@ public sealed class SentCopyService(
             {
                 Mailbox = mailbox,
                 Message = stored,
-                Uid = mailbox.UidNext++,
+                Uid = MailboxWriteAccounting.TakeUid(mailbox),
                 ModSeq = ++mailbox.HighestModSeq,
                 Flags = string.Join(' ', flags),
                 InternalDate = internalDate ?? clock.UtcNow
@@ -138,14 +142,12 @@ public sealed class SentCopyService(
             db.MailboxMessages.Add(item);
             var quotaDelta = descriptor.Size - replacedBytes;
             if (quotaDelta > 0
-                && (mailbox.Account.UsedBytes + quotaDelta > mailbox.Account.QuotaBytes
-                    || mailbox.Account.Domain.UsedBytes + quotaDelta > mailbox.Account.Domain.QuotaBytes))
+                && MailboxWriteAccounting.CheckQuota(mailbox.Account, quotaDelta) != QuotaAvailability.Available)
                 throw new InvalidOperationException("Mailbox or domain quota exceeded.");
-            mailbox.Account.UsedBytes = Math.Max(0, mailbox.Account.UsedBytes + quotaDelta);
-            mailbox.Account.Domain.UsedBytes = Math.Max(0, mailbox.Account.Domain.UsedBytes + quotaDelta);
+            MailboxWriteAccounting.ApplyQuotaDelta(mailbox.Account, quotaDelta);
             db.QuotaLedger.Add(new QuotaLedgerEntry
             {
-                IdempotencyKey = $"mailbox-message:add:{item.Id:N}",
+                IdempotencyKey = $"mailbox-message:add:{item.Id}",
                 AccountId = mailbox.AccountId,
                 DomainId = mailbox.Account.DomainId,
                 MailboxMessageId = item.Id,
@@ -172,6 +174,8 @@ public sealed class SentCopyService(
 
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            searchWake?.Pulse();
+            mailboxChanges?.Pulse(mailbox.Id);
             return new AppendResult(
                 new MailboxItem(item.Id, 0, item.Uid, item.Flags, item.ModSeq, item.InternalDate, stored.Size, stored.ContentKey),
                 uidValidity,
@@ -190,6 +194,7 @@ public sealed class SentCopyService(
         await using (var cleanupDb = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
             await cleanupDb.SentCopyJobs
+                .IgnoreQueryFilters()
                 .Where(x => x.State == SentCopyState.Completed && x.DeduplicateUntil < now)
                 .ExecuteDeleteAsync(cancellationToken);
         }
@@ -210,7 +215,7 @@ public sealed class SentCopyService(
         return processed;
     }
 
-    private async Task<bool> ProcessOneAsync(Guid jobId, CancellationToken cancellationToken)
+    private async Task<bool> ProcessOneAsync(long jobId, CancellationToken cancellationToken)
     {
         var now = clock.UtcNow;
         await using var claimDb = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -222,7 +227,10 @@ public sealed class SentCopyService(
         if (claimed == 0) return false;
 
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var writeAccountId = await db.SentCopyJobs.AsNoTracking().Where(x => x.Id == jobId)
+            .Select(x => (long?)x.AccountId).SingleOrDefaultAsync(cancellationToken);
+        if (writeAccountId is null) return false;
+        await using var transaction = await MailboxWriteCoordinator.BeginForAccountAsync(db, writeAccountId.Value, cancellationToken);
         var job = await db.SentCopyJobs.Include(x => x.Message).Include(x => x.Account).ThenInclude(x => x.Domain)
             .SingleOrDefaultAsync(x => x.Id == jobId, cancellationToken);
         if (job is null) return false;
@@ -273,14 +281,12 @@ public sealed class SentCopyService(
             await MailboxService.EnsureUidNextAtLeastAsync(db, target, cancellationToken);
             var copy = CreateMailboxMessage(target, job.MessageId, string.Empty, job.Message.ReceivedAt);
             db.MailboxMessages.Add(copy);
-            if (job.Account.UsedBytes + job.Message.Size > job.Account.QuotaBytes
-                || job.Account.Domain.UsedBytes + job.Message.Size > job.Account.Domain.QuotaBytes)
+            if (MailboxWriteAccounting.CheckQuota(job.Account, job.Message.Size) != QuotaAvailability.Available)
                 throw new InvalidOperationException("Mailbox or domain quota exceeded.");
-            job.Account.UsedBytes += job.Message.Size;
-            job.Account.Domain.UsedBytes += job.Message.Size;
+            MailboxWriteAccounting.ApplyQuotaDelta(job.Account, job.Message.Size);
             db.QuotaLedger.Add(new QuotaLedgerEntry
             {
-                IdempotencyKey = $"mailbox-message:add:{copy.Id:N}",
+                IdempotencyKey = $"mailbox-message:add:{copy.Id}",
                 AccountId = job.AccountId,
                 DomainId = job.Account.DomainId,
                 MailboxMessageId = copy.Id,
@@ -294,6 +300,9 @@ public sealed class SentCopyService(
 
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+            searchWake?.Pulse();
+        mailboxChanges?.Pulse(target.Id);
+        if (clientCopy is not null && clientCopy.MailboxId != target.Id) mailboxChanges?.Pulse(clientCopy.MailboxId);
         logger.LogInformation(
             "Sent-copy job {JobId} completed for account {AccountId}: targetMailbox={TargetMailbox}, clientProvided={ClientProvided}.",
             job.Id,
@@ -305,13 +314,13 @@ public sealed class SentCopyService(
 
     private static MailboxMessage CreateMailboxMessage(
         Mailbox mailbox,
-        Guid messageId,
+        long messageId,
         string flags,
         DateTimeOffset internalDate) => new()
     {
         Mailbox = mailbox,
         MessageId = messageId,
-        Uid = mailbox.UidNext++,
+        Uid = MailboxWriteAccounting.TakeUid(mailbox),
         ModSeq = ++mailbox.HighestModSeq,
         Flags = flags,
         InternalDate = internalDate

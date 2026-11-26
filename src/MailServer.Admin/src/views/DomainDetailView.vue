@@ -13,6 +13,7 @@ import { validatePublishedDns, type DomainDnsCheck } from "../lib/domainDns";
 import { readDomainDnsCheck, rememberDomainDnsCheck } from "../lib/domainDnsCheckCache";
 import { usePermission } from "../composables/usePermission";
 import { api, jsonBody } from "../lib/api";
+import { isPreviewMode } from "../lib/mockApi";
 import { downloadQuarantineRaw } from "../lib/quarantine";
 import type { DomainCertificateModel } from "../lib/domainCertificate";
 
@@ -2091,6 +2092,7 @@ onMounted(() => {
       :domain-id="domainId"
       :domain-name="domain.name"
       :can-manage="can('domain.manage', domainId)"
+      :can-preview="!isPreviewMode() && can('operations.mail.read') && can('operations.mail.content.read')"
     />
 
     <section v-else-if="tab === 'quarantine'" class="tab-panel panel">

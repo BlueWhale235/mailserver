@@ -10,11 +10,18 @@ interface MailRow {
   mailboxCopies: number; recycledCopies: number; deliveryJobs: number; quarantinedCopies: number
 }
 interface Copy { id: string; accountAddress: string; mailboxName: string; uid: number; deletedAt?: string }
-interface Detail { message: MailRow; originalRecipients: string[]; mailboxCopies: Copy[]; deliveryRecipients: string[]; quarantineRecipients: string[]; originalRecipientCount: number; mailboxCopyCount: number; deliveryRecipientCount: number; quarantineRecipientCount: number }
+interface Detail { message: MailRow }
 interface Content { fromHeader: string; subject: string; headers: string; text: string; truncated: boolean; attachments: string[] }
-interface Delivery { id: string; recipient: string; status: string; attempts: number; lastError?: string }
-interface Attempt { attemptNumber: number; succeeded: boolean; remoteHost?: string; smtpStatusCode?: string; response?: string }
-interface Process { processId: string; instanceName: string; roles: string[]; state: string; message?: string; lastSeenAt: string; estimatedCacheBytes: number; usage?: { activeDeliveries: number; activeSmtp: number; activeImap: number; deliveryLimit: number; smtpLimit: number; imapLimit: number; serviceStates?: Record<string, string> } }
+interface Delivery {
+  id: string; status: string; attempts: number; lastError?: string; nextAttemptAt?: string
+  originRuleId?: string; latestAttempt?: Attempt; bouncePending?: boolean | null
+}
+interface Attempt { attemptNumber: number; succeeded: boolean; remoteHost?: string; smtpStatusCode?: string; response?: string; createdAt: string }
+interface RecipientTracking {
+  address: string; originalRecipient: boolean; quarantine: string[]; mailboxCopies: Copy[]; deliveries: Delivery[]
+}
+interface TrackingPage { items: RecipientTracking[]; totalCount: number; page: number; pageSize: number }
+interface Process { processId: string; instanceName: string; roles: string[]; state: string; message?: string; lastSeenAt: string; estimatedCacheBytes: number; usage?: { activeDeliveries: number; activeSmtp: number; activeImap: number; activeSmtpMessages?: number; deliveryLimit: number; smtpLimit: number; smtpMessageLimit?: number; imapLimit: number; serviceStates?: Record<string, string> } }
 interface Task { id: string; type: string; name: string; status: string; lastRunAt?: string }
 interface Execution { scheduledTaskId: string; status: string; startedAt: string; processedCount: number; error?: string }
 
@@ -30,23 +37,36 @@ const total = ref(0)
 const page = ref(1)
 const busy = ref(false)
 const error = ref('')
+const selectedMessage = ref('')
 const detail = ref<Detail | null>(null)
+const detailLoading = ref(false)
 const content = ref<Content | null>(null)
-const deliveries = ref<Delivery[]>([])
+const tracking = ref<TrackingPage | null>(null)
+const trackingLoading = ref(false)
+const trackingError = ref('')
 const attempts = ref<Attempt[]>([])
 const attemptTotal = ref(0)
 const attemptPage = ref(1)
 const selectedJob = ref('')
-const deliveryTotal = ref(0)
-const deliveryPage = ref(1)
+const attemptsLoading = ref(false)
+const attemptsError = ref('')
 const detailError = ref('')
+let detailRequest = 0
+let attemptsRequest = 0
 const status = ref<Process[]>([])
 const tasks = ref<Task[]>([])
 const executions = ref<Execution[]>([])
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / 50)))
 const relevantTasks = computed(() => tasks.value.filter(task => ['storage.integrity-check', 'cleanup.recycle', 'quota.reconcile'].includes(task.type)))
 const stateNames: Record<string, string> = { applied: '已应用', applying: '应用中', failed: '暂时无法应用', unreported: '上报过期' }
-const sourceNames: Record<string, string> = { smtp: 'SMTP 收发', bounce: '系统退信', plugin: '插件发信', system: '系统生成', quarantine: '隔离邮件', 'imap-append': '客户端存入' }
+const sourceNames: Record<string, string> = {
+  smtp: 'SMTP 收发', bounce: '系统退信', plugin: '插件发信', system: '系统生成',
+  quarantine: '隔离邮件', 'imap-append': '客户端存入', 'domain-probe': '域名测试信',
+}
+const deliveryStates: Record<string, string> = {
+  Pending: '等待投递', Processing: '投递中', Delivered: '远端已接收', Deferred: '等待重试', Failed: '投递失败',
+}
+const quarantineStates: Record<string, string> = { PendingReview: '隔离待审核', Released: '隔离已放行', Deleted: '隔离已删除' }
 
 function params(values: Record<string, string | number>) {
   const query = new URLSearchParams()
@@ -64,47 +84,78 @@ async function search(nextPage = 1) {
   } catch (e) { error.value = e instanceof Error ? e.message : '查询失败' }
   finally { busy.value = false }
 }
-async function loadDeliveries(id: string, nextPage = 1) {
-  const result = await api<{ items: Delivery[]; totalCount: number }>(`/operations/messages/${id}/deliveries?page=${nextPage}&pageSize=50`)
-  deliveries.value = result.items; deliveryTotal.value = result.totalCount; deliveryPage.value = nextPage
+function resetAttempts() {
+  attemptsRequest++
+  selectedJob.value = ''
+  attempts.value = []
+  attemptTotal.value = 0
+  attemptPage.value = 1
+  attemptsLoading.value = false
+  attemptsError.value = ''
 }
-async function loadMoreRelated(kind: 'original' | 'delivery' | 'quarantine' | 'copies') {
-  if (!detail.value) return
+async function loadTracking(nextPage = 1) {
+  if (!detail.value || trackingLoading.value) return
   const id = detail.value.message.id
-  const current = kind === 'copies' ? detail.value.mailboxCopies.length
-    : kind === 'original' ? detail.value.originalRecipients.length
-      : kind === 'delivery' ? detail.value.deliveryRecipients.length : detail.value.quarantineRecipients.length
-  const route = kind === 'copies' ? 'copies' : `recipients?kind=${kind}&`
-  const separator = kind === 'copies' ? '?' : ''
+  const request = detailRequest
+  trackingLoading.value = true
+  trackingError.value = ''
+  resetAttempts()
   try {
-    const result = await api<{ items: string[] | Copy[] }>(`/operations/messages/${id}/${route}${separator}page=${Math.floor(current / 50) + 1}&pageSize=50`)
-    if (kind === 'copies') detail.value.mailboxCopies.push(...result.items as Copy[])
-    else if (kind === 'original') detail.value.originalRecipients.push(...result.items as string[])
-    else if (kind === 'delivery') detail.value.deliveryRecipients.push(...result.items as string[])
-    else detail.value.quarantineRecipients.push(...result.items as string[])
-  } catch (e) { detailError.value = e instanceof Error ? e.message : '关联记录不可用' }
+    const result = await api<TrackingPage>(`/operations/messages/${id}/recipient-tracking?page=${nextPage}&pageSize=25`)
+    if (request === detailRequest) tracking.value = result
+  } catch (e) {
+    if (request === detailRequest) trackingError.value = e instanceof Error ? e.message : '收件人投递记录不可用'
+  } finally {
+    if (request === detailRequest) trackingLoading.value = false
+  }
 }
 async function openDetail(id: string) {
-  detail.value = null; content.value = null; detailError.value = ''; attempts.value = []; selectedJob.value = ''
+  const request = ++detailRequest
+  selectedMessage.value = id
+  detail.value = null; content.value = null; detailError.value = ''; detailLoading.value = true
+  tracking.value = null; trackingLoading.value = false; trackingError.value = ''
+  resetAttempts()
   try {
-    detail.value = await api<Detail>(`/operations/messages/${id}`)
-    await loadDeliveries(id)
-  } catch (e) { detailError.value = e instanceof Error ? e.message : '无法加载邮件详情' }
+    const result = await api<Detail>(`/operations/messages/${id}`)
+    if (request !== detailRequest) return
+    detail.value = result
+    void loadTracking()
+  } catch (e) {
+    if (request === detailRequest) detailError.value = e instanceof Error ? e.message : '无法加载邮件详情'
+  } finally {
+    if (request === detailRequest) detailLoading.value = false
+  }
 }
 async function showAttempts(jobId: string, nextPage = 1) {
   if (!detail.value) return
+  const id = detail.value.message.id
+  const request = ++attemptsRequest
   selectedJob.value = jobId
+  attempts.value = []
+  attemptTotal.value = 0
+  attemptsLoading.value = true
+  attemptsError.value = ''
   try {
-    const result = await api<{ items: Attempt[]; totalCount: number }>(`/operations/messages/${detail.value.message.id}/deliveries/${jobId}/attempts?page=${nextPage}&pageSize=50`)
-    attempts.value = result.items; attemptTotal.value = result.totalCount; attemptPage.value = nextPage
+    const result = await api<{ items: Attempt[]; totalCount: number }>(`/operations/messages/${id}/deliveries/${jobId}/attempts?page=${nextPage}&pageSize=50`)
+    if (request === attemptsRequest) {
+      attempts.value = result.items; attemptTotal.value = result.totalCount; attemptPage.value = nextPage
+    }
+  } catch (e) {
+    if (request === attemptsRequest) attemptsError.value = e instanceof Error ? e.message : '投递尝试记录不可用'
+  } finally {
+    if (request === attemptsRequest) attemptsLoading.value = false
   }
-  catch (e) { detailError.value = e instanceof Error ? e.message : '投递尝试记录不可用' }
 }
 async function preview() {
   if (!detail.value || !canContent.value) return
+  const request = detailRequest
   detailError.value = ''
-  try { content.value = await api<Content>(`/operations/messages/${detail.value.message.id}/content`) }
-  catch (e) { detailError.value = e instanceof Error ? e.message : '原文不可用' }
+  try {
+    const result = await api<Content>(`/operations/messages/${detail.value.message.id}/content`)
+    if (request === detailRequest) content.value = result
+  } catch (e) {
+    if (request === detailRequest) detailError.value = e instanceof Error ? e.message : '原文不可用'
+  }
 }
 async function downloadRaw() {
   if (!detail.value || !canContent.value) return
@@ -133,7 +184,13 @@ function selectTab(value: string) {
   if (value === 'status') void loadStatus()
   if (value === 'maintenance') void loadMaintenance()
 }
-function toggleDetail(open: boolean) { if (!open) detail.value = null }
+function toggleDetail(open: boolean) {
+  if (open) return
+  detailRequest++
+  selectedMessage.value = ''
+  detail.value = null
+  resetAttempts()
+}
 onMounted(() => {
   if (tab.value === 'mail') void search()
   if (tab.value === 'status') void loadStatus()
@@ -143,6 +200,7 @@ onMounted(() => {
 
 <template>
   <PageHeader title="运维中心" description="查询现存邮件、服务状态和维护检查结果" />
+  <v-btn v-if="auth.can('performance.read')" to="/operations/performance" prepend-icon="mdi-chart-timeline-variant" class="mb-4">性能分析</v-btn>
   <v-tabs :model-value="tab" class="mb-5" @update:model-value="selectTab(String($event))">
     <v-tab v-if="canMail" value="mail">邮件查询</v-tab>
     <v-tab v-if="canStatus" value="status">服务状态</v-tab>
@@ -186,7 +244,7 @@ onMounted(() => {
     <v-card v-for="process in status" :key="process.processId" class="mb-3">
       <v-card-title>{{ process.instanceName }} · {{ process.roles.join(' / ').toUpperCase() }} · {{ stateNames[process.state] || process.state }}</v-card-title>
       <v-card-text>最后上报：{{ new Date(process.lastSeenAt).toLocaleString() }} · 缓存估算：{{ process.estimatedCacheBytes }} 字节
-        <div v-if="process.usage">活动投递 {{ process.usage.activeDeliveries }} / {{ process.usage.deliveryLimit }} · SMTP 连接 {{ process.usage.activeSmtp }} / {{ process.usage.smtpLimit }} · IMAP 连接 {{ process.usage.activeImap }} / {{ process.usage.imapLimit }}</div>
+        <div v-if="process.usage">活动投递 {{ process.usage.activeDeliveries }} / {{ process.usage.deliveryLimit }} · SMTP 连接 {{ process.usage.activeSmtp }} / {{ process.usage.smtpLimit }}<template v-if="process.usage.smtpMessageLimit"> · 活跃邮件处理 {{ process.usage.activeSmtpMessages }} / {{ process.usage.smtpMessageLimit }}</template> · IMAP 连接 {{ process.usage.activeImap }} / {{ process.usage.imapLimit }}</div>
         <div v-for="[role, state] in Object.entries(process.usage?.serviceStates || {})" :key="role">{{ role.toUpperCase() }}：{{ state }}</div>
         <div v-if="process.message">{{ process.message }}</div>
       </v-card-text>
@@ -205,42 +263,84 @@ onMounted(() => {
     <v-btn v-if="auth.can('audit.read')" :to="'/system/audit'" variant="text">查看审计日志</v-btn>
   </section>
 
-  <v-dialog :model-value="Boolean(detail)" max-width="1000" scrollable @update:model-value="toggleDetail">
-    <v-card v-if="detail" title="邮件详情">
+  <v-dialog :model-value="Boolean(selectedMessage)" max-width="1000" scrollable @update:model-value="toggleDetail">
+    <v-card v-if="selectedMessage" title="邮件详情">
       <v-card-text>
         <v-alert v-if="detailError" type="warning" variant="tonal" class="mb-3">{{ detailError }}</v-alert>
-        <dl class="detail-list">
-          <div><dt>Message-ID</dt><dd>{{ detail.message.internetMessageId || '未记录' }}</dd></div>
-          <div><dt>信封发件人</dt><dd>{{ detail.message.envelopeFrom || '空发件人' }}</dd></div>
-          <div><dt>实际认证账号</dt><dd>{{ detail.message.authenticatedAccountName || '未记录' }}</dd></div>
-          <div><dt>来源 IP</dt><dd>{{ detail.message.sourceIp || '未记录' }}</dd></div>
-          <div><dt>原始收件人</dt><dd>{{ detail.originalRecipients.join(', ') || '历史邮件未记录' }}</dd></div>
-          <div><dt>投递目标</dt><dd>{{ detail.deliveryRecipients.join(', ') || '无外部投递' }}</dd></div>
-          <div><dt>隔离收件人</dt><dd>{{ detail.quarantineRecipients.join(', ') || '无' }}</dd></div>
-        </dl>
-        <v-btn v-if="detail.originalRecipientCount > detail.originalRecipients.length" size="small" @click="loadMoreRelated('original')">更多原始收件人</v-btn>
-        <v-btn v-if="detail.deliveryRecipientCount > detail.deliveryRecipients.length" size="small" @click="loadMoreRelated('delivery')">更多投递目标</v-btn>
-        <v-btn v-if="detail.quarantineRecipientCount > detail.quarantineRecipients.length" size="small" @click="loadMoreRelated('quarantine')">更多隔离收件人</v-btn>
-        <h3 class="mt-4">邮箱副本</h3>
-        <p v-for="copy in detail.mailboxCopies" :key="copy.id">{{ copy.accountAddress }} / {{ copy.mailboxName }} / UID {{ copy.uid }} · {{ copy.deletedAt ? '回收站' : '正常' }}</p>
-        <v-btn v-if="detail.mailboxCopyCount > detail.mailboxCopies.length" size="small" @click="loadMoreRelated('copies')">更多邮箱副本</v-btn>
-        <h3 class="mt-4">投递记录</h3>
-        <p v-for="delivery in deliveries" :key="delivery.id">{{ delivery.recipient }} · {{ delivery.status }} · 尝试 {{ delivery.attempts }} 次 {{ delivery.lastError || '' }} <v-btn size="small" variant="text" @click="showAttempts(delivery.id)">查看尝试</v-btn></p>
-        <div v-if="selectedJob"><p v-for="attempt in attempts" :key="attempt.attemptNumber">第 {{ attempt.attemptNumber }} 次 · {{ attempt.succeeded ? '成功' : '失败' }} · {{ attempt.remoteHost || '无远端主机' }} · {{ attempt.smtpStatusCode || '' }} {{ attempt.response || '' }}</p></div>
-        <v-btn v-if="selectedJob && attemptPage > 1" size="small" @click="showAttempts(selectedJob, attemptPage - 1)">上一页尝试</v-btn>
-        <v-btn v-if="selectedJob && attemptTotal > attemptPage * 50" size="small" @click="showAttempts(selectedJob, attemptPage + 1)">下一页尝试</v-btn>
-        <v-btn v-if="deliveryPage > 1" size="small" @click="loadDeliveries(detail.message.id, deliveryPage - 1)">上一页投递记录</v-btn>
-        <v-btn v-if="deliveryTotal > deliveryPage * 50" size="small" @click="loadDeliveries(detail.message.id, deliveryPage + 1)">下一页投递记录</v-btn>
-        <template v-if="content">
-          <h3 class="mt-4">邮件头 From：{{ content.fromHeader || '未记录' }}</h3>
-          <p>主题：{{ content.subject || '无主题' }}</p>
-          <p>附件：{{ content.attachments.join(', ') || '无' }}</p>
-          <pre class="content-preview">{{ content.text }}</pre>
-          <p v-if="content.truncated">预览已截断至 256 KiB，可下载原文核查。</p>
-          <details><summary>完整邮件头</summary><pre class="content-preview">{{ content.headers }}</pre></details>
+        <p v-if="detailLoading" role="status">正在加载邮件详情…</p>
+        <template v-if="detail">
+          <dl class="detail-list">
+            <div><dt>Message-ID</dt><dd>{{ detail.message.internetMessageId || '未记录' }}</dd></div>
+            <div><dt>邮件记录 ID</dt><dd>{{ detail.message.id }}</dd></div>
+            <div><dt>信封发件人</dt><dd>{{ detail.message.envelopeFrom || '空发件人' }}</dd></div>
+            <div><dt>实际认证账号</dt><dd>{{ detail.message.authenticatedAccountName || '未记录' }}</dd></div>
+            <div><dt>来源 IP</dt><dd>{{ detail.message.sourceIp || '未记录' }}</dd></div>
+          </dl>
+          <section class="mt-4" aria-labelledby="recipient-tracking-heading">
+            <div class="tracking-heading">
+              <h3 id="recipient-tracking-heading">按收件人追踪投递</h3>
+              <v-btn size="small" variant="text" :loading="trackingLoading" @click="loadTracking(tracking?.page ?? 1)">刷新</v-btn>
+            </div>
+            <v-alert v-if="trackingError" type="warning" variant="tonal" class="mb-3">{{ trackingError }}</v-alert>
+            <p v-if="trackingLoading && !tracking" role="status">正在加载投递记录…</p>
+            <p v-if="tracking && !tracking.totalCount">没有保存的收件人处理记录。</p>
+            <article v-for="recipient in tracking?.items ?? []" :key="recipient.address" class="tracking-recipient">
+              <h4>{{ recipient.address }}</h4>
+              <div class="tracking-tags">
+                <span v-if="recipient.originalRecipient">原始收件人</span>
+                <span v-for="state in recipient.quarantine" :key="state">{{ quarantineStates[state] || state }}</span>
+              </div>
+              <p v-for="copy in recipient.mailboxCopies" :key="copy.id">
+                {{ copy.deletedAt ? '本地副本已移入回收站' : copy.mailboxName === 'INBOX' ? '本地已入箱' : '本地邮箱副本' }}
+                · {{ copy.mailboxName }} · UID {{ copy.uid }}
+              </p>
+              <div v-for="delivery in recipient.deliveries" :key="delivery.id" class="tracking-job">
+                <p><strong>{{ deliveryStates[delivery.status] || delivery.status }}</strong> · 尝试 {{ delivery.attempts }} 次<template v-if="delivery.originRuleId"> · 规则转发</template></p>
+                <p>任务 ID {{ delivery.id }}</p>
+                <p v-if="delivery.nextAttemptAt">{{ delivery.status === 'Deferred' || delivery.attempts ? '下次重试' : '可投递时间' }} · {{ new Date(delivery.nextAttemptAt).toLocaleString() }}</p>
+                <p v-if="delivery.bouncePending === true">退信通知待处理</p>
+                <p v-if="delivery.bouncePending === false">退信通知处理失败</p>
+                <p v-if="delivery.latestAttempt?.remoteHost">远端 · {{ delivery.latestAttempt.remoteHost }}</p>
+                <p v-if="delivery.latestAttempt?.smtpStatusCode || delivery.latestAttempt?.response" class="tracking-response">
+                  最近尝试响应 · {{ delivery.latestAttempt?.smtpStatusCode }} {{ delivery.latestAttempt?.response }}
+                </p>
+                <p v-else-if="delivery.lastError" class="tracking-response">记录的错误 · {{ delivery.lastError }}</p>
+                <v-btn v-if="delivery.attempts || delivery.latestAttempt" size="small" variant="text" :aria-expanded="selectedJob === delivery.id"
+                  @click="selectedJob === delivery.id ? resetAttempts() : showAttempts(delivery.id)">{{ selectedJob === delivery.id ? '收起尝试' : '查看尝试' }}</v-btn>
+                <div v-if="selectedJob === delivery.id" class="tracking-attempts">
+                  <p v-if="attemptsLoading" role="status">正在加载投递尝试…</p>
+                  <p v-else-if="attemptsError" role="alert">{{ attemptsError }}</p>
+                  <p v-else-if="!attempts.length">本节点没有保存投递尝试。</p>
+                  <p v-for="attempt in attempts" :key="attempt.attemptNumber" class="tracking-response">
+                    第 {{ attempt.attemptNumber }} 次 · {{ attempt.succeeded ? '成功' : '失败' }} · {{ new Date(attempt.createdAt).toLocaleString() }}
+                    <template v-if="attempt.remoteHost"> · {{ attempt.remoteHost }}</template>
+                    <template v-if="attempt.smtpStatusCode || attempt.response"> · {{ attempt.smtpStatusCode }} {{ attempt.response }}</template>
+                  </p>
+                  <v-btn v-if="!attemptsLoading && attemptPage > 1" size="small" @click="showAttempts(delivery.id, attemptPage - 1)">上一页尝试</v-btn>
+                  <v-btn v-if="!attemptsLoading && attemptTotal > attemptPage * 50" size="small" @click="showAttempts(delivery.id, attemptPage + 1)">下一页尝试</v-btn>
+                </div>
+              </div>
+              <p v-if="!recipient.mailboxCopies.length && !recipient.deliveries.length && !recipient.quarantine.length">暂无保存的处理结果</p>
+            </article>
+            <div v-if="tracking && tracking.totalCount > tracking.pageSize" class="tracking-heading mt-2">
+              <span>共 {{ tracking.totalCount }} 个地址 · 第 {{ tracking.page }} 页</span>
+              <div>
+                <v-btn size="small" :disabled="trackingLoading || tracking.page <= 1" @click="loadTracking(tracking.page - 1)">上一页收件人</v-btn>
+                <v-btn size="small" :disabled="trackingLoading || tracking.totalCount <= tracking.page * tracking.pageSize" @click="loadTracking(tracking.page + 1)">下一页收件人</v-btn>
+              </div>
+            </div>
+          </section>
+          <template v-if="content">
+            <h3 class="mt-4">邮件头 From：{{ content.fromHeader || '未记录' }}</h3>
+            <p>主题：{{ content.subject || '无主题' }}</p>
+            <p>附件：{{ content.attachments.join(', ') || '无' }}</p>
+            <pre class="content-preview">{{ content.text }}</pre>
+            <p v-if="content.truncated">预览已截断至 256 KiB，可下载原文核查。</p>
+            <details><summary>完整邮件头</summary><pre class="content-preview">{{ content.headers }}</pre></details>
+          </template>
         </template>
       </v-card-text>
-      <v-card-actions><v-btn v-if="canContent" @click="preview">预览内容</v-btn><v-btn v-if="canContent" @click="downloadRaw">下载原文</v-btn><v-spacer /><v-btn @click="detail = null">关闭</v-btn></v-card-actions>
+      <v-card-actions><v-btn v-if="detail && canContent" @click="preview">预览内容</v-btn><v-btn v-if="detail && canContent" @click="downloadRaw">下载原文</v-btn><v-spacer /><v-btn @click="toggleDetail(false)">关闭</v-btn></v-card-actions>
     </v-card>
   </v-dialog>
 </template>
@@ -251,6 +351,13 @@ onMounted(() => {
 .detail-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .detail-list dt { color: var(--text-muted); }
 .detail-list dd { margin: 0; overflow-wrap: anywhere; }
+.tracking-heading, .tracking-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.tracking-heading { justify-content: space-between; }
+.tracking-recipient { padding: 12px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.tracking-tags { color: var(--text-muted); font-size: .875rem; }
+.tracking-job { margin-top: 8px; padding-inline-start: 12px; border-inline-start: 2px solid var(--border); }
+.tracking-attempts { padding-inline-start: 12px; }
+.tracking-response { white-space: pre-wrap; }
 .content-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; }
 @media (max-width: 700px) { .filters, .detail-list { grid-template-columns: 1fr; } }
 </style>

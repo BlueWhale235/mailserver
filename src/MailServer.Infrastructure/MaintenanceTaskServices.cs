@@ -1,4 +1,4 @@
-﻿using System.Data;
+using System.Data;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Net.Http.Json;
@@ -23,17 +23,17 @@ public sealed class MaintenanceOptions
 
 public sealed class QuotaLedgerService(IDbContextFactory<MailDbContext> factory) : IQuotaLedgerService
 {
-    public async Task ApplyAsync(Guid accountId, Guid domainId, Guid? mailboxMessageId, long bytes,
+    public async Task ApplyAsync(long accountId, long domainId, long? mailboxMessageId, long bytes,
         QuotaLedgerOperation operation, string idempotencyKey, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var writeDomains = await db.Domains.IgnoreQueryFilters().AsNoTracking().Select(x => x.Id).ToListAsync(cancellationToken);
+        await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, writeDomains, cancellationToken);
         if (await db.QuotaLedger.AnyAsync(x => x.IdempotencyKey == idempotencyKey, cancellationToken)) return;
         var account = await db.Accounts.SingleAsync(x => x.Id == accountId, cancellationToken);
         var domain = await db.Domains.SingleAsync(x => x.Id == domainId, cancellationToken);
         var delta = operation == QuotaLedgerOperation.Remove ? -Math.Abs(bytes) : Math.Abs(bytes);
-        account.UsedBytes = Math.Max(0, account.UsedBytes + delta);
-        domain.UsedBytes = Math.Max(0, domain.UsedBytes + delta);
+        MailboxWriteAccounting.ApplyQuotaDelta(account, domain, delta);
         db.QuotaLedger.Add(new QuotaLedgerEntry
         {
             IdempotencyKey = idempotencyKey,
@@ -55,7 +55,22 @@ public sealed class QuotaReconciliationService(
     public async Task<ScheduledTaskRunResult> ReconcileAsync(CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var writeDomains = await db.Domains.IgnoreQueryFilters().AsNoTracking().Select(x => x.Id).ToListAsync(cancellationToken);
+        await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, writeDomains, cancellationToken);
+        // Older soft-deleted rows were still charged until physical purge. Bring them into
+        // the new accounting model before recomputing counters so a later purge cannot debit twice.
+        var legacyDeleted = db.MailboxMessages.IgnoreQueryFilters()
+            .Where(x => x.DeletedAt != null && !x.QuotaReleased);
+        if (db.Database.ProviderName == "Microsoft.EntityFrameworkCore.InMemory")
+        {
+            foreach (var message in await legacyDeleted.ToListAsync(cancellationToken))
+                message.QuotaReleased = true;
+        }
+        else
+        {
+            await legacyDeleted.ExecuteUpdateAsync(
+                updates => updates.SetProperty(x => x.QuotaReleased, true), cancellationToken);
+        }
         var accounts = await db.Accounts.ToListAsync(cancellationToken);
         var changed = 0;
         foreach (var account in accounts)
@@ -132,7 +147,7 @@ public sealed class CleanupQueueService(
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim();
-            var isId = Guid.TryParse(term, out var parsedId);
+            var isId = long.TryParse(term, out var parsedId);
             query = query.Where(x =>
                 (isId && (x.Id == parsedId || x.ResourceId == parsedId))
                 || (x.ContentKey != null && x.ContentKey.Contains(term))
@@ -182,8 +197,8 @@ public sealed class CleanupQueueService(
                 .Where(x => resourceIds.Contains(x.Id))
                 .ToListAsync(cancellationToken))
             .ToDictionary(x => x.Id);
-        var subjects = new Dictionary<Guid, string>();
-        var senders = new Dictionary<Guid, string>();
+        var subjects = new Dictionary<long, string>();
+        var senders = new Dictionary<long, string>();
         foreach (var message in messageDetails.Values)
         {
             var envelopeSender = CleanLabel(message.Message.EnvelopeFrom, "（未知发件人）", 120);
@@ -234,10 +249,11 @@ public sealed class CleanupQueueService(
         return cleaned.Length <= limit ? cleaned : cleaned[..limit] + "…";
     }
 
-    public async Task RestoreAsync(Guid queueId, string actor, CancellationToken cancellationToken)
+    public async Task RestoreAsync(long queueId, string actor, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var writeDomains = await db.Domains.IgnoreQueryFilters().AsNoTracking().Select(x => x.Id).ToListAsync(cancellationToken);
+        await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, writeDomains, cancellationToken);
         var item = await db.CleanupQueue.SingleOrDefaultAsync(x => x.Id == queueId, cancellationToken)
             ?? throw new KeyNotFoundException("Recycle-bin item not found.");
         if (item.Status is not (CleanupQueueStatus.Pending or CleanupQueueStatus.Failed))
@@ -259,8 +275,30 @@ public sealed class CleanupQueueService(
                 foreach (var mailbox in restoredMailboxes)
                 { mailbox.DeletedAt = mailbox.PurgeAfter = null; mailbox.DeletedBy = null; }
                 var restoredMailboxIds = restoredMailboxes.Select(x => x.Id).ToArray();
-                foreach (var mailboxMessage in await db.MailboxMessages.IgnoreQueryFilters().Where(x => restoredMailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken))
-                { mailboxMessage.DeletedAt = mailboxMessage.PurgeAfter = null; mailboxMessage.DeletedBy = null; }
+                var restoredAccounts = await db.Accounts.IgnoreQueryFilters()
+                    .Where(x => x.DomainId == id).ToDictionaryAsync(x => x.Id, cancellationToken);
+                var mailboxAccounts = restoredMailboxes.ToDictionary(x => x.Id, x => x.AccountId);
+                foreach (var mailboxMessage in await db.MailboxMessages.IgnoreQueryFilters()
+                    .Where(x => restoredMailboxIds.Contains(x.MailboxId)).Include(x => x.Message).ToListAsync(cancellationToken))
+                {
+                    if (mailboxMessage.QuotaReleased)
+                    {
+                        var bytes = mailboxMessage.Message.Size;
+                        MailboxWriteAccounting.ApplyQuotaDelta(
+                            restoredAccounts[mailboxAccounts[mailboxMessage.MailboxId]], domain, bytes);
+                        mailboxMessage.QuotaReleased = false;
+                        db.QuotaLedger.Add(new QuotaLedgerEntry
+                        {
+                            IdempotencyKey = $"mailbox-message:restore:{queueId}:{mailboxMessage.Id}",
+                            AccountId = mailboxAccounts[mailboxMessage.MailboxId],
+                            DomainId = domain.Id,
+                            MailboxMessageId = mailboxMessage.Id,
+                            Operation = QuotaLedgerOperation.Add,
+                            Bytes = bytes
+                        });
+                    }
+                    mailboxMessage.DeletedAt = mailboxMessage.PurgeAfter = null; mailboxMessage.DeletedBy = null;
+                }
                 break;
             case CleanupResourceType.Account:
                 var restoredAccount = await db.Accounts.IgnoreQueryFilters().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
@@ -272,8 +310,28 @@ public sealed class CleanupQueueService(
                 foreach (var accountMailbox in accountMailboxes)
                 { accountMailbox.DeletedAt = accountMailbox.PurgeAfter = null; accountMailbox.DeletedBy = null; }
                 var accountMailboxIds = accountMailboxes.Select(x => x.Id).ToArray();
-                foreach (var accountMailboxMessage in await db.MailboxMessages.IgnoreQueryFilters().Where(x => accountMailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken))
-                { accountMailboxMessage.DeletedAt = accountMailboxMessage.PurgeAfter = null; accountMailboxMessage.DeletedBy = null; }
+                var restoredDomain = await db.Domains.IgnoreQueryFilters()
+                    .SingleAsync(x => x.Id == restoredAccount.DomainId, cancellationToken);
+                foreach (var accountMailboxMessage in await db.MailboxMessages.IgnoreQueryFilters()
+                    .Where(x => accountMailboxIds.Contains(x.MailboxId)).Include(x => x.Message).ToListAsync(cancellationToken))
+                {
+                    if (accountMailboxMessage.QuotaReleased)
+                    {
+                        var bytes = accountMailboxMessage.Message.Size;
+                        MailboxWriteAccounting.ApplyQuotaDelta(restoredAccount, restoredDomain, bytes);
+                        accountMailboxMessage.QuotaReleased = false;
+                        db.QuotaLedger.Add(new QuotaLedgerEntry
+                        {
+                            IdempotencyKey = $"mailbox-message:restore:{queueId}:{accountMailboxMessage.Id}",
+                            AccountId = restoredAccount.Id,
+                            DomainId = restoredDomain.Id,
+                            MailboxMessageId = accountMailboxMessage.Id,
+                            Operation = QuotaLedgerOperation.Add,
+                            Bytes = bytes
+                        });
+                    }
+                    accountMailboxMessage.DeletedAt = accountMailboxMessage.PurgeAfter = null; accountMailboxMessage.DeletedBy = null;
+                }
                 break;
             case CleanupResourceType.Mailbox:
                 var restoredMailbox = await db.Mailboxes.IgnoreQueryFilters().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
@@ -284,7 +342,8 @@ public sealed class CleanupQueueService(
                 restoredMailbox.DeletedAt = restoredMailbox.PurgeAfter = null; restoredMailbox.DeletedBy = null;
                 break;
             case CleanupResourceType.MailboxMessage:
-                var message = await db.MailboxMessages.IgnoreQueryFilters().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
+                var message = await db.MailboxMessages.IgnoreQueryFilters().Include(x => x.Message)
+                    .SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
                 if (message is null) throw new RecycleBinConflictException("邮件已恢复或被清理，请刷新回收站。");
                 var sourceMailbox = await db.Mailboxes.IgnoreQueryFilters()
                     .SingleOrDefaultAsync(x => x.Id == message.MailboxId
@@ -303,13 +362,30 @@ public sealed class CleanupQueueService(
                         throw new RecycleBinConflictException("收件箱不存在或正在删除，暂时无法恢复邮件。");
                     await MailboxService.EnsureUidNextAtLeastAsync(db, inbox, cancellationToken);
                     message.MailboxId = inbox.Id;
-                    message.Uid = inbox.UidNext++;
+                    message.Uid = MailboxWriteAccounting.TakeUid(inbox);
                     message.ModSeq = ++inbox.HighestModSeq;
                 }
                 message.Flags = string.Join(' ', message.Flags.Split(' ', StringSplitOptions.RemoveEmptyEntries)
                     .Where(flag => !flag.Equals("\\Deleted", StringComparison.OrdinalIgnoreCase)));
                 message.ScheduledDeleteAt = null;
                 message.DeletedAt = message.PurgeAfter = null; message.DeletedBy = null;
+                if (message.QuotaReleased)
+                {
+                    var bytes = message.Message.Size;
+                    var account = await db.Accounts.IgnoreQueryFilters()
+                        .Include(x => x.Domain).SingleAsync(x => x.Id == sourceMailbox.AccountId, cancellationToken);
+                    MailboxWriteAccounting.ApplyQuotaDelta(account, bytes);
+                    message.QuotaReleased = false;
+                    db.QuotaLedger.Add(new QuotaLedgerEntry
+                    {
+                        IdempotencyKey = $"mailbox-message:restore:{queueId}",
+                        AccountId = account.Id,
+                        DomainId = account.DomainId,
+                        MailboxMessageId = message.Id,
+                        Operation = QuotaLedgerOperation.Add,
+                        Bytes = bytes
+                    });
+                }
                 foreach (var duplicate in await db.CleanupQueue.Where(x => x.Id != queueId
                     && x.ResourceType == CleanupResourceType.MailboxMessage && x.ResourceId == id
                     && (x.Status == CleanupQueueStatus.Pending || x.Status == CleanupQueueStatus.Failed))
@@ -331,7 +407,7 @@ public sealed class CleanupQueueService(
             await db.NotifyRoutingCommittedAsync(cancellationToken);
     }
 
-    public async Task PurgeAsync(Guid queueId, string actor, CancellationToken cancellationToken) =>
+    public async Task PurgeAsync(long queueId, string actor, CancellationToken cancellationToken) =>
         await PurgeOneAsync(queueId, force: true, cancellationToken, actor);
 
     public async Task<ScheduledTaskRunResult> PurgeDueAsync(int batchSize, CancellationToken cancellationToken)
@@ -347,13 +423,14 @@ public sealed class CleanupQueueService(
         return new ScheduledTaskRunResult(ids.Count, released);
     }
 
-    private async Task<long> PurgeOneAsync(Guid queueId, bool force, CancellationToken cancellationToken, string? actor = null)
+    private async Task<long> PurgeOneAsync(long queueId, bool force, CancellationToken cancellationToken, string? actor = null)
     {
         var contentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long released = 0;
         await using (var db = await factory.CreateDbContextAsync(cancellationToken))
         {
-            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+            var writeDomains = await db.Domains.IgnoreQueryFilters().AsNoTracking().Select(x => x.Id).ToListAsync(cancellationToken);
+        await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, writeDomains, cancellationToken);
             var item = await db.CleanupQueue.SingleOrDefaultAsync(x => x.Id == queueId, cancellationToken)
                 ?? throw new KeyNotFoundException("Recycle-bin item not found.");
             if (item.Status is CleanupQueueStatus.Completed or CleanupQueueStatus.Restored or CleanupQueueStatus.Processing)
@@ -377,14 +454,17 @@ public sealed class CleanupQueueService(
                                 .SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
                             if (mm is not null)
                             {
-                                contentKeys.Add(mm.Message.ContentKey); released = mm.Message.Size;
-                                mm.Mailbox.Account.UsedBytes = Math.Max(0, mm.Mailbox.Account.UsedBytes - released);
-                                var domain = await db.Domains.IgnoreQueryFilters().SingleAsync(x => x.Id == mm.Mailbox.Account.DomainId, cancellationToken);
-                                domain.UsedBytes = Math.Max(0, domain.UsedBytes - released);
-                                db.MailboxMessages.Remove(mm);
-                                db.QuotaLedger.Add(new QuotaLedgerEntry
+                                contentKeys.Add(mm.Message.ContentKey);
+                                if (!mm.QuotaReleased)
                                 {
-                                    IdempotencyKey = $"cleanup:{item.Id:N}:{mm.Id:N}",
+                                    released = mm.Message.Size;
+                                    var domain = await db.Domains.IgnoreQueryFilters().SingleAsync(x => x.Id == mm.Mailbox.Account.DomainId, cancellationToken);
+                                    MailboxWriteAccounting.ApplyQuotaDelta(mm.Mailbox.Account, domain, -released);
+                                }
+                                db.MailboxMessages.Remove(mm);
+                                if (released > 0) db.QuotaLedger.Add(new QuotaLedgerEntry
+                                {
+                                    IdempotencyKey = $"cleanup:{item.Id}:{mm.Id}",
                                     AccountId = mm.Mailbox.AccountId,
                                     DomainId = mm.Mailbox.Account.DomainId,
                                     MailboxMessageId = mm.Id,
@@ -400,10 +480,9 @@ public sealed class CleanupQueueService(
                             {
                                 var mailboxMessages = await db.MailboxMessages.IgnoreQueryFilters().Where(x => x.MailboxId == id)
                                     .Include(x => x.Message).ToListAsync(cancellationToken);
-                                released = mailboxMessages.Sum(x => x.Message.Size);
+                                released = mailboxMessages.Where(x => !x.QuotaReleased).Sum(x => x.Message.Size);
                                 foreach (var value in mailboxMessages) contentKeys.Add(value.Message.ContentKey);
-                                mailbox.Account.UsedBytes = Math.Max(0, mailbox.Account.UsedBytes - released);
-                                mailbox.Account.Domain.UsedBytes = Math.Max(0, mailbox.Account.Domain.UsedBytes - released);
+                                MailboxWriteAccounting.ApplyQuotaDelta(mailbox.Account, -released);
                                 db.Mailboxes.Remove(mailbox);
                             }
                             break;
@@ -415,7 +494,7 @@ public sealed class CleanupQueueService(
                                 var accountKeys = await db.MailboxMessages.IgnoreQueryFilters()
                                     .Where(x => x.Mailbox.AccountId == id).Select(x => x.Message.ContentKey).ToListAsync(cancellationToken);
                                 foreach (var value in accountKeys) contentKeys.Add(value);
-                                account.Domain.UsedBytes = Math.Max(0, account.Domain.UsedBytes - account.UsedBytes);
+                                MailboxWriteAccounting.ApplyQuotaDelta(account, account.Domain, -account.UsedBytes);
                                 db.Accounts.Remove(account);
                             }
                             break;
@@ -511,17 +590,10 @@ public sealed class CacheCleanupTaskHandler(
         db.MtaStsPolicyCaches.RemoveRange(expired);
         var srs = await db.SrsAddressMappings.Where(x => x.ExpiresAt < clock.UtcNow).ToListAsync(cancellationToken);
         db.SrsAddressMappings.RemoveRange(srs);
-        var attemptCutoff = clock.UtcNow.AddDays(-30);
-        var expiredAttempts = await db.DeliveryAttempts
-            .Where(x => x.CreatedAt < attemptCutoff)
-            .OrderBy(x => x.CreatedAt)
-            .Take(task.BatchSize)
-            .ToListAsync(cancellationToken);
-        db.DeliveryAttempts.RemoveRange(expiredAttempts);
         await db.SaveChangesAsync(cancellationToken);
         var removed = 0;
         var temporary = Path.Combine(Path.GetFullPath(storage.Value.RootPath), ".tmp");
-        if (Directory.Exists(temporary))
+        if (storage.Value.Provider.Equals("File", StringComparison.OrdinalIgnoreCase) && Directory.Exists(temporary))
         {
             var cutoff = clock.UtcNow.AddHours(-Math.Max(1, maintenance.Value.TemporaryFileRetentionHours)).UtcDateTime;
             foreach (var file in Directory.EnumerateFiles(temporary))
@@ -538,36 +610,39 @@ public sealed class OrphanStorageTaskHandler(
     IDbContextFactory<MailDbContext> factory,
     IOptions<StorageOptions> storage,
     IOptions<MaintenanceOptions> maintenance,
-    IClock clock) : IScheduledTaskHandler
+    IClock clock,
+    IMessageStorageMaintenance? backend = null) : IScheduledTaskHandler
 {
     public string Type => "storage.orphan-scan";
     public async Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken)
     {
-        var root = Path.GetFullPath(storage.Value.RootPath);
-        if (!Directory.Exists(root)) return new ScheduledTaskRunResult(0, 0);
+        var store = backend ?? new FileMessageContentStore(storage, factory);
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        var referenced = (await db.Messages.AsNoTracking().Select(x => x.ContentKey).Distinct().ToListAsync(cancellationToken))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var cutoff = clock.UtcNow.AddDays(-Math.Max(1, maintenance.Value.OrphanFileRetentionDays)).UtcDateTime;
+        var scheduled = await db.ScheduledTasks.SingleOrDefaultAsync(x => x.Id == task.Id, cancellationToken);
+        var cursor = JsonSerializer.Deserialize<StorageScanCursor>((scheduled ?? task).SettingsJson) ?? new(null);
+        var page = await store.ListAsync(cursor.ContinuationToken, Math.Clamp(task.BatchSize, 1, 1000), cancellationToken);
+        var cutoff = clock.UtcNow.AddDays(-Math.Max(1, maintenance.Value.OrphanFileRetentionDays));
         var count = 0;
         long released = 0;
-        foreach (var path in Directory.EnumerateFiles(root, "*.eml", SearchOption.AllDirectories))
+        foreach (var item in page.Items)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var key = Path.GetFileNameWithoutExtension(path);
-            if (referenced.Contains(key) || File.GetLastWriteTimeUtc(path) > cutoff) continue;
-            released += new FileInfo(path).Length;
-            File.Delete(path);
-            count++;
-            if (count >= Math.Clamp(task.BatchSize, 1, 1000)) break;
+            if (item.LastModified <= cutoff && await store.TryDeleteUnreferencedAsync(item.Key, cutoff, cancellationToken))
+            { count++; released += item.Size; }
+        }
+        if (scheduled is not null)
+        {
+            scheduled.SettingsJson = JsonSerializer.Serialize(new StorageScanCursor(page.ContinuationToken));
+            await db.SaveChangesAsync(cancellationToken);
         }
         return new ScheduledTaskRunResult(count, released);
     }
+    private sealed record StorageScanCursor(string? ContinuationToken);
 }
 
 public sealed class StorageIntegrityTaskHandler(
     IDbContextFactory<MailDbContext> factory,
-    IOptions<StorageOptions> storage) : IScheduledTaskHandler
+    IOptions<StorageOptions> storage,
+    IMessageStorageMaintenance? backend = null) : IScheduledTaskHandler
 {
     private sealed record ScanProgress(string? LastKey = null, long Scanned = 0,
         long CompletedCycles = 0, DateTimeOffset? LastCompletedAt = null);
@@ -575,7 +650,7 @@ public sealed class StorageIntegrityTaskHandler(
     public async Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        var root = Path.GetFullPath(storage.Value.RootPath);
+        var store = backend ?? new FileMessageContentStore(storage, factory);
         var scheduled = await db.ScheduledTasks.SingleAsync(x => x.Id == task.Id, cancellationToken);
         var progress = JsonSerializer.Deserialize<ScanProgress>(scheduled.SettingsJson) ?? new ScanProgress();
         var batchSize = Math.Clamp(task.BatchSize, 1, 10000);
@@ -584,8 +659,10 @@ public sealed class StorageIntegrityTaskHandler(
             WHERE ContentKey > {progress.LastKey ?? string.Empty}
             ORDER BY ContentKey LIMIT {batchSize}
             """).ToListAsync(cancellationToken);
-        var missing = keys.Where(key => !File.Exists(Path.Combine(root, key[..2], key[2..4], $"{key}.eml"))).ToArray();
-        if (missing.Length > 0)
+        var missing = new List<string>();
+        foreach (var key in keys)
+            if (!await store.ExistsAsync(key, cancellationToken)) missing.Add(key);
+        if (missing.Count > 0)
             db.AuditRecords.Add(new AuditRecord
             {
                 Actor = "system", Action = "storage.integrity.missing-content", Resource = "storage:messages",
@@ -598,7 +675,7 @@ public sealed class StorageIntegrityTaskHandler(
         scheduled.SettingsJson = JsonSerializer.Serialize(next);
         await db.SaveChangesAsync(cancellationToken);
         return new ScheduledTaskRunResult(keys.Count, 0,
-            $"Scanned {keys.Count} content keys; missing {missing.Length}; "
+            $"Scanned {keys.Count} content keys; missing {missing.Count}; "
             + (finished ? $"cycle {next.CompletedCycles} complete." : $"cycle progress {next.Scanned}."));
     }
 }
@@ -649,13 +726,14 @@ public sealed class TaskExecutionService(
         }
     }
 
-    public async Task<Guid> RunNowAsync(Guid taskId, CancellationToken cancellationToken)
+    public async Task<long> RunNowAsync(long taskId, CancellationToken cancellationToken)
         => await RunNowAsync(taskId, cancellationToken, null);
 
-    public async Task<Guid> RunNowAsync(Guid taskId, CancellationToken cancellationToken, string? actor)
+    public async Task<long> RunNowAsync(long taskId, CancellationToken cancellationToken, string? actor)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var writeDomains = await db.Domains.IgnoreQueryFilters().AsNoTracking().Select(x => x.Id).ToListAsync(cancellationToken);
+        await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, writeDomains, cancellationToken);
         var task = await db.ScheduledTasks.SingleOrDefaultAsync(x => x.Id == taskId, cancellationToken)
             ?? throw new KeyNotFoundException("Scheduled task not found.");
         var lease = await db.TaskLeases.SingleOrDefaultAsync(x => x.ScheduledTaskId == taskId, cancellationToken);
@@ -664,7 +742,7 @@ public sealed class TaskExecutionService(
         if (lease is null) { lease = new TaskLease { ScheduledTaskId = taskId, Owner = Owner, ExpiresAt = clock.UtcNow }; db.TaskLeases.Add(lease); }
         lease.Owner = Owner; lease.ExpiresAt = clock.UtcNow.AddSeconds(Math.Clamp(task.TimeoutSeconds, 10, 86400));
         task.Status = ScheduledTaskStatus.Running; task.LastRunAt = clock.UtcNow;
-        var execution = new TaskExecution { ScheduledTaskId = taskId };
+        var execution = new TaskExecution { ScheduledTaskId = taskId, TaskName = task.Name, TaskType = task.Type };
         db.TaskExecutions.Add(execution);
         AuditRecord? manualAudit = null;
         if (actor is not null)
@@ -719,12 +797,12 @@ public sealed class TaskExecutionService(
     public async Task<IReadOnlyList<TaskExecution>> ListExecutionsAsync(int take, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        return await db.TaskExecutions.AsNoTracking().Include(x => x.ScheduledTask)
+        return await db.TaskExecutions.AsNoTracking()
             .OrderByDescending(x => x.StartedAt).Take(Math.Clamp(take, 1, 500)).ToListAsync(cancellationToken);
     }
 
     public async Task<(IReadOnlyList<TaskExecution> Items, int TotalCount)> SearchExecutionsAsync(
-        Guid? taskId, TaskExecutionStatus? status, DateTimeOffset? from, DateTimeOffset? to,
+        long? taskId, TaskExecutionStatus? status, DateTimeOffset? from, DateTimeOffset? to,
         int page, int pageSize, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
@@ -740,13 +818,13 @@ public sealed class TaskExecutionService(
         return (items, totalCount);
     }
 
-    public async Task<TaskExecution?> GetExecutionAsync(Guid id, CancellationToken cancellationToken)
+    public async Task<TaskExecution?> GetExecutionAsync(long id, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
         return await db.TaskExecutions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
     }
 
-    public async Task UpdateAsync(Guid taskId, bool enabled, int intervalMinutes, int timeoutSeconds, int batchSize,
+    public async Task UpdateAsync(long taskId, bool enabled, int intervalMinutes, int timeoutSeconds, int batchSize,
         CancellationToken cancellationToken, string? actor = null)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);

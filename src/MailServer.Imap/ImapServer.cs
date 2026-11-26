@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
@@ -26,6 +27,7 @@ public sealed class ImapServerOptions
     public int MaximumConnections { get; set; } = 200;
     public long MaximumAppendBytes { get; set; } = 52_428_800;
     public int IdlePollSeconds { get; set; } = 15;
+    public bool NoDelay { get; set; } = true;
     public string[] AuthenticationMechanisms { get; set; } = ["LOGIN", "PLAIN", "XOAUTH2", "OAUTHBEARER"];
     public List<ImapEndpointOptions> Endpoints { get; set; } = [];
 }
@@ -64,7 +66,8 @@ public sealed partial class ImapServerService(
     ILogger<ImapServerService> logger,
     IpFirewallService? firewall = null,
     ResourceRuntime? resources = null,
-    ConnectionProtection? protection = null) : BackgroundService
+    ConnectionProtection? protection = null,
+    MailboxChangeSignal? mailboxChanges = null) : BackgroundService
 {
     private sealed class CredentialRejectedException(string message) : InvalidOperationException(message);
     private const int MaximumBodyStructureDepth = 64;
@@ -75,6 +78,7 @@ public sealed partial class ImapServerService(
     private readonly List<Task> _acceptLoops = [];
     private AdjustableConcurrencyLimit _connectionLimit = null!;
     private readonly AdjustableConcurrencyLimit _largeMimeLimit = resources?.LargeMime ?? new AdjustableConcurrencyLimit(1);
+    private readonly IdleMailboxCoordinator _idleCoordinator = new(scopeFactory, mailboxChanges, logger);
     private volatile bool _stopping;
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
@@ -102,6 +106,7 @@ public sealed partial class ImapServerService(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _stopping = true;
+        _idleCoordinator.Dispose();
         resources?.SetServiceState("imap", "stopped");
         foreach (var listener in _listeners) listener.Stop();
         await base.StopAsync(cancellationToken);
@@ -118,6 +123,7 @@ public sealed partial class ImapServerService(
             try
             {
                 client = await listener.AcceptTcpClientAsync(cancellationToken);
+                client.NoDelay = _options.NoDelay;
             }
             catch (OperationCanceledException)
             {
@@ -358,6 +364,11 @@ public sealed partial class ImapServerService(
         bool isTls,
         CancellationToken cancellationToken)
     {
+        using var performance = command == "IDLE" ? null : PerformanceTelemetry.Operation("imap",
+            command is "FETCH" or "SEARCH" or "APPEND" or "STORE" or "COPY" or "MOVE" or "EXPUNGE" or "SELECT"
+                or "EXAMINE" or "LIST" or "LSUB" or "STATUS" or "LOGIN" or "AUTHENTICATE" or "STARTTLS"
+                or "NOOP" or "LOGOUT" or "CREATE" or "DELETE" or "RENAME" or "SUBSCRIBE" or "UNSUBSCRIBE"
+                or "CLOSE" or "UNSELECT" or "CAPABILITY" or "CHECK" ? (useUid ? "UID " : "") + command : "OTHER");
         var peer = IpFirewallRules.TryParseRemoteAddress(remote);
         if (protection is not null && peer is not null && state.AccountId is null
             && (command is "LOGIN" or "AUTHENTICATE")
@@ -382,6 +393,7 @@ public sealed partial class ImapServerService(
         }
         catch (CredentialRejectedException exception)
         {
+            performance?.SetStatus("rejected");
             var blocked = protection is not null && peer is not null
                 && protection.RecordAuthFailure(ProtectedLoginProtocol.Imap, peer, DateTimeOffset.UtcNow);
             await connection.WriteLineAsync($"{tag} NO {Quote(exception.Message)}", cancellationToken);
@@ -393,10 +405,12 @@ public sealed partial class ImapServerService(
         }
         catch (KeyNotFoundException exception)
         {
+            performance?.SetStatus("rejected");
             await connection.WriteLineAsync($"{tag} NO {Quote(exception.Message)}", cancellationToken);
         }
         catch (FormatException exception)
         {
+            performance?.SetStatus("rejected");
             logger.LogInformation(
                 "IMAP command {Command} from {Remote} was rejected as malformed: {Message}; argumentLength={ArgumentLength}, hasLiteralMarker={HasLiteralMarker}, hasUtf8Wrapper={HasUtf8Wrapper}.",
                 command,
@@ -409,12 +423,16 @@ public sealed partial class ImapServerService(
         }
         catch (InvalidDataException exception)
         {
+            performance?.SetStatus("rejected");
             await connection.WriteLineAsync($"{tag} BAD {Quote(exception.Message)}", cancellationToken);
         }
         catch (InvalidOperationException exception)
         {
+            performance?.Fail(exception);
             await connection.WriteLineAsync($"{tag} NO {Quote(exception.Message)}", cancellationToken);
         }
+
+        catch (Exception error) { performance?.Fail(error); throw; }
 
         return true;
     }
@@ -778,7 +796,7 @@ public sealed partial class ImapServerService(
     private async Task CompleteAuthenticationAsync(
         IServiceProvider serviceProvider,
         ImapSessionState state,
-        Guid accountId,
+        long accountId,
         string address,
         string remote,
         bool isTls,
@@ -927,14 +945,16 @@ public sealed partial class ImapServerService(
         ImapConnection connection,
         ImapSessionState state,
         string remote,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MailboxSummary? snapshot = null,
+        bool useSnapshot = false)
     {
         if (state.AccountId is null || state.MailboxName is null)
         {
             return;
         }
 
-        var mailbox = await WithMailboxServiceAsync(service =>
+        var mailbox = useSnapshot ? snapshot : await WithMailboxServiceAsync(service =>
             service.SelectAsync(state.AccountId.Value, state.MailboxName, cancellationToken));
         if (mailbox is null)
         {
@@ -987,23 +1007,38 @@ public sealed partial class ImapServerService(
         CancellationToken cancellationToken)
     {
         await connection.WriteLineAsync("+ idling", cancellationToken);
-        await RefreshSelectedMailboxAsync(connection, state, remote, cancellationToken);
-        var doneTask = connection.ReadLineAsync(cancellationToken);
+        if (state.MailboxName is null)
+        {
+            if (!string.Equals(await connection.ReadLineAsync(cancellationToken), "DONE", StringComparison.OrdinalIgnoreCase))
+                throw new FormatException("Expected DONE.");
+            await OkAsync(connection, tag, "IDLE terminated", cancellationToken);
+            return;
+        }
         var poll = TimeSpan.FromSeconds(Math.Max(1, _options.IdlePollSeconds));
+        using var subscription = _idleCoordinator.Subscribe(state.AccountId!.Value, state.MailboxName!, poll);
+        using var updatesCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var initial = await subscription.WaitAsync(0, cancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, _options.CommandTimeoutSeconds)), cancellationToken);
+        await RefreshSelectedMailboxAsync(connection, state, remote, cancellationToken, initial.Summary, true);
+        long seenVersion = initial.Version;
+        var doneTask = connection.ReadLineAsync(cancellationToken);
         while (!cancellationToken.IsCancellationRequested)
         {
-            var delayTask = Task.Delay(poll, cancellationToken);
-            var completed = await Task.WhenAny(doneTask, delayTask);
+            var updateTask = subscription.WaitAsync(seenVersion, updatesCancellation.Token);
+            var completed = await Task.WhenAny(doneTask, updateTask);
             if (completed == doneTask)
             {
                 var done = await doneTask;
                 if (!string.Equals(done, "DONE", StringComparison.OrdinalIgnoreCase))
                     throw new FormatException("Expected DONE.");
                 await OkAsync(connection, tag, "IDLE terminated", cancellationToken);
+                updatesCancellation.Cancel();
                 return;
             }
 
-            await RefreshSelectedMailboxAsync(connection, state, remote, cancellationToken);
+            var update = await updateTask;
+            seenVersion = update.Version;
+            await RefreshSelectedMailboxAsync(connection, state, remote, cancellationToken, update.Summary, true);
         }
     }
 
@@ -1282,7 +1317,7 @@ public sealed partial class ImapServerService(
         {
             var requiresMime = request.Envelope || request.Body || request.BodyStructure
                 || request.BodySections.Any(x => x.Section.StartsWith("HEADER.FIELDS", StringComparison.OrdinalIgnoreCase));
-            using var mimePermit = requiresMime && item.Size >= 1024 * 1024
+            using var mimePermit = requiresMime
                 ? await AcquireLargeMimeAsync(cancellationToken) : null;
             var parts = new List<ImapFetchResponsePart>();
             if (useUid || request.Uid) parts.Add(ImapFetchResponsePart.Atom($"UID {item.Uid}"));
@@ -1290,19 +1325,48 @@ public sealed partial class ImapServerService(
             if (request.Rfc822Size) parts.Add(ImapFetchResponsePart.Atom($"RFC822.SIZE {item.Size}"));
             if (request.InternalDate) parts.Add(ImapFetchResponsePart.Atom($"INTERNALDATE \"{item.InternalDate:dd-MMM-yyyy HH:mm:ss zzz}\""));
 
-            byte[]? raw = null;
-            MimeMessage? message = null;
-            Stream? body = null;
-            if (request.RequiresMessage)
+            MessageFetchMetadata? metadata = null;
+            using var metadataScope = scopeFactory.CreateScope();
+            var metadataCache = metadataScope.ServiceProvider.GetService<MessageFetchMetadataCache>();
+            if (metadataCache is not null && (request.Envelope || request.Body || request.BodyStructure))
             {
                 try
                 {
-                    body = await WithMailboxServiceAsync(service => service.OpenMessageAsync(item.Id, cancellationToken));
+                    metadata = await metadataCache.GetAsync(item.MessageId, item.ContentKey, async token =>
+                    {
+                        await using var input = await WithMailboxServiceAsync(service => service is MailboxService actual
+                            ? actual.OpenMessageContentAsync(item.ContentKey, token) : service.OpenMessageAsync(item.Id, token));
+                        using var parsed = await MimeMessage.LoadAsync(input, token);
+                        input.Position = 0;
+                        var split = await FindHeaderBodySplitAsync(input, token);
+                        return new MessageFetchMetadata
+                        {
+                            Envelope = BuildEnvelope(parsed), Body = BuildBodyStructure(parsed, null, extended: false),
+                            BodyStructure = BuildBodyStructure(parsed, null, extended: true),
+                            HeaderEnd = split.HeaderEnd, BodyStart = split.BodyStart
+                        };
+                    }, cancellationToken);
+                }
+                catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
+                {
+                    logger.LogDebug(error, "Unable to cache IMAP MIME metadata for {MessageId}.", item.MessageId);
+                }
+            }
+            byte[]? raw = null;
+            MimeMessage? message = null;
+            Stream? body = null;
+            if (request.RequiresMessage && (metadata is null || request.Rfc822 || request.BodySections.Count > 0))
+            {
+                try
+                {
+                    body = await WithMailboxServiceAsync(service => service is MailboxService mailboxService
+                        ? mailboxService.OpenMessageContentAsync(item.ContentKey, cancellationToken)
+                        : service.OpenMessageAsync(item.Id, cancellationToken));
                     if (requiresMime)
                     {
                         try
                         {
-                            message = await MimeMessage.LoadAsync(body, cancellationToken);
+                            message = await PerformanceTelemetry.MeasureAsync("mime.parse", () => MimeMessage.LoadAsync(body, cancellationToken));
                         }
                         catch (Exception exception) when (exception is FormatException or InvalidOperationException or IOException)
                         {
@@ -1322,19 +1386,17 @@ public sealed partial class ImapServerService(
                 }
             }
 
-            if (request.Envelope && message is not null)
-            {
-                parts.Add(ImapFetchResponsePart.Atom($"ENVELOPE {BuildEnvelope(message)}"));
-            }
+            if (request.Envelope && (metadata is not null || message is not null))
+                parts.Add(ImapFetchResponsePart.Atom($"ENVELOPE {metadata?.Envelope ?? BuildEnvelope(message!)}"));
 
             if (request.Body)
             {
-                parts.Add(ImapFetchResponsePart.Atom($"BODY {BuildBodyStructure(message, raw, extended: false)}"));
+                parts.Add(ImapFetchResponsePart.Atom($"BODY {metadata?.Body ?? BuildBodyStructure(message, raw, extended: false)}"));
             }
 
             if (request.BodyStructure)
             {
-                parts.Add(ImapFetchResponsePart.Atom($"BODYSTRUCTURE {BuildBodyStructure(message, raw, extended: true)}"));
+                parts.Add(ImapFetchResponsePart.Atom($"BODYSTRUCTURE {metadata?.BodyStructure ?? BuildBodyStructure(message, raw, extended: true)}"));
             }
 
             if (request.Rfc822 && body is not null)
@@ -1349,7 +1411,8 @@ public sealed partial class ImapServerService(
                 (long HeaderEnd, long BodyStart) split = default;
                 if (request.BodySections.Any(x => x.Section.Equals("HEADER", StringComparison.OrdinalIgnoreCase)
                     || x.Section.Equals("TEXT", StringComparison.OrdinalIgnoreCase)))
-                    split = await FindHeaderBodySplitAsync(body, cancellationToken);
+                    split = metadata is null ? await FindHeaderBodySplitAsync(body, cancellationToken)
+                        : (metadata.HeaderEnd, metadata.BodyStart);
                 foreach (var section in request.BodySections)
                 {
                     if (section.Section.StartsWith("HEADER.FIELDS", StringComparison.OrdinalIgnoreCase))
@@ -1392,13 +1455,14 @@ public sealed partial class ImapServerService(
             }
             finally
             {
+                message?.Dispose();
                 if (body is not null) await body.DisposeAsync();
             }
         }
 
         if (request.MarkSeen)
         {
-            var unseenIds = new List<Guid>(256);
+            var unseenIds = new List<long>(256);
             await foreach (var item in items.ReadAsync(cancellationToken))
             {
                 if (ParseFlags(item.Flags).Contains("\\Seen")) continue;
@@ -1414,16 +1478,8 @@ public sealed partial class ImapServerService(
         }
     }
 
-    private async Task<IDisposable> AcquireLargeMimeAsync(CancellationToken cancellationToken)
-    {
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var permit = _largeMimeLimit.TryAcquire();
-            if (permit is not null) return permit;
-            await Task.Delay(50, cancellationToken);
-        }
-    }
+    private Task<IDisposable> AcquireLargeMimeAsync(CancellationToken cancellationToken) =>
+        _largeMimeLimit.AcquireAsync(cancellationToken);
 
     private static async Task WriteFetchResponseAsync(
         ImapConnection connection,
@@ -1431,6 +1487,8 @@ public sealed partial class ImapServerService(
         IReadOnlyList<ImapFetchResponsePart> parts,
         CancellationToken cancellationToken)
     {
+        using var performance = PerformanceTelemetry.Stage("imap.response", "wait");
+        using var response = connection.BufferResponse();
         await connection.WriteAsync($"* {sequence} FETCH (", cancellationToken);
         for (var index = 0; index < parts.Count; index++)
         {
@@ -1455,7 +1513,9 @@ public sealed partial class ImapServerService(
                 {
                     part.Source.Position = part.Offset;
                     var remaining = part.StreamBytes;
-                    var buffer = new byte[64 * 1024];
+                    var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+                    try
+                    {
                     while (remaining > 0)
                     {
                         var read = await part.Source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), cancellationToken);
@@ -1463,6 +1523,8 @@ public sealed partial class ImapServerService(
                         await connection.WriteBytesAsync(buffer.AsMemory(0, read), cancellationToken);
                         remaining -= read;
                     }
+                    }
+                    finally { ArrayPool<byte>.Shared.Return(buffer); }
                     if (part.Length > part.StreamBytes)
                     {
                         var suffix = new byte[] { 13, 10 };
@@ -1479,6 +1541,7 @@ public sealed partial class ImapServerService(
         }
 
         await connection.WriteLineAsync(")", cancellationToken);
+        await connection.FlushResponseAsync(cancellationToken);
     }
 
     private static string BuildEnvelope(MimeMessage message)
@@ -1594,14 +1657,14 @@ public sealed partial class ImapServerService(
             return basic + $" {BuildParameterList(multipart.ContentType.Parameters)} {BuildDisposition(multipart.ContentDisposition)} NIL NIL)";
         }
 
-        var bytes = WriteEntityBytes(entity);
+        var measurement = MeasureEntity(entity);
         var mediaType = entity.ContentType.MediaType.ToUpperInvariant();
         var mediaSubtype = entity.ContentType.MediaSubtype.ToUpperInvariant();
         var parameters = BuildParameterList(entity.ContentType.Parameters);
         var contentId = string.IsNullOrWhiteSpace(entity.ContentId) ? entity.Headers["Content-ID"] : entity.ContentId;
         var description = entity.Headers["Content-Description"];
         var encoding = BuildTransferEncoding(entity);
-        var size = bytes.Length;
+        var size = measurement.TotalBytes;
         var extension = extended ? $" NIL {BuildDisposition(entity.ContentDisposition)} NIL NIL" : string.Empty;
 
         if (entity is MessagePart messagePart)
@@ -1609,23 +1672,58 @@ public sealed partial class ImapServerService(
             var nested = messagePart.Message;
             var envelope = nested is null ? "NIL" : BuildEnvelope(nested);
             var nestedBody = nested?.Body is null ? "NIL" : BuildBodyStructure(nested.Body, extended, depth + 1, ref count);
-            return $"(\"MESSAGE\" \"RFC822\" {parameters} {NString(contentId)} {NString(description)} {NString(encoding)} {size} {envelope} {nestedBody} {CountLines(bytes)}{extension})";
+            return $"(\"MESSAGE\" \"RFC822\" {parameters} {NString(contentId)} {NString(description)} {NString(encoding)} {size} {envelope} {nestedBody} {measurement.TotalLines}{extension})";
         }
 
         if (entity is TextPart textPart)
         {
-            var bodyBytes = ExtractTextBytes(WriteEntityBytes(textPart));
-            return $"(\"TEXT\" {NString(mediaSubtype)} {parameters} {NString(contentId)} {NString(description)} {NString(encoding)} {bodyBytes.Length} {CountLines(bodyBytes)}{extension})";
+            var bodySize = measurement.BodyBytes;
+            return $"(\"TEXT\" {NString(mediaSubtype)} {parameters} {NString(contentId)} {NString(description)} {NString(encoding)} {bodySize} {measurement.BodyLines}{extension})";
         }
 
         return $"({NString(mediaType)} {NString(mediaSubtype)} {parameters} {NString(contentId)} {NString(description)} {NString(encoding)} {size}{extension})";
     }
 
-    private static byte[] WriteEntityBytes(MimeEntity entity)
+    private static EntityMeasurement MeasureEntity(MimeEntity entity)
     {
-        using var memory = new MemoryStream();
-        entity.WriteTo(memory);
-        return memory.ToArray();
+        using var counter = new EntityMeasurement();
+        entity.WriteTo(counter);
+        return counter;
+    }
+
+    private sealed class EntityMeasurement : Stream
+    {
+        private byte _previous, _beforePrevious, _thirdPrevious, _last;
+        private long _newlines, _crlfStart = -1, _lfStart = -1, _crlfLines, _lfLines;
+        public long TotalBytes { get; private set; }
+        public long TotalLines => TotalBytes == 0 ? 0 : _newlines + (_last == '\n' ? 0 : 1);
+        private long BodyStart => _crlfStart >= 0 ? _crlfStart : _lfStart;
+        public long BodyBytes => BodyStart < 0 ? 0 : TotalBytes - BodyStart;
+        public long BodyLines => BodyBytes == 0 ? 0 : _newlines - (_crlfStart >= 0 ? _crlfLines : _lfLines)
+            + (_last == '\n' ? 0 : 1);
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            foreach (var value in buffer)
+            {
+                TotalBytes++;
+                if (value == '\n') _newlines++;
+                if (_crlfStart < 0 && _thirdPrevious == '\r' && _beforePrevious == '\n' && _previous == '\r' && value == '\n')
+                { _crlfStart = TotalBytes; _crlfLines = _newlines; }
+                if (_lfStart < 0 && _previous == '\n' && value == '\n')
+                { _lfStart = TotalBytes; _lfLines = _newlines; }
+                _thirdPrevious = _beforePrevious; _beforePrevious = _previous; _previous = value; _last = value;
+            }
+        }
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => TotalBytes;
+        public override long Position { get => TotalBytes; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private static string BuildParameterList(ParameterList? parameters)
@@ -2407,9 +2505,9 @@ internal sealed class ImapAppendArgumentReader(string input)
 
 internal sealed class ImapSessionState
 {
-    public Guid? AccountId { get; set; }
+    public long? AccountId { get; set; }
     public string? UserName { get; set; }
-    public Guid? MailboxId { get; set; }
+    public long? MailboxId { get; set; }
     public string? MailboxName { get; set; }
     public bool ReadOnly { get; set; }
     public bool TlsUpgradeRequested { get; set; }
@@ -2507,48 +2605,68 @@ internal static class ImapTokenizer
 internal sealed class ImapConnection(Stream stream, TimeSpan timeout, long maximumLiteralBytes) : IAsyncDisposable
 {
     private Stream _stream = stream;
-    private readonly byte[] _singleByte = new byte[1];
+    private readonly BufferedProtocolReader _reader = new(stream);
+    private readonly MemoryStream _output = new(16 * 1024);
+    private bool _bufferResponse;
+    public IDisposable BufferResponse()
+    {
+        if (_bufferResponse) throw new InvalidOperationException("A response is already buffered.");
+        _bufferResponse = true;
+        return new ResponseScope(this);
+    }
+    private sealed class ResponseScope(ImapConnection owner) : IDisposable
+    {
+        public void Dispose() { owner._bufferResponse = false; if (owner._output.CanWrite) owner._output.SetLength(0); }
+    }
+    public async Task FlushResponseAsync(CancellationToken token)
+    {
+        if (_output.Length > 0)
+        {
+            await _stream.WriteAsync(_output.GetBuffer().AsMemory(0, (int)_output.Length), token);
+            _output.SetLength(0);
+        }
+        await _stream.FlushAsync(token);
+    }
 
-    public Stream Detach() => _stream;
-    public void Attach(Stream stream) => _stream = stream;
+    public Stream Detach()
+    {
+        _reader.DiscardBufferedPlaintext();
+        return _stream;
+    }
+    public void Attach(Stream stream)
+    {
+        _stream = stream;
+        _reader.Attach(stream);
+    }
 
     public async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
     {
-        var bytes = new List<byte>(128);
-        while (bytes.Count <= 65_536)
-        {
-            var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
-            if (read == 0) return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
-            if (_singleByte[0] == (byte)'\n')
-            {
-                if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
-                return Encoding.UTF8.GetString(bytes.ToArray());
-            }
-            bytes.Add(_singleByte[0]);
-        }
-        throw new InvalidDataException("IMAP command line is too long.");
+        var line = await _reader.ReadLineAsync(65_536, false, timeout, cancellationToken);
+        return line is null ? null : Encoding.UTF8.GetString(line.Value.Span);
     }
 
     public async Task<Stream> ReadLiteralAsync(long length, CancellationToken cancellationToken)
     {
+        using var performance = PerformanceTelemetry.Stage("imap.literal-upload", "wait");
         if (length < 0 || length > maximumLiteralBytes)
             throw new InvalidDataException($"Literal exceeds the {maximumLiteralBytes} byte limit.");
-        var path = Path.Combine(Path.GetTempPath(), $"mailserver-imap-{Guid.NewGuid():N}.tmp");
+        if (length <= 64 * 1024)
+        {
+            var memory = new PooledMemoryStream((int)length);
+            try
+            {
+                await _reader.CopyExactlyAsync(memory, length, timeout, cancellationToken);
+                memory.Position = 0;
+                return memory;
+            }
+            catch { await memory.DisposeAsync(); throw; }
+        }
+        var path = Path.Combine(Path.GetTempPath(), $"mailserver-imap-{System.Guid.NewGuid()}.tmp");
         try
         {
             await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             {
-                var buffer = new byte[64 * 1024];
-                var remaining = length;
-                while (remaining > 0)
-                {
-                    var read = await _stream.ReadAsync(
-                        buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
-                        cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
-                    if (read == 0) throw new EndOfStreamException();
-                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                    remaining -= read;
-                }
+                await _reader.CopyExactlyAsync(output, length, timeout, cancellationToken);
             }
 
             return new DeleteOnDisposeImapFileStream(path);
@@ -2574,12 +2692,22 @@ internal sealed class ImapConnection(Stream stream, TimeSpan timeout, long maxim
     public async Task WriteAsync(string value, CancellationToken cancellationToken)
     {
         var bytes = Encoding.UTF8.GetBytes(value);
-        await _stream.WriteAsync(bytes, cancellationToken);
-        await _stream.FlushAsync(cancellationToken);
+        await WriteBytesAsync(bytes, cancellationToken);
     }
 
     public async Task WriteBytesAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
     {
+        if (_bufferResponse)
+        {
+            if (_output.Length + bytes.Length > 16 * 1024)
+            {
+                await _stream.WriteAsync(_output.GetBuffer().AsMemory(0, (int)_output.Length), cancellationToken);
+                _output.SetLength(0);
+            }
+            if (bytes.Length <= 16 * 1024) await _output.WriteAsync(bytes, cancellationToken);
+            else await _stream.WriteAsync(bytes, cancellationToken);
+            return;
+        }
         await _stream.WriteAsync(bytes, cancellationToken);
         await _stream.FlushAsync(cancellationToken);
     }
@@ -2590,7 +2718,12 @@ internal sealed class ImapConnection(Stream stream, TimeSpan timeout, long maxim
         await _stream.FlushAsync(cancellationToken);
     }
 
-    public ValueTask DisposeAsync() => _stream.DisposeAsync();
+    public ValueTask DisposeAsync()
+    {
+        _reader.Dispose();
+        _output.Dispose();
+        return _stream.DisposeAsync();
+    }
 }
 
 internal sealed class DeleteOnDisposeImapFileStream(string path)

@@ -9,7 +9,6 @@ using MailServer.Infrastructure;
 using MailServer.PluginSdk;
 using MailServer.PluginSdk.Security;
 using MailServer.PluginSdk.Smtp;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using MimeKit;
 
@@ -27,6 +26,9 @@ public sealed class SmtpServerOptions
     public string HostName { get; set; } = "mail.localhost";
     public int CommandTimeoutSeconds { get; set; } = 300;
     public int MaximumConnections { get; set; } = 200;
+    public int MaximumActiveMessages { get; set; } = 4;
+    public int ActiveMessageWaitMilliseconds { get; set; } = 2000;
+    public int MaximumWaitingMessages { get; set; } = 128;
     public int MaximumRecipients { get; set; } = 100;
     public long MaximumMessageBytes { get; set; } = 52_428_800;
     public List<SmtpEndpointOptions> Endpoints { get; set; } = [];
@@ -83,14 +85,36 @@ public sealed class SmtpServerService(
     SystemSettingsService? systemSettings = null,
     ResourceRuntime? resources = null,
     ConnectionProtection? protection = null,
-    RelayRootService? relay = null) : BackgroundService
+    RelayRootService? relay = null,
+    IOptions<StorageOptions>? storageOptions = null) : BackgroundService
 {
     private readonly SmtpServerOptions _options = options.Value;
     private readonly List<TcpListener> _listeners = [];
     private readonly List<Task> _acceptLoops = [];
     private AdjustableConcurrencyLimit _connectionLimit = null!;
+    private readonly AdjustableConcurrencyLimit _messageLimit = resources?.SmtpMessages
+        ?? new AdjustableConcurrencyLimit(options.Value.MaximumActiveMessages);
     private readonly SmtpAuthFailureLimiter _authFailures = new(abuseOptions?.Value ?? new SmtpAbuseOptions());
     private volatile bool _stopping;
+
+    private async Task<IDisposable?> AcquireMessagePermitAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var permit = _messageLimit.TryAcquire();
+        if (permit is not null) return permit;
+        resources?.Telemetry.RecordInboundDemand();
+        if (_options.ActiveMessageWaitMilliseconds <= 0) return null;
+        try
+        {
+            return await _messageLimit.AcquireAsync(cancellationToken,
+                TimeSpan.FromMilliseconds(Math.Clamp(_options.ActiveMessageWaitMilliseconds, 1, 30_000)),
+                Math.Clamp(_options.MaximumWaitingMessages, 1, 128));
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -285,7 +309,10 @@ public sealed class SmtpServerService(
                 await using var connection = new SmtpConnection(
                     stream,
                     TimeSpan.FromSeconds(smtpSettings.CommandTimeoutSeconds),
-                    _options.MaximumMessageBytes);
+                    _options.MaximumMessageBytes,
+                    storageOptions?.Value.PreparedInboundEnabled == true
+                        ? Path.GetFullPath(storageOptions.Value.InboundTemporaryPath
+                            ?? Path.Combine(storageOptions.Value.RootPath, ".incoming")) : null);
                 using (var scope = scopeFactory.CreateScope())
                 {
                     var pipeline = scope.ServiceProvider.GetService<PluginPipeline>();
@@ -328,6 +355,9 @@ public sealed class SmtpServerService(
                     var separator = line.IndexOf(' ');
                     var command = (separator < 0 ? line : line[..separator]).ToUpperInvariant();
                     var arguments = separator < 0 ? string.Empty : line[(separator + 1)..].Trim();
+                    using var operation = PerformanceTelemetry.Operation("smtp", command is "EHLO" or "HELO" or "MAIL" or "RCPT" or "DATA" or "AUTH" or "STARTTLS" or "QUIT" or "RSET" or "NOOP" ? command : "UNKNOWN");
+                    try
+                    {
                     switch (command)
                     {
                         case "EHLO":
@@ -591,12 +621,22 @@ public sealed class SmtpServerService(
                             await connection.ReplyAsync("250 2.1.5 Recipient OK", serverCancellationToken);
                             break;
                         case "DATA":
+                        {
                             if (state.Sender is null || state.Recipients.Count == 0)
                             {
                                 logger.LogInformation(
                                     "SMTP DATA from {Remote} was rejected because MAIL FROM or RCPT TO was missing.",
                                     remote);
                                 await connection.ReplyAsync("503 5.5.1 Need MAIL FROM and RCPT TO first", serverCancellationToken);
+                                break;
+                            }
+
+                            using var messagePermit = await AcquireMessagePermitAsync(serverCancellationToken);
+                            if (messagePermit is null)
+                            {
+                                logger.LogInformation("SMTP DATA from {Remote} deferred: bounded active message wait exhausted.", remote);
+                                state.ResetTransaction();
+                                await connection.ReplyAsync("451 4.3.2 Server busy; retry later", serverCancellationToken);
                                 break;
                             }
 
@@ -804,11 +844,12 @@ public sealed class SmtpServerService(
                                             remote,
                                             state.AuthenticatedUser),
                                         serverCancellationToken);
-                                await connection.ReplyAsync($"250 2.0.0 Queued as {accepted.MessageId:N}", serverCancellationToken);
+                                await connection.ReplyAsync($"250 2.0.0 Queued as {accepted.MessageId}", serverCancellationToken);
                             }
 
                             state.ResetTransaction();
                             break;
+                        }
                         default:
                             logger.LogDebug(
                                 "SMTP command {Command} from {Remote} is not implemented.",
@@ -817,6 +858,8 @@ public sealed class SmtpServerService(
                             await connection.ReplyAsync("502 5.5.1 Command not implemented", serverCancellationToken);
                             break;
                     }
+                    }
+                    catch (Exception error) { operation?.Fail(error); throw; }
                 }
             }
             catch (TimeoutException)
@@ -937,12 +980,6 @@ public sealed class SmtpServerService(
                     remote,
                     sender,
                     state.AuthenticatedUser ?? string.Empty);
-                await WriteSecurityAuditAsync(
-                    "smtp.sender.rejected",
-                    $"sender:{sender}",
-                    state.AuthenticatedUser ?? "anonymous",
-                    remote,
-                    cancellationToken);
                 await connection.ReplyAsync("553 5.7.1 Sender address is not authorized for authenticated user", cancellationToken);
                 return;
             }
@@ -980,12 +1017,6 @@ public sealed class SmtpServerService(
             remote,
             sender,
             state.AuthenticatedUser ?? string.Empty);
-        await WriteSecurityAuditAsync(
-            "smtp.sender.accepted",
-            $"sender:{sender}",
-            state.AuthenticatedUser ?? "anonymous",
-            remote,
-            cancellationToken);
         await connection.ReplyAsync("250 2.1.0 Sender OK", cancellationToken);
     }
 
@@ -1271,12 +1302,6 @@ public sealed class SmtpServerService(
         }
         state.AuthenticatedAccountId = accountId.Value;
         state.AuthenticatedUser = AddressParserForSmtp.Normalize(result.Identity);
-        await WriteSecurityAuditAsync(
-            "smtp.auth.succeeded",
-            $"account:{state.AuthenticatedUser}",
-            state.AuthenticatedUser,
-            remote,
-            cancellationToken);
         await connection.ReplyAsync("235 2.7.0 Authentication successful", cancellationToken);
         return true;
     }
@@ -1360,12 +1385,6 @@ public sealed class SmtpServerService(
                 "SMTP authentication failed for {UserName} from {Remote}.",
                 userName,
                 remote);
-            await WriteSecurityAuditAsync(
-                "smtp.auth.failed",
-                $"account:{AddressParserForSmtp.TryNormalizeForAudit(userName)}",
-                "anonymous",
-                remote,
-                cancellationToken);
             await connection.ReplyAsync("535 5.7.8 Authentication credentials invalid", cancellationToken);
             return false;
         }
@@ -1376,35 +1395,8 @@ public sealed class SmtpServerService(
             "SMTP authentication succeeded for {UserName} from {Remote}.",
             state.AuthenticatedUser,
             remote);
-        await WriteSecurityAuditAsync(
-            "smtp.auth.succeeded",
-            $"account:{state.AuthenticatedUser}",
-            state.AuthenticatedUser,
-            remote,
-            cancellationToken);
         await connection.ReplyAsync("235 2.7.0 Authentication successful", cancellationToken);
         return true;
-    }
-
-    private async Task WriteSecurityAuditAsync(
-        string action,
-        string resource,
-        string actor,
-        string remote,
-        CancellationToken cancellationToken)
-    {
-        using var scope = scopeFactory.CreateScope();
-        var factory = scope.ServiceProvider.GetService<IDbContextFactory<MailDbContext>>();
-        if (factory is null) return;
-        await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        db.AuditRecords.Add(new AuditRecord
-        {
-            Actor = actor,
-            Action = action,
-            Resource = resource,
-            RemoteAddress = remote
-        });
-        await db.SaveChangesAsync(cancellationToken);
     }
 
     private static string DecodeBase64Utf8(string encoded) =>
@@ -1455,10 +1447,7 @@ public sealed class SmtpServerService(
         }
 
         lines.Add("250 HELP");
-        foreach (var line in lines)
-        {
-            await connection.ReplyAsync(line, cancellationToken);
-        }
+        await connection.ReplyAsync(string.Join("\r\n", lines), cancellationToken);
     }
 
     private async Task<Stream> UpgradeTlsBoundedAsync(Stream stream, CancellationToken cancellationToken)
@@ -1605,7 +1594,7 @@ internal sealed class SmtpSessionState
     public bool CredentialRejected { get; set; }
     public string? HeloName { get; set; }
     public bool Extended { get; set; }
-    public Guid? AuthenticatedAccountId { get; set; }
+    public long? AuthenticatedAccountId { get; set; }
     public string? AuthenticatedUser { get; set; }
     public string? Sender { get; set; }
     public string BodyType { get; set; } = "7BIT";
@@ -1702,55 +1691,53 @@ internal static class AddressParserForSmtp
     }
 }
 
-internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maximumMessageBytes) : IAsyncDisposable
+internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maximumMessageBytes, string? preparedDirectory = null) : IAsyncDisposable
 {
+    private static readonly byte[] CrLf = "\r\n"u8.ToArray();
     private Stream _stream = stream;
-    private readonly byte[] _singleByte = new byte[1];
+    private readonly BufferedProtocolReader _reader = new(stream);
 
-    public void Attach(Stream stream) => _stream = stream;
-    public Stream Detach() => _stream;
+    public void Attach(Stream stream)
+    {
+        _stream = stream;
+        _reader.Attach(stream);
+    }
+    public Stream Detach()
+    {
+        _reader.DiscardBufferedPlaintext();
+        return _stream;
+    }
 
     public async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
     {
-        var bytes = new List<byte>(128);
-        while (bytes.Count <= 8192)
-        {
-            var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
-            if (read == 0)
-            {
-                return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
-            }
-
-            if (_singleByte[0] == (byte)'\n')
-            {
-                if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
-                return Encoding.UTF8.GetString(bytes.ToArray());
-            }
-
-            bytes.Add(_singleByte[0]);
-        }
-
-        throw new InvalidDataException("SMTP line exceeds 8192 bytes.");
+        var line = await _reader.ReadLineAsync(8192, false, timeout, cancellationToken);
+        return line is null ? null : Encoding.UTF8.GetString(line.Value.Span);
     }
 
     public async Task<Stream> ReadDataAsync(CancellationToken cancellationToken)
     {
-        var path = Path.Combine(Path.GetTempPath(), $"mailserver-{Guid.NewGuid():N}.eml");
+        using var performance = PerformanceTelemetry.Stage("smtp.upload", "wait");
+        var directory = preparedDirectory ?? Path.GetTempPath();
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, $"mailserver-{System.Guid.NewGuid()}.eml");
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        long size = 0;
+        var writeBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+        var buffered = 0;
         try
         {
             await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             {
-                long size = 0;
                 var headerBytes = 0;
                 var inHeaders = true;
                 var hasHeader = false;
                 var receivedHeaders = 0;
                 while (true)
                 {
-                    var line = await ReadDataLineAsync(cancellationToken);
-                    if (line is null) throw new EndOfStreamException("SMTP DATA ended before the terminator.");
-                    if (line.AsSpan().SequenceEqual("."u8)) break;
-                    if (line.Length >= 2 && line[0] == (byte)'.' && line[1] == (byte)'.')
+                    var line = await ReadDataLineAsync(cancellationToken)
+                        ?? throw new EndOfStreamException("SMTP DATA ended before the terminator.");
+                    if (line.Span.SequenceEqual("."u8)) break;
+                    if (line.Length >= 2 && line.Span[0] == (byte)'.' && line.Span[1] == (byte)'.')
                     {
                         line = line[1..];
                     }
@@ -1765,7 +1752,7 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
                         {
                             if (!TryValidateHeaderLine(line, hasHeader, out var fieldName))
                             {
-                                if (!hasHeader && line[0] is not ((byte)' ' or (byte)'\t'))
+                                if (!hasHeader && line.Span[0] is not ((byte)' ' or (byte)'\t'))
                                 {
                                     inHeaders = false;
                                 }
@@ -1798,52 +1785,49 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
                     {
                         throw new InvalidDataException($"Message exceeds the {maximumMessageBytes} byte limit.");
                     }
-                    await output.WriteAsync(line, cancellationToken);
-                    await output.WriteAsync("\r\n"u8.ToArray(), cancellationToken);
+                    if (buffered + line.Length + CrLf.Length > writeBuffer.Length && buffered > 0)
+                    {
+                        if (preparedDirectory is not null) hash.AppendData(writeBuffer, 0, buffered);
+                        await output.WriteAsync(writeBuffer.AsMemory(0, buffered), cancellationToken);
+                        buffered = 0;
+                    }
+                    if (line.Length + CrLf.Length > writeBuffer.Length)
+                    {
+                        if (preparedDirectory is not null) { hash.AppendData(line.Span); hash.AppendData(CrLf); }
+                        await output.WriteAsync(line, cancellationToken);
+                        await output.WriteAsync(CrLf, cancellationToken);
+                    }
+                    else
+                    {
+                        line.Span.CopyTo(writeBuffer.AsSpan(buffered)); buffered += line.Length;
+                        CrLf.CopyTo(writeBuffer, buffered); buffered += CrLf.Length;
+                    }
+                }
+                if (buffered > 0)
+                {
+                    if (preparedDirectory is not null) hash.AppendData(writeBuffer, 0, buffered);
+                    await output.WriteAsync(writeBuffer.AsMemory(0, buffered), cancellationToken);
                 }
             }
 
-            return new DeleteOnDisposeFileStream(path);
+            return preparedDirectory is null ? new DeleteOnDisposeFileStream(path)
+                : new PreparedMessageContent(path, new ContentDescriptor(Convert.ToHexStringLower(hash.GetHashAndReset()), size));
         }
         catch
         {
             if (File.Exists(path)) File.Delete(path);
             throw;
         }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(writeBuffer); }
     }
 
-    private async Task<byte[]?> ReadDataLineAsync(CancellationToken cancellationToken)
-    {
-        var bytes = new List<byte>(256);
-        while (bytes.Count <= 65_536)
-        {
-            var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
-            if (read == 0)
-            {
-                if (bytes.Count == 0) return null;
-                throw new EndOfStreamException("SMTP DATA ended before a complete CRLF line.");
-            }
+    private ValueTask<ReadOnlyMemory<byte>?> ReadDataLineAsync(CancellationToken cancellationToken) =>
+        _reader.ReadLineAsync(65_536, true, timeout, cancellationToken);
 
-            if (_singleByte[0] == (byte)'\n')
-            {
-                if (bytes.Count == 0 || bytes[^1] != (byte)'\r')
-                    throw new InvalidDataException("SMTP DATA contains an invalid line ending.");
-                bytes.RemoveAt(bytes.Count - 1);
-                return bytes.ToArray();
-            }
-            if (bytes.Count > 0 && bytes[^1] == (byte)'\r')
-                throw new InvalidDataException("SMTP DATA contains an invalid line ending.");
-
-            bytes.Add(_singleByte[0]);
-        }
-
-        throw new InvalidDataException("SMTP DATA line exceeds 65536 bytes.");
-    }
-
-    private static bool TryValidateHeaderLine(byte[] line, bool hasHeader, out string fieldName)
+    private static bool TryValidateHeaderLine(ReadOnlyMemory<byte> line, bool hasHeader, out string fieldName)
     {
         fieldName = string.Empty;
-        if (line[0] is (byte)' ' or (byte)'\t')
+        if (line.Span[0] is (byte)' ' or (byte)'\t')
         {
             if (!hasHeader)
                 return false;
@@ -1851,24 +1835,31 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
             return true;
         }
 
-        var colon = Array.IndexOf(line, (byte)':');
+        var colon = line.Span.IndexOf((byte)':');
         if (colon <= 0
-            || line.AsSpan(0, colon).IndexOfAnyExceptInRange((byte)33, (byte)126) >= 0)
+            || line.Span[..colon].IndexOfAnyExceptInRange((byte)33, (byte)126) >= 0)
         {
             return false;
         }
-        fieldName = Encoding.ASCII.GetString(line, 0, colon);
+        fieldName = Encoding.ASCII.GetString(line.Span[..colon]);
         return true;
     }
 
     public async Task ReplyAsync(string response, CancellationToken cancellationToken)
     {
+        using var performance = PerformanceTelemetry.Stage("smtp.response", "wait");
+        if (response.StartsWith('4')) PerformanceTelemetry.Status("error");
+        else if (response.StartsWith('5')) PerformanceTelemetry.Status("rejected");
         var bytes = Encoding.ASCII.GetBytes(response + "\r\n");
         await _stream.WriteAsync(bytes, cancellationToken);
         await _stream.FlushAsync(cancellationToken);
     }
 
-    public ValueTask DisposeAsync() => _stream.DisposeAsync();
+    public ValueTask DisposeAsync()
+    {
+        _reader.Dispose();
+        return _stream.DisposeAsync();
+    }
 }
 
 internal sealed class DeleteOnDisposeFileStream(string path)
