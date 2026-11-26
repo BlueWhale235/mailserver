@@ -142,7 +142,7 @@ SMTP 客户端认证支持 `AUTH PLAIN` 和 `AUTH LOGIN`。Thunderbird 通常可
 
 1. 在主服务器的“系统设置 → 邮件中继”保存中继地址（默认通信端口 `18443`）和主服务器可从中继访问的配对地址（默认配对端口 `18444`）。API 进程在创建有效配对邀请后监听该配对端口。生产环境应限制其防火墙来源。
 2. 点击“生成配对命令”，把命令复制到中继服务器执行。命令不含密码；运行后按提示输入页面一次性显示的密码。邀请有效期为 10 分钟。
-3. 中继服务器使用 `mailserver relay run --port 18443 --smtp-port 25 [--config relay.json]` 启动。中继配置文件可以为空；身份和绑定信息保存在其应用目录的 `security-assets/relay/`。配对同一主服务器可再次执行命令；更换主服务器前先执行 `mailserver relay reset`，保留原中继身份密钥。
+3. 中继服务器使用 `mailserver relay run --port 18443 --smtp-port 25 [--config relay.json]` 启动。执行 `relay pair` 或 `relay run` 时，若配置文件不存在，会自动在当前目录生成 `relay.json`，也可通过 `--config` 指定路径。已有配置会保留。身份和绑定信息默认存放在配置文件旁的 `security-assets/relay/`。配对同一主服务器可再次执行配对命令。更换主服务器前先执行 `mailserver relay reset`，中继身份密钥会保留。
 4. 测试加密连接，按需要分别启用收信与发信。拆分部署时 API 进程负责配对，SMTP 和 Worker 进程分别维持收信与发信隧道；这些进程必须共享数据库和主服务器的 `security-assets/relay/identity.pem`。
 
 中继不保存邮件正文。主服务器断线时中继对新来的邮件回复临时错误；发信任务留在主服务器重试。解除配对会在线撤销中继绑定并关闭隧道；若中继离线，请在中继服务器执行 `mailserver relay reset` 清除旧绑定。解除配对不会自动把已启用的发信任务改成直连，管理员可以明确关闭发信中继来恢复直连。中继和主服务器的 PEM 身份证书只保存在各自应用目录，不加入系统信任库。

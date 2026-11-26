@@ -361,6 +361,7 @@ internal static class MailServerCli
         if (action is not ("pair" or "run" or "reset"))
             return Fail("Usage: mailserver relay pair|run|reset [--config relay.json]");
         var path = Path.GetFullPath(args.Get("config") ?? "relay.json");
+        if (action is "pair" or "run") await EnsureRelayConfigurationAsync(path);
         var configuration = new ConfigurationBuilder()
             .SetBasePath(Path.GetDirectoryName(path)!)
             .AddJsonFile(Path.GetFileName(path), optional: true)
@@ -398,6 +399,30 @@ internal static class MailServerCli
         await node.PairAsync(host, pairingPort, id, fingerprint, password, CancellationToken.None);
         Console.WriteLine("Relay paired. Start with: mailserver relay run");
         return 0;
+    }
+
+    private static async Task EnsureRelayConfigurationAsync(string path)
+    {
+        if (File.Exists(path)) return;
+
+        var directory = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(directory);
+        var temporaryPath = Path.Combine(directory, $".relay-config-{Guid.NewGuid():N}.tmp");
+        var defaults = new { SecurityAssets = new { RootPath = "security-assets" } };
+        try
+        {
+            await File.WriteAllTextAsync(temporaryPath, JsonSerializer.Serialize(defaults, JsonOptions) + Environment.NewLine);
+            File.Move(temporaryPath, path);
+            Console.WriteLine($"Relay configuration created: {path}");
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            // Another relay command may have created the configuration first.
+        }
+        finally
+        {
+            File.Delete(temporaryPath);
+        }
     }
 
     private static string ReadSecret()

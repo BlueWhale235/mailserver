@@ -23,6 +23,7 @@ TestResults/
 data/
 /cache/
 mailserver.json
+relay.json
 .env
 .env.*
 !.env.example
