@@ -4,6 +4,9 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import QuarantineView from './QuarantineView.vue'
 import { api } from '../lib/api'
 import { downloadQuarantineRaw } from '../lib/quarantine'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 vi.mock('../lib/quarantine', async importOriginal => {
@@ -64,7 +67,7 @@ describe('quarantine review', () => {
     await download.trigger('click')
     await flushPromises()
     expect(downloadQuarantineRaw).toHaveBeenCalledWith('domain-1', 'record-1')
-    expect(wrapper.text()).toContain('完整邮件原文已下载')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('完整邮件原文已下载')
     wrapper.unmount()
   })
 })

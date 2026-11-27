@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import StatusPill from './StatusPill.vue'
@@ -73,8 +74,6 @@ const currentSection = computed(() => sections.find(section => section.key === a
 
 const mode = ref<SourceMode>('upload')
 const busy = ref(false)
-const error = ref('')
-const notice = ref('')
 const inspection = ref<DomainCertificateInspection | null>(null)
 const inspectedSignature = ref('')
 
@@ -128,8 +127,6 @@ watch([mode, certificateFile, privateKeyFile, privateKeyPassword, pastedCertific
 })
 
 watch([mode, () => props.certificate], () => {
-  error.value = ''
-  notice.value = ''
 }, { deep: false })
 
 watch(() => props.certificate, certificate => {
@@ -225,21 +222,19 @@ function validateBeforeRequest(): string {
 async function runInspection() {
   if (!canInspect.value) return
   const validationError = validateBeforeRequest()
-  if (validationError) { error.value = validationError; return }
+  if (validationError) { showNotification('error', validationError); return }
   busy.value = true
-  error.value = ''
-  notice.value = ''
   const signature = inspectSignature.value
   try {
     inspection.value = mode.value === 'path'
       ? await inspectCertificatePath(props.domainId, certificatePath.value.trim(), privateKeyPath.value.trim())
       : await inspectCertificateUpload(props.domainId, buildForm()!)
     inspectedSignature.value = signature
-    notice.value = isCertificateUsable(inspection.value) ? '证书解析完成，已通过启用前检查。' : '证书解析完成，但未通过启用前检查。'
+    showNotification('success', isCertificateUsable(inspection.value) ? '证书解析完成，已通过启用前检查。' : '证书解析完成，但未通过启用前检查。')
   } catch (cause) {
     inspection.value = null
     inspectedSignature.value = ''
-    error.value = cause instanceof Error ? cause.message : '证书解析失败'
+    showNotification('error', cause instanceof Error ? cause.message : '证书解析失败')
   } finally {
     busy.value = false
   }
@@ -248,22 +243,20 @@ async function runInspection() {
 async function applyCertificate() {
   if (!canApply.value) return
   busy.value = true
-  error.value = ''
-  notice.value = ''
   try {
     const saved = mode.value === 'path'
       ? await bindCertificatePath(props.domainId, certificatePath.value.trim(), privateKeyPath.value.trim())
       : await uploadCertificate(props.domainId, buildForm()!)
     inspection.value = null
     inspectedSignature.value = ''
-    notice.value = mode.value === 'path' ? '已绑定服务器路径证书并立即生效。' : '证书已上传并立即生效。'
+    showNotification('success', mode.value === 'path' ? '已绑定服务器路径证书并立即生效。' : '证书已上传并立即生效。')
     // 启用成功后回到「当前证书」，让管理员立即核对生效结果，而不是停留在空的表单上。
     activeSection.value = 'current'
     resetSecrets()
     pastedCertificate.value = ''
     emit('changed', saved)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '证书保存失败'
+    showNotification('error', cause instanceof Error ? cause.message : '证书保存失败')
   } finally {
     busy.value = false
   }
@@ -272,16 +265,14 @@ async function applyCertificate() {
 async function removeCertificate() {
   if (!props.canManage || !deleteConfirmed.value || busy.value) return
   busy.value = true
-  error.value = ''
-  notice.value = ''
   try {
     await deleteCertificate(props.domainId)
     deleteOpen.value = false
     deleteConfirmation.value = ''
-    notice.value = '证书已删除。请尽快配置新证书，否则 SMTP/IMAP 的 TLS 握手将失败。'
+    showNotification('success', '证书已删除。请尽快配置新证书，否则 SMTP/IMAP 的 TLS 握手将失败。')
     emit('changed', null)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '证书删除失败'
+    showNotification('error', cause instanceof Error ? cause.message : '证书删除失败')
   } finally {
     busy.value = false
   }
@@ -300,8 +291,6 @@ function clearInputs() {
   pastedCertificate.value = ''
   inspection.value = null
   inspectedSignature.value = ''
-  error.value = ''
-  notice.value = ''
 }
 
 defineExpose({ clearInputs })
@@ -334,8 +323,6 @@ defineExpose({ clearInputs })
         <StatusPill v-else label="只读" tone="neutral" />
       </div>
 
-      <v-alert v-if="error" type="error" variant="tonal" class="ma-5" closable @click:close="error = ''">{{ error }}</v-alert>
-      <v-alert v-if="notice" type="success" variant="tonal" class="ma-5" closable @click:close="notice = ''">{{ notice }}</v-alert>
       <v-progress-linear v-if="busy" indeterminate color="primary" />
 
       <div v-if="activeSection === 'current'" class="section-body">

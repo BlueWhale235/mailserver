@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../../lib/api'
 import StatusPill from '../../components/StatusPill.vue'
@@ -18,7 +19,6 @@ const attempts = ref<DeliveryAttempt[]>([])
 const raw = ref<DeliveryRawMessage | null>(null)
 const attemptsLoading = ref(false)
 const rawLoading = ref(false)
-const error = ref('')
 const attemptsError = ref(false)
 let requestVersion = 0
 
@@ -29,12 +29,11 @@ async function loadAttempts() {
   const version = requestVersion
   attemptsLoading.value = true
   attemptsError.value = false
-  error.value = ''
   try {
     const result = await api<DeliveryAttempt[]>(queuePath('/' + props.job.id + '/attempts'))
     if (version === requestVersion) attempts.value = result
   }
-  catch (cause) { if (version === requestVersion) { attemptsError.value = true; error.value = cause instanceof Error ? cause.message : '投递尝试加载失败' } }
+  catch (cause) { if (version === requestVersion) { attemptsError.value = true; showNotification('error', cause instanceof Error ? cause.message : '投递尝试加载失败') } }
   finally { if (version === requestVersion) attemptsLoading.value = false }
 }
 
@@ -42,12 +41,11 @@ async function loadRaw() {
   if (!props.job || raw.value || rawLoading.value) return
   const version = requestVersion
   rawLoading.value = true
-  error.value = ''
   try {
     const result = await api<DeliveryRawMessage>(queuePath('/' + props.job.id + '/raw'))
     if (version === requestVersion) raw.value = result
   }
-  catch (cause) { if (version === requestVersion) error.value = cause instanceof Error ? cause.message : '原始邮件加载失败' }
+  catch (cause) { if (version === requestVersion) showNotification('error', cause instanceof Error ? cause.message : '原始邮件加载失败') }
   finally { if (version === requestVersion) rawLoading.value = false }
 }
 
@@ -77,7 +75,6 @@ watch([() => props.modelValue, () => props.job?.id], ([value]) => {
   attempts.value = []
   attemptsError.value = false
   raw.value = null
-  error.value = ''
   void loadAttempts()
 }, { immediate: true })
 
@@ -101,7 +98,6 @@ onBeforeUnmount(() => { ++requestVersion })
         <v-tab value="message">原始邮件</v-tab>
       </v-tabs>
 
-      <v-alert v-if="error" type="error" variant="tonal" class="mx-6 mt-4" closable @click:close="error = ''">{{ error }}</v-alert>
 
       <v-window v-model="tab">
         <v-window-item value="attempts">

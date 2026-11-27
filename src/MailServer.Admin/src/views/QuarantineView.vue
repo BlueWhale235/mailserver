@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
@@ -17,18 +18,16 @@ const page = ref(1)
 const rows = ref<QuarantineRecord[]>([])
 const total = ref(0)
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 const detailOpen = ref(false)
 const detail = ref<QuarantineDetail | null>(null)
 const detailLoading = ref(false)
-const detailError = ref('')
+const detailError = useNotificationMessage('error')
 const downloadLoading = ref(false)
 const target = ref<QuarantineRecord | null>(null)
 const action = ref<'release' | 'delete' | null>(null)
 const note = ref('')
 const confirmation = ref('')
-const actionError = ref('')
 const saving = ref(false)
 let version = 0
 let detailVersion = 0
@@ -77,26 +76,26 @@ async function downloadRaw() {
   downloadLoading.value = true; detailError.value = ''
   try {
     const fileName = await downloadQuarantineRaw(target.value.domainId, target.value.id)
-    notice.value = `完整邮件原文已下载：${fileName}`
+    showNotification('success', `完整邮件原文已下载：${fileName}`)
   } catch (cause) { detailError.value = cause instanceof Error ? cause.message : '邮件原文下载失败' }
   finally { downloadLoading.value = false }
 }
 function requestAction(kind: 'release' | 'delete') {
   if (!target.value || target.value.status !== 'PendingReview' || !canManage.value || saving.value) return
-  action.value = kind; note.value = ''; confirmation.value = ''; actionError.value = ''
+  action.value = kind; note.value = ''; confirmation.value = ''
 }
 async function execute() {
   if (!action.value || !target.value || !canManage.value || saving.value || confirmation.value !== actionLabel.value) return
   const record = target.value; const kind = action.value
-  saving.value = true; actionError.value = ''
+  saving.value = true
   try {
     await api(`/domains/${record.domainId}/quarantine/${record.id}${kind === 'release' ? '/release' : ''}`, {
       method: kind === 'release' ? 'POST' : 'DELETE', body: jsonBody({ note: note.value.trim() || null }),
     })
-    notice.value = kind === 'release' ? '邮件已放行至原收件人的收件箱。' : '隔离记录已标记删除，不再允许放行。'
+    showNotification('success', kind === 'release' ? '邮件已放行至原收件人的收件箱。' : '隔离记录已标记删除，不再允许放行。')
     action.value = null; detailOpen.value = false
     await load()
-  } catch (cause) { actionError.value = cause instanceof Error ? cause.message : '处理失败，请刷新记录后重试' }
+  } catch (cause) { showNotification('error', cause instanceof Error ? cause.message : '处理失败，请刷新记录后重试') }
   finally { saving.value = false }
 }
 function cancelAction() {
@@ -104,7 +103,7 @@ function cancelAction() {
   if (note.value.trim() && !globalThis.confirm('审核备注尚未提交，确定放弃？')) return
   action.value = null
 }
-watch(domainId, () => { detailOpen.value = false; rows.value = []; notice.value = ''; resetAndLoad() })
+watch(domainId, () => { detailOpen.value = false; rows.value = []; resetAndLoad() })
 watch(status, resetAndLoad)
 watch(page, load)
 watch(search, () => { ++version; globalThis.clearTimeout(timer); timer = globalThis.setTimeout(resetAndLoad, 350) })
@@ -119,8 +118,6 @@ onMounted(loadDomains)
     <v-btn to="/security" variant="outlined">返回邮件安全</v-btn>
     <v-btn :loading="loading || domainLoading" :disabled="saving" @click="domainId ? load() : loadDomains()">刷新</v-btn>
   </PageHeader>
-  <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
   <section class="panel">
     <div class="panel-head"><div><h2>隔离邮件</h2><p>仅显示当前账号获授权的域；已处理记录保留审核轨迹。</p></div><span>{{ total }} 条记录</span></div>
     <div class="table-toolbar">
@@ -141,7 +138,7 @@ onMounted(loadDomains)
         <v-alert type="warning" variant="tonal" class="mb-4">内容可能包含恶意链接或附件。这里仅显示纯文本，不加载外部图片，不执行邮件 HTML。</v-alert>
         <dl class="review-facts"><div><dt>发件人</dt><dd>{{ target.sender }}</dd></div><div><dt>收件人</dt><dd>{{ target.recipients.join('、') }}</dd></div><div><dt>隔离原因</dt><dd>{{ target.reason }}</dd></div><div><dt>来源 IP</dt><dd>{{ target.remoteAddress }}</dd></div><div><dt>审核状态</dt><dd>{{ label(target.status) }}</dd></div><div><dt>审核人 / 时间</dt><dd>{{ target.reviewedBy || '—' }} / {{ date(target.reviewedAt) }}</dd></div><div><dt>审核备注</dt><dd>{{ target.reviewNote || '—' }}</dd></div></dl>
         <v-progress-linear v-if="detailLoading" indeterminate />
-        <v-alert v-if="detailError" type="error" variant="tonal">{{ detailError }}<v-btn variant="text" @click="review(target)">重新读取</v-btn></v-alert>
+        <v-btn v-if="detailError" variant="text" @click="review(target)">重新读取</v-btn>
         <h3 class="my-4">原始 MIME 内容</h3>
         <v-alert v-if="detail?.truncated" type="info" variant="tonal" class="mb-3">邮件较大，页面仅显示前 256K 字符。请下载完整 .eml 文件继续审阅。</v-alert>
         <pre v-if="detail" class="quarantine-raw">{{ detail.content }}</pre>
@@ -151,7 +148,6 @@ onMounted(loadDomains)
   </v-dialog>
   <v-dialog :model-value="!!action" max-width="560" persistent>
     <v-card :title="`${actionLabel}隔离邮件`"><v-card-text>
-      <v-alert v-if="actionError" type="error" variant="tonal" class="mb-4">{{ actionError }}</v-alert>
       <p class="mb-4">{{ action === 'release' ? '放行将邮件投递到原收件人的收件箱；请确认内容安全。' : '删除后该记录不能再放行；审核记录仍会保留。' }}</p>
       <v-textarea v-model="note" label="审核备注（可选）" rows="3" :readonly="saving" class="mb-6" />
       <v-text-field v-model="confirmation" :label="`输入「${actionLabel}」确认`" :readonly="saving" autocomplete="off" />

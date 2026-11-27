@@ -3,6 +3,9 @@ import { defineComponent } from 'vue'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import ApiKeysView from './ApiKeysView.vue'
 import { api } from '../../lib/api'
+import { activeNotifications, clearNotifications } from '../../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 vi.mock('../../composables/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
@@ -189,7 +192,7 @@ describe('API Key one-time secret', () => {
     await secretDialog.findAll('button').find(button => button.text() === '复制密钥')!.trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith('msk_test_secret_value')
-    expect(secretDialog.text()).toContain('密钥已写入剪贴板')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('密钥已写入剪贴板')
     expect(closeButton.attributes('disabled')).toBeUndefined()
 
     await closeButton.trigger('click')
@@ -212,7 +215,7 @@ describe('API Key one-time secret', () => {
     const secretDialog = wrapper.findAll('.qa-dialog').find(dialog => dialog.text().includes('API Key 已生成'))!
     await secretDialog.findAll('button').find(button => button.text() === '复制密钥')!.trigger('click')
     await flushPromises()
-    expect(secretDialog.text()).toContain('请手动复制上方密钥')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('请手动复制上方密钥')
     await secretDialog.find('input[type="checkbox"]').setValue(true)
     expect(secretDialog.findAll('button').find(button => button.text() === '我已安全保存并关闭')!.attributes('disabled')).toBeUndefined()
     wrapper.unmount()

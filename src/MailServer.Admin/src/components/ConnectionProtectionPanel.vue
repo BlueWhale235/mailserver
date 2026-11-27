@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api, jsonBody } from '../lib/api'
@@ -31,8 +32,7 @@ const defaults: ProtectionSettings = {
 const auth = useAuthStore()
 const loading = ref(false)
 const saving = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 const saved = ref<ProtectionSettings | null>(null)
 const form = ref<ProtectionSettings>(globalThis.structuredClone(defaults))
 const dirty = computed(() => saved.value !== null && JSON.stringify(saved.value) !== JSON.stringify(form.value))
@@ -90,14 +90,14 @@ async function save() {
   if (!auth.can('firewall.manage') || saving.value || !dirty.value) return
   error.value = validate() ?? ''
   if (error.value) return
-  saving.value = true; notice.value = ''
+  saving.value = true
   try {
     const result = await api<ProtectionSettings>('/security/connection-protection', {
       method: 'PUT', body: jsonBody(form.value),
     })
     saved.value = globalThis.structuredClone(result)
     form.value = globalThis.structuredClone(result)
-    notice.value = '连接防护设置已保存，将在各邮件服务下次配置检查时生效。'
+    showNotification('success', '连接防护设置已保存，将在各邮件服务下次配置检查时生效。')
     await loadStatus()
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '保存失败' }
   finally { saving.value = false }
@@ -116,8 +116,6 @@ onBeforeUnmount(() => { if (statusTimer) globalThis.clearInterval(statusTimer) }
       <div><h2>连接与登录保护</h2><p class="text-body-2">限制重复登录和单个 IP 占用的连接。普通收信不会因 SMTP 登录失败而封禁。</p></div>
       <v-btn variant="text" :loading="loading" :disabled="dirty || saving" @click="load">刷新</v-btn>
     </div>
-    <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mb-3">{{ notice }}</v-alert>
     <template v-if="saved">
       <v-switch v-model="form.enabled" label="启用连接与登录保护" :disabled="!auth.can('firewall.manage')" color="primary"/>
       <h3 class="text-subtitle-1 mb-2">登录失败封禁</h3>

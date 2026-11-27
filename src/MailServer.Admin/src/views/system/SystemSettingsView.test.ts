@@ -4,6 +4,9 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import SystemSettingsView from './SystemSettingsView.vue'
 import { api } from '../../lib/api'
 import { mockApi } from '../../lib/mockApi'
+import { activeNotifications, clearNotifications } from '../../lib/notifications'
+
+afterEach(clearNotifications)
 
 let leaveGuard: (() => boolean | Promise<boolean>) | undefined
 let canManage = true
@@ -122,7 +125,7 @@ describe('system settings safeguards', () => {
     await flushPromises()
     expect(api).toHaveBeenCalledWith('/settings/cache/account-login',
       { method: 'PUT', body: JSON.stringify({ ttlSeconds: 31536000 }) })
-    expect(wrapper.text()).toContain('缓存优化已保存')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('缓存优化已保存')
     wrapper.unmount()
   })
 
@@ -187,7 +190,7 @@ describe('system settings safeguards', () => {
       imapConnections: 512, versionPollSeconds: 3, absoluteRefreshSeconds: 60,
       maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64,
     } }) })
-    expect(wrapper.text()).toContain('资源与性能已保存')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('资源与性能已保存')
     wrapper.unmount()
   })
 
@@ -201,8 +204,8 @@ describe('system settings safeguards', () => {
     await flushPromises()
     await wrapper.findAll('.settings-nav button').find(x => x.text().includes('资源与性能'))!.trigger('click')
     expect(wrapper.findAll('[role="radio"]')).toHaveLength(6)
-    expect(wrapper.text()).toContain('暂时无法获取服务状态')
-    expect(wrapper.text()).not.toContain('database details')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('暂时无法获取服务状态')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).not.toContain('database details')
     wrapper.unmount()
   })
 
@@ -261,8 +264,8 @@ describe('system settings safeguards', () => {
 
     pendingSave.resolve({ ...delivery, batchSize: 30 })
     await flushPromises()
-    expect(wrapper.text()).toContain('投递调度已保存')
-    expect(wrapper.text()).not.toContain('SMTP 会话已保存')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('投递调度已保存')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).not.toContain('SMTP 会话已保存')
     wrapper.unmount()
   })
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter, type RouteLocationNormalized } from "vue-router";
 import PageHeader from "../components/PageHeader.vue";
@@ -200,8 +201,6 @@ const dnsLoading = ref(false);
 const accountLoading = ref(false);
 const aliasLoading = ref(false);
 const saving = ref(false);
-const error = ref("");
-const notice = ref("");
 const accountSearch = ref<string | null>("");
 const accountEnabled = ref<boolean | null>(null);
 const accountPage = ref(1);
@@ -224,7 +223,6 @@ const aliasDraft = ref<{
   mode: AliasMode;
 }>({ sourceLocalPart: "", targetAccountId: null, mode: "SendReceive" });
 const quotaGiB = ref(0);
-const dialogError = ref("");
 
 const accountSelected = ref<string[]>([]);
 const accountBusy = ref(false);
@@ -237,7 +235,6 @@ const accountPasswordDraft = ref({ password: "", confirm: "" });
 const accountDeleteTarget = ref<Account | null>(null);
 const accountBatchDeleteOpen = ref(false);
 const accountBatchDeleteTargets = ref<Account[]>([]);
-const accountDeleteError = ref("");
 
 const aliasSelected = ref<string[]>([]);
 const aliasBusy = ref(false);
@@ -445,7 +442,6 @@ const quarantineStatusItems = [
 
 async function loadPage(refreshDns = false) {
   loading.value = true;
-  error.value = "";
   try {
     const [nextManagement, nextHealth, nextDns] = await Promise.all([
       api<DomainManagement>(`/domains/${domainId.value}`),
@@ -460,7 +456,7 @@ async function loadPage(refreshDns = false) {
       await Promise.all([loadAccounts(), loadAliases(), loadAliasTargetAccounts()]);
     }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "域详情加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域详情加载失败");
   } finally {
     loading.value = false;
   }
@@ -494,7 +490,7 @@ async function loadAccounts() {
     if (request !== accountRequest || requestedDomain !== domainId.value) return;
     accounts.value = [];
     accountTotal.value = 0;
-    error.value = cause instanceof Error ? cause.message : "邮箱账号加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮箱账号加载失败");
   } finally {
     if (request === accountRequest) accountLoading.value = false;
   }
@@ -523,7 +519,7 @@ async function loadAliases() {
     if (request !== aliasRequest || requestedDomain !== domainId.value) return;
     aliases.value = [];
     aliasTotal.value = 0;
-    error.value = cause instanceof Error ? cause.message : "邮箱别名加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮箱别名加载失败");
   } finally {
     if (request === aliasRequest) aliasLoading.value = false;
   }
@@ -544,7 +540,6 @@ async function loadAliasTargetAccounts() {
 
 async function runDnsCheck() {
   dnsLoading.value = true;
-  error.value = "";
   tab.value = "dns";
   try {
     dnsCheck.value = await api<DomainDnsCheck>(
@@ -552,9 +547,9 @@ async function runDnsCheck() {
       { method: "POST" },
     );
     rememberDomainDnsCheck(domainId.value, dnsCheck.value);
-    notice.value = "Direct MX 检查已完成，结果已更新。";
+    showNotification('success', "Direct MX 检查已完成，结果已更新。");
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "Direct MX 检查失败";
+    showNotification('error', cause instanceof Error ? cause.message : "Direct MX 检查失败");
   } finally {
     dnsLoading.value = false;
   }
@@ -566,7 +561,6 @@ function openDomainEdit() {
     mailHostName: domain.value.mailHostName,
     isActive: domain.value.isActive,
   };
-  dialogError.value = "";
   domainEditOpen.value = true;
 }
 
@@ -588,7 +582,6 @@ function discardDomainEdit() {
 async function saveDomain() {
   if (!domain.value || saving.value || !domainEditDirty.value) return;
   saving.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/details`, {
       method: "PUT",
@@ -606,10 +599,9 @@ async function saveDomain() {
       .replace(/\.$/, "");
     domain.value.isActive = domainDraft.value.isActive;
     domainEditOpen.value = false;
-    notice.value = "域基础配置已保存。";
+    showNotification('success', "域基础配置已保存。");
   } catch (cause) {
-    dialogError.value =
-      cause instanceof Error ? cause.message : "域配置保存失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域配置保存失败");
   } finally {
     saving.value = false;
   }
@@ -631,17 +623,14 @@ async function batchAccounts(action: "batch-enable" | "batch-disable") {
   if (!accountSelected.value.length || accountBusy.value || saving.value)
     return;
   accountBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/domains/${domainId.value}/accounts/${action}`, {
       method: "POST",
       body: jsonBody({ ids: accountSelected.value }),
     });
-    notice.value =
-      action === "batch-enable"
+    showNotification('success', action === "batch-enable"
         ? `已启用 ${accountSelected.value.length} 个邮箱账号。`
-        : `已停用 ${accountSelected.value.length} 个邮箱账号。`;
+        : `已停用 ${accountSelected.value.length} 个邮箱账号。`);
     accountSelected.value = [];
     await Promise.all([
       loadAccounts(),
@@ -649,7 +638,7 @@ async function batchAccounts(action: "batch-enable" | "batch-disable") {
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量操作失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量操作失败");
   } finally {
     accountBusy.value = false;
   }
@@ -658,18 +647,16 @@ async function batchAccounts(action: "batch-enable" | "batch-disable") {
 async function toggleAccountEnabled(account: Account) {
   if (accountBusy.value || saving.value) return;
   accountBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/accounts/${account.id}`, {
       method: "PATCH",
       body: jsonBody({ isEnabled: !account.isEnabled }),
     });
     account.isEnabled = !account.isEnabled;
-    notice.value = `${account.address} 已${account.isEnabled ? "启用" : "停用"}。`;
+    showNotification('success', `${account.address} 已${account.isEnabled ? "启用" : "停用"}。`);
     await reloadHealth();
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "账号状态更新失败";
+    showNotification('error', cause instanceof Error ? cause.message : "账号状态更新失败");
   } finally {
     accountBusy.value = false;
   }
@@ -681,7 +668,6 @@ function openAccountEdit(account: Account) {
     isEnabled: account.isEnabled,
     quotaGiB: Math.round(account.quotaBytes / 1024 ** 3),
   };
-  dialogError.value = "";
   accountEditOpen.value = true;
 }
 
@@ -695,7 +681,6 @@ async function saveAccountEdit() {
   )
     return;
   accountBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/accounts/${target.id}`, {
       method: "PATCH",
@@ -707,15 +692,14 @@ async function saveAccountEdit() {
       }),
     });
     accountEditOpen.value = false;
-    notice.value = `${target.address} 的账号设置已保存。`;
+    showNotification('success', `${target.address} 的账号设置已保存。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    dialogError.value =
-      cause instanceof Error ? cause.message : "账号设置保存失败";
+    showNotification('error', cause instanceof Error ? cause.message : "账号设置保存失败");
   } finally {
     accountBusy.value = false;
   }
@@ -724,7 +708,6 @@ async function saveAccountEdit() {
 function openAccountPassword(account: Account) {
   accountPasswordTarget.value = account;
   accountPasswordDraft.value = { password: "", confirm: "" };
-  dialogError.value = "";
   accountPasswordOpen.value = true;
 }
 
@@ -732,16 +715,15 @@ async function saveAccountPassword() {
   const target = accountPasswordTarget.value;
   if (!target || !accountPasswordValid.value || accountBusy.value) return;
   accountBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/accounts/${target.id}/password`, {
       method: "POST",
       body: jsonBody({ password: accountPasswordDraft.value.password }),
     });
     accountPasswordOpen.value = false;
-    notice.value = `${target.address} 的登录密码已重置。`;
+    showNotification('success', `${target.address} 的登录密码已重置。`);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "密码重置失败";
+    showNotification('error', cause instanceof Error ? cause.message : "密码重置失败");
   } finally {
     accountBusy.value = false;
   }
@@ -750,27 +732,23 @@ async function saveAccountPassword() {
 function requestDeleteAccount(account: Account) {
   if (accountBusy.value || saving.value || account.isEnabled) return;
   accountDeleteTarget.value = { ...account };
-  accountDeleteError.value = "";
 }
 
 async function confirmDeleteAccount() {
   const account = accountDeleteTarget.value;
   if (!account || accountBusy.value || saving.value || account.isEnabled) return;
   accountBusy.value = true;
-  accountDeleteError.value = "";
-  notice.value = "";
   try {
     await api(`/accounts/${account.id}`, { method: "DELETE" });
     accountDeleteTarget.value = null;
-    notice.value = `${account.address} 已软删除，可在回收站恢复或等待到期清理。`;
+    showNotification('success', `${account.address} 已软删除，可在回收站恢复或等待到期清理。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    accountDeleteError.value =
-      cause instanceof Error ? cause.message : "账号删除失败";
+    showNotification('error', cause instanceof Error ? cause.message : "账号删除失败");
   } finally {
     accountBusy.value = false;
   }
@@ -783,7 +761,6 @@ function requestBatchAccountDelete() {
     .filter((account) => selected.has(account.id))
     .map((account) => ({ ...account }));
   if (!accountBatchDeleteTargets.value.length) return;
-  accountDeleteError.value = "";
   accountBatchDeleteOpen.value = true;
 }
 
@@ -798,8 +775,6 @@ async function confirmBatchAccountDelete() {
     return;
   const ids = targets.map((account) => account.id);
   accountBusy.value = true;
-  accountDeleteError.value = "";
-  notice.value = "";
   try {
     await api(`/domains/${domainId.value}/accounts/batch-delete`, {
       method: "POST",
@@ -810,15 +785,14 @@ async function confirmBatchAccountDelete() {
     );
     accountBatchDeleteOpen.value = false;
     accountBatchDeleteTargets.value = [];
-    notice.value = `已软删除 ${ids.length} 个邮箱账号，可在回收站恢复或等待到期清理。`;
+    showNotification('success', `已软删除 ${ids.length} 个邮箱账号，可在回收站恢复或等待到期清理。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    accountDeleteError.value =
-      cause instanceof Error ? cause.message : "批量删除账号失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量删除账号失败");
   } finally {
     accountBusy.value = false;
   }
@@ -837,18 +811,16 @@ function toggleAlias(id: string, value: boolean | null) {
 async function batchAliasMode(mode: AliasMode) {
   if (!aliasSelected.value.length || aliasBusy.value || saving.value) return;
   aliasBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/domains/${domainId.value}/aliases/batch-mode`, {
       method: "POST",
       body: jsonBody({ ids: aliasSelected.value, mode }),
     });
-    notice.value = `已将 ${aliasSelected.value.length} 个别名调整为「${aliasModeLabel(mode)}」。`;
+    showNotification('success', `已将 ${aliasSelected.value.length} 个别名调整为「${aliasModeLabel(mode)}」。`);
     aliasSelected.value = [];
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量调整别名失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量调整别名失败");
   } finally {
     aliasBusy.value = false;
   }
@@ -863,20 +835,18 @@ async function confirmBatchAliasDelete() {
   if (!aliasSelected.value.length || aliasBusy.value || saving.value) return;
   aliasBusy.value = true;
   aliasBatchDeleteBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     const count = aliasSelected.value.length;
     await api(`/domains/${domainId.value}/aliases/batch-delete`, {
       method: "POST",
       body: jsonBody({ ids: aliasSelected.value }),
     });
-    notice.value = `已删除 ${count} 个邮箱别名。`;
+    showNotification('success', `已删除 ${count} 个邮箱别名。`);
     aliasSelected.value = [];
     aliasBatchDeleteOpen.value = false;
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量删除别名失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量删除别名失败");
   } finally {
     aliasBusy.value = false;
     aliasBatchDeleteBusy.value = false;
@@ -891,7 +861,6 @@ function openAliasEdit(alias: Alias) {
       alias.targetAccountId ?? accountOptions.value[0]?.value ?? null,
     mode: alias.mode === "ReceiveOnly" ? "ReceiveOnly" : "SendReceive",
   };
-  dialogError.value = "";
   aliasEditOpen.value = true;
 }
 
@@ -905,7 +874,6 @@ async function saveAliasEdit() {
   )
     return;
   aliasBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/aliases/${target.id}`, {
       method: "PUT",
@@ -916,10 +884,10 @@ async function saveAliasEdit() {
       }),
     });
     aliasEditOpen.value = false;
-    notice.value = "邮箱别名已更新。";
+    showNotification('success', "邮箱别名已更新。");
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "别名更新失败";
+    showNotification('error', cause instanceof Error ? cause.message : "别名更新失败");
   } finally {
     aliasBusy.value = false;
   }
@@ -936,15 +904,13 @@ async function confirmDeleteAlias() {
     return;
   aliasBusy.value = true;
   aliasDeleteBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/aliases/${alias.id}`, { method: "DELETE" });
-    notice.value = `${alias.source} 已删除。`;
+    showNotification('success', `${alias.source} 已删除。`);
     aliasDeleteTarget.value = null;
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "别名删除失败";
+    showNotification('error', cause instanceof Error ? cause.message : "别名删除失败");
   } finally {
     aliasBusy.value = false;
     aliasDeleteBusy.value = false;
@@ -953,7 +919,6 @@ async function confirmDeleteAlias() {
 
 async function loadQuarantine() {
   quarantineLoading.value = true;
-  error.value = "";
   try {
     const query = new globalThis.URLSearchParams({
       page: String(quarantinePage.value),
@@ -972,7 +937,7 @@ async function loadQuarantine() {
   } catch (cause) {
     quarantineRows.value = [];
     quarantineTotal.value = 0;
-    error.value = cause instanceof Error ? cause.message : "隔离邮件加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "隔离邮件加载失败");
   } finally {
     quarantineLoading.value = false;
   }
@@ -982,14 +947,12 @@ async function openQuarantineDetail(item: QuarantineListItem) {
   quarantineDetailOpen.value = true;
   quarantineDetailLoading.value = true;
   quarantineDetail.value = null;
-  error.value = "";
   try {
     quarantineDetail.value = await api<QuarantineDetailView>(
       `/domains/${domainId.value}/quarantine/${item.id}/raw`,
     );
   } catch (cause) {
-    error.value =
-      cause instanceof Error ? cause.message : "隔离邮件原文加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "隔离邮件原文加载失败");
     quarantineDetailOpen.value = false;
   } finally {
     quarantineDetailLoading.value = false;
@@ -999,15 +962,14 @@ async function openQuarantineDetail(item: QuarantineListItem) {
 async function downloadQuarantineDetail() {
   if (!quarantineDetail.value || quarantineDownloadLoading.value) return;
   quarantineDownloadLoading.value = true;
-  error.value = "";
   try {
     const fileName = await downloadQuarantineRaw(
       domainId.value,
       quarantineDetail.value.record.id,
     );
-    notice.value = `完整邮件原文已下载：${fileName}`;
+    showNotification('success', `完整邮件原文已下载：${fileName}`);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "邮件原文下载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮件原文下载失败");
   } finally {
     quarantineDownloadLoading.value = false;
   }
@@ -1027,8 +989,6 @@ async function confirmQuarantineAction() {
   const kind = quarantineActionKind.value;
   if (!target || !kind || quarantineBusy.value) return;
   quarantineBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     if (kind === "release")
       await api(`/domains/${domainId.value}/quarantine/${target.id}/release`, {
@@ -1042,13 +1002,12 @@ async function confirmQuarantineAction() {
       });
     quarantineActionTarget.value = null;
     quarantineActionKind.value = null;
-    notice.value =
-      kind === "release"
+    showNotification('success', kind === "release"
         ? "隔离邮件已放行并重新进入投递流程。"
-        : "隔离邮件已删除。";
+        : "隔离邮件已删除。");
     await Promise.all([loadQuarantine(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "隔离操作失败";
+    showNotification('error', cause instanceof Error ? cause.message : "隔离操作失败");
   } finally {
     quarantineBusy.value = false;
   }
@@ -1056,14 +1015,13 @@ async function confirmQuarantineAction() {
 
 async function loadAudit() {
   auditLoading.value = true;
-  error.value = "";
   try {
     auditRows.value = await api<DomainAuditEntry[]>(
       `/domains/${domainId.value}/audit`,
     );
   } catch (cause) {
     auditRows.value = [];
-    error.value = cause instanceof Error ? cause.message : "域审计加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域审计加载失败");
   } finally {
     auditLoading.value = false;
   }
@@ -1071,7 +1029,6 @@ async function loadAudit() {
 
 function openDomainDelete() {
   domainDeleteConfirm.value = "";
-  dialogError.value = "";
   domainDeleteOpen.value = true;
 }
 
@@ -1083,13 +1040,11 @@ async function deleteDomain() {
   )
     return;
   domainDeleteBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}`, { method: "DELETE" });
     await router.push({ name: "domains" });
   } catch (cause) {
-    dialogError.value =
-      cause instanceof Error ? cause.message : "邮件域删除失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮件域删除失败");
   } finally {
     domainDeleteBusy.value = false;
   }
@@ -1098,18 +1053,17 @@ async function deleteDomain() {
 async function toggleDomainActive() {
   if (!domain.value || saving.value) return;
   saving.value = true;
-  error.value = "";
   try {
     await api(`/domains/${domainId.value}`, {
       method: "PATCH",
       body: jsonBody({ isActive: !domain.value.isActive }),
     });
     domain.value.isActive = !domain.value.isActive;
-    notice.value = domain.value.isActive
+    showNotification('success', domain.value.isActive
       ? "邮件域已启用。"
-      : "邮件域已停用，不再接受新会话。";
+      : "邮件域已停用，不再接受新会话。");
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "域状态更新失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域状态更新失败");
   } finally {
     saving.value = false;
   }
@@ -1117,14 +1071,12 @@ async function toggleDomainActive() {
 
 function openAccountDialog() {
   accountDraft.value = { localPart: "", password: "", quotaGiB: 10 };
-  dialogError.value = "";
   accountDialogOpen.value = true;
 }
 
 async function createAccount() {
   if (!accountValid.value || saving.value) return;
   saving.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/accounts`, {
       method: "POST",
@@ -1135,14 +1087,14 @@ async function createAccount() {
       }),
     });
     accountDialogOpen.value = false;
-    notice.value = `邮箱 ${accountDraft.value.localPart.trim()}@${domain.value?.name} 已创建。`;
+    showNotification('success', `邮箱 ${accountDraft.value.localPart.trim()}@${domain.value?.name} 已创建。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "邮箱创建失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮箱创建失败");
   } finally {
     saving.value = false;
   }
@@ -1154,24 +1106,22 @@ function openAliasDialog() {
     targetAccountId: accountOptions.value[0]?.value ?? null,
     mode: "SendReceive",
   };
-  dialogError.value = "";
   aliasDialogOpen.value = true;
 }
 
 async function createAlias() {
   if (!aliasValid.value || saving.value) return;
   saving.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/aliases`, {
       method: "POST",
       body: jsonBody(aliasDraft.value),
     });
     aliasDialogOpen.value = false;
-    notice.value = `别名 ${aliasDraft.value.sourceLocalPart.trim()}@${domain.value?.name} 已创建。`;
+    showNotification('success', `别名 ${aliasDraft.value.sourceLocalPart.trim()}@${domain.value?.name} 已创建。`);
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "别名创建失败";
+    showNotification('error', cause instanceof Error ? cause.message : "别名创建失败");
   } finally {
     saving.value = false;
   }
@@ -1180,7 +1130,6 @@ async function createAlias() {
 async function saveQuota() {
   if (!quotaValid.value || saving.value || !domain.value) return;
   saving.value = true;
-  error.value = "";
   try {
     const quotaBytes = Math.round(quotaGiB.value * 1024 ** 3);
     await api(`/domains/${domainId.value}/quota`, {
@@ -1188,9 +1137,9 @@ async function saveQuota() {
       body: jsonBody({ quotaBytes }),
     });
     domain.value.quotaBytes = quotaBytes;
-    notice.value = `域存储配额已更新为 ${quotaGiB.value} GiB。`;
+    showNotification('success', `域存储配额已更新为 ${quotaGiB.value} GiB。`);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "域配额保存失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域配额保存失败");
   } finally {
     saving.value = false;
   }
@@ -1199,18 +1148,17 @@ async function saveQuota() {
 async function validateDns() {
   if (!domain.value) return;
   dnsLoading.value = true;
-  error.value = "";
   try {
     const validation = await validatePublishedDns(domainId.value);
     if (dnsCheck.value) dnsCheck.value.validation = validation;
     const attention = validation.items.filter(
       (item) => item.status.toLowerCase() !== "match",
     ).length;
-    notice.value = attention
+    showNotification('success', attention
       ? `DNS 发布校验完成，有 ${attention} 项需要处理。`
-      : "DNS 发布校验通过，所有记录均已匹配。";
+      : "DNS 发布校验通过，所有记录均已匹配。");
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "DNS 发布校验失败";
+    showNotification('error', cause instanceof Error ? cause.message : "DNS 发布校验失败");
   } finally {
     dnsLoading.value = false;
   }
@@ -1222,7 +1170,6 @@ function onDnsSaved(config: { settings: DomainManagement["dnsSettings"] }) {
       ...management.value.dnsSettings,
       ...config.settings,
     };
-  notice.value = "DNS 安全策略已保存。";
 }
 
 function onDkimGenerated(payload: { selector: string; publicKey: string }) {
@@ -1231,7 +1178,6 @@ function onDkimGenerated(payload: { selector: string; publicKey: string }) {
     management.value.domain.dkimPublicKey = payload.publicKey;
   }
   if (health.value) health.value.hasDkim = true;
-  notice.value = `DKIM 密钥已生成，selector：${payload.selector}。`;
 }
 
 async function reloadHealth() {
@@ -1240,7 +1186,6 @@ async function reloadHealth() {
 
 async function onCertificateChanged(next: DomainCertificateModel | null) {
   if (management.value) management.value.certificate = next;
-  notice.value = next ? "TLS 证书已更新并立即生效。" : "TLS 证书已删除。";
   try {
     await reloadHealth();
   } catch {
@@ -1308,7 +1253,11 @@ function requestTab(value: unknown) {
     void router.push({ name: "domain-detail", params: { id: domainId.value, tab: next } });
     return;
   }
-  if (currentEditorDirty.value || currentEditorSaving.value) {
+  if (currentEditorSaving.value) {
+    notifyEditorSaving();
+    return;
+  }
+  if (currentEditorDirty.value) {
     pendingTab.value = next;
     leaveDialogOpen.value = true;
     return;
@@ -1333,13 +1282,17 @@ function confirmEditorLeave() {
   tab.value = next;
 }
 
+function notifyEditorSaving() {
+  showNotification('warning', `${currentEditorLabel.value}正在保存，请等待保存完成后再离开。`);
+}
+
 function guardEditorNavigation(to: RouteLocationNormalized) {
   const remainsInCurrentWorkspace =
     String(to.params.id ?? "") === domainId.value &&
     String(to.params.tab ?? "") === tab.value;
   if (remainsInCurrentWorkspace) return true;
   if (currentEditorSaving.value) {
-    globalThis.alert(`${currentEditorLabel.value}正在保存，请等待保存完成后再离开。`);
+    notifyEditorSaving();
     return false;
   }
   if (!currentEditorDirty.value) return true;
@@ -1469,24 +1422,6 @@ onMounted(() => {
     color="primary"
     class="mb-5"
   />
-  <v-alert
-    v-if="error"
-    type="error"
-    variant="tonal"
-    closable
-    class="mb-4"
-    @click:close="error = ''"
-    >{{ error }}</v-alert
-  >
-  <v-alert
-    v-if="notice"
-    type="success"
-    variant="tonal"
-    closable
-    class="mb-4"
-    @click:close="notice = ''"
-    >{{ notice }}</v-alert
-  >
 
   <template v-if="domain && health">
     <PageHeader
@@ -2363,10 +2298,7 @@ onMounted(() => {
   <v-dialog v-model="leaveDialogOpen" max-width="520" persistent>
     <v-card :title="`放弃“${currentEditorLabel}”修改？`">
       <v-card-text>
-        <v-alert v-if="currentEditorSaving" type="info" variant="tonal" class="mb-4">
-          {{ currentEditorLabel }}正在保存，请等待保存完成后再离开。
-        </v-alert>
-        <p v-else class="mb-0">当前{{ currentEditorLabel }}尚未保存。离开后，本次修改将无法恢复。</p>
+        <p class="mb-0">当前{{ currentEditorLabel }}尚未保存。离开后，本次修改将无法恢复。</p>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -2384,12 +2316,6 @@ onMounted(() => {
   >
     <v-card title="编辑域配置"
       ><v-card-text
-        ><v-alert
-          v-if="dialogError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ dialogError }}</v-alert
         ><v-text-field
           v-model="domainDraft.mailHostName"
           label="邮件主机名"
@@ -2432,12 +2358,6 @@ onMounted(() => {
   <v-dialog v-model="accountDialogOpen" max-width="580" :persistent="saving">
     <v-card title="新建邮箱账号"
       ><v-card-text
-        ><v-alert
-          v-if="dialogError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ dialogError }}</v-alert
         ><v-text-field
           v-model="accountDraft.localPart"
           label="邮箱本地部分"
@@ -2475,12 +2395,6 @@ onMounted(() => {
   <v-dialog v-model="aliasDialogOpen" max-width="580" :persistent="saving">
     <v-card title="新建邮箱别名"
       ><v-card-text
-        ><v-alert
-          v-if="dialogError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ dialogError }}</v-alert
         ><v-text-field
           v-model="aliasDraft.sourceLocalPart"
           label="别名本地部分"
@@ -2516,9 +2430,6 @@ onMounted(() => {
   <v-dialog v-model="accountEditOpen" max-width="560" :persistent="accountBusy">
     <v-card title="编辑邮箱账号">
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <p class="dialog-target">{{ accountEditTarget?.address }}</p>
         <v-switch
           v-model="accountEditDraft.isEnabled"
@@ -2563,9 +2474,6 @@ onMounted(() => {
   >
     <v-card title="重置邮箱密码">
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <v-alert type="warning" variant="tonal" density="compact" class="mb-4"
           >重置后客户端需使用新密码重新登录，正在同步的会话可能中断。</v-alert
         >
@@ -2619,13 +2527,6 @@ onMounted(() => {
   >
     <v-card v-if="accountDeleteTarget" title="确认软删除邮箱账号">
       <v-card-text>
-        <v-alert
-          v-if="accountDeleteError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ accountDeleteError }}</v-alert
-        >
         <v-alert type="warning" variant="tonal" class="mb-4"
           >该账号及其邮箱数据将进入回收站；在保留期内可以恢复，超过保留期后由维护任务永久清理。</v-alert
         >
@@ -2653,13 +2554,6 @@ onMounted(() => {
   <v-dialog v-model="accountBatchDeleteOpen" max-width="560" persistent>
     <v-card title="确认批量软删除邮箱账号">
       <v-card-text>
-        <v-alert
-          v-if="accountDeleteError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ accountDeleteError }}</v-alert
-        >
         <v-alert
           v-if="accountBatchDeleteTargets.some((account) => account.isEnabled)"
           type="warning"
@@ -2705,9 +2599,6 @@ onMounted(() => {
   <v-dialog v-model="aliasEditOpen" max-width="580" :persistent="aliasBusy">
     <v-card title="编辑邮箱别名">
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <p class="dialog-target">{{ aliasEditTarget?.source }}</p>
         <v-text-field
           v-model="aliasEditDraft.sourceLocalPart"
@@ -2932,9 +2823,6 @@ onMounted(() => {
         <v-alert type="error" variant="tonal" class="mb-4"
           >删除后该域的邮箱、别名、规则与证书会进入清理流程，客户端将立即无法收发邮件。</v-alert
         >
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <p class="mb-3">请输入域名「{{ domain?.name }}」确认删除。</p>
         <v-text-field
           v-model="domainDeleteConfirm"

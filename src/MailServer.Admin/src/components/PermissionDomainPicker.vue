@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useNotificationMessage } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../lib/api'
 
@@ -17,7 +18,7 @@ const pageCount = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSi
 const items = ref<DomainOption[]>([])
 const names = ref<Record<string, string>>({})
 const loading = ref(false)
-const error = ref('')
+const error = useNotificationMessage('error')
 let version = 0
 let active = true
 
@@ -113,7 +114,7 @@ onBeforeUnmount(() => { active = false; version++ })
     <div class="domain-picker-list">
       <v-checkbox v-if="canSelectAll" :model-value="allSelected" label="所有域" hide-details density="compact" :disabled="disabled" @update:model-value="toggleAll" />
       <v-progress-linear v-if="loading" indeterminate color="primary" />
-      <div v-else-if="error" class="domain-picker-message" role="alert">{{ error }} <v-btn variant="text" size="small" @click="loadPage">重试</v-btn></div>
+      <v-btn v-else-if="error" variant="text" size="small" @click="loadPage">重试</v-btn>
       <div v-else-if="!items.length" class="domain-picker-message">{{ search ? '没有符合条件的域' : '没有可选择的域' }}</div>
       <v-checkbox v-for="domain in items" v-else :key="domain.id" :model-value="specificIds.includes(domain.id)" :label="domain.name" hide-details density="compact" :disabled="disabled" @update:model-value="toggleDomain(domain.id)" />
     </div>

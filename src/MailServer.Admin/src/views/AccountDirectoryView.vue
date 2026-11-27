@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, jsonBody } from '../lib/api'
@@ -13,7 +14,7 @@ const context = ref<DirectoryContext | null>(null), rows = ref<DirectoryAccount[
 const query = ref(String(route.query.query ?? '')), enabled = ref(String(route.query.enabled ?? 'all'))
 const page = computed(() => Math.max(1, Number(route.query.page) || 1))
 const pending = computed(() => route.query.view === 'pending')
-const loading = ref(false), busy = ref(false), error = ref(''), notice = ref(''), selected = ref<string[]>([])
+const loading = ref(false), busy = ref(false), error = useNotificationMessage('error'), selected = ref<string[]>([])
 const deletion = ref<DirectoryAccount[]>([]), aliasesDirty = ref(false), aliasesBusy = ref(false)
 const { leaveOpen, decideLeave } = usePageDraftGuard(aliasesDirty, computed(() => busy.value || aliasesBusy.value))
 const pages = computed(() => Math.max(1, Math.ceil(total.value / 20)))
@@ -43,15 +44,15 @@ function toggle(id: string) { selected.value = selected.value.includes(id) ? sel
 async function batch(action: string) {
   if (!selected.value.length || busy.value || !context.value?.canManageAccounts) return
   const ids = rows.value.filter(x => selected.value.includes(x.id)).map(x => x.id)
-  busy.value = true; error.value = ''; notice.value = ''
-  try { await api(`/domains/${domainId.value}/accounts/${action}`, { method: 'POST', body: jsonBody({ ids }) }); notice.value = '账号状态已更新。'; await load() }
+  busy.value = true; error.value = ''
+  try { await api(`/domains/${domainId.value}/accounts/${action}`, { method: 'POST', body: jsonBody({ ids }) }); showNotification('success', '账号状态已更新。'); await load() }
   catch (cause) { error.value = (cause as Error).message }
   finally { busy.value = false }
 }
 async function remove() {
   if (busy.value || !deletion.value.length || deletion.value.some(x => x.isEnabled) || !context.value?.canManageAccounts) return
   busy.value = true; error.value = ''
-  try { await api(`/domains/${domainId.value}/accounts/batch-delete`, { method: 'POST', body: jsonBody({ ids: deletion.value.map(x => x.id) }) }); deletion.value = []; notice.value = '账号已软删除，可在回收站恢复。'; await load() }
+  try { await api(`/domains/${domainId.value}/accounts/batch-delete`, { method: 'POST', body: jsonBody({ ids: deletion.value.map(x => x.id) }) }); deletion.value = []; showNotification('success', '账号已软删除，可在回收站恢复。'); await load() }
   catch (cause) { error.value = (cause as Error).message }
   finally { busy.value = false }
 }
@@ -64,8 +65,7 @@ function detailRoute(row: DirectoryAccount) { return { name: 'account-settings',
     <v-btn v-if="context?.canManageAccounts" color="primary" :to="{ name: 'account-create', params: { id: domainId }, query: route.query }">新建账号</v-btn>
   </PageHeader>
   <div v-else class="directory-intro"><div><h2>账号和别名</h2><p>按账号查看邮箱与关联别名，可同时搜索账号和别名地址。</p></div><v-btn v-if="context?.canManageAccounts" color="primary" prepend-icon="mdi-plus" :to="{ name: 'account-create', params: { id: domainId }, query: route.query }">新建账号</v-btn></div>
-  <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}<v-btn variant="text" @click="load">重试</v-btn></v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" class="mb-4">{{ notice }}</v-alert>
+  <v-btn v-if="error" variant="text" @click="load">重试</v-btn>
   <div class="directory-tabs"><v-btn :variant="pending ? 'text' : 'tonal'" :disabled="aliasesDirty || aliasesBusy" :to="{ query: { ...route.query, view: undefined, page: undefined } }">账号列表</v-btn><v-btn v-if="context?.canReadAliases" :variant="pending ? 'tonal' : 'text'" :disabled="aliasesDirty || aliasesBusy" :to="{ query: { ...route.query, view: 'pending', page: undefined } }">待处理别名</v-btn></div>
   <DirectoryAliases v-if="pending && context?.canReadAliases" :key="domainId" :domain-id="domainId" pending :can-manage="context.canManageAliases" @dirty="aliasesDirty = $event" @busy="aliasesBusy = $event" />
   <v-card v-else flat class="panel directory-panel">
@@ -81,7 +81,7 @@ function detailRoute(row: DirectoryAccount) { return { name: 'account-settings',
     </tbody></v-table>
     <div class="directory-footer"><span>共 {{ total }} 个账号 · 每页 20 个</span><v-pagination :model-value="page" :length="pages" :total-visible="5" :disabled="loading || busy" @update:model-value="setPage" /></div>
   </v-card>
-  <v-dialog :model-value="!!deletion.length" max-width="520" :persistent="busy" @update:model-value="value => { if (!value && !busy) deletion = [] }"><v-card title="确认软删除账号"><v-card-text><p>账号将进入回收站，关联别名可能变为不可用。</p><p v-for="row in deletion" :key="row.id">{{ row.address }}</p><v-alert v-if="deletion.some(x => x.isEnabled)" type="warning">请先取消并停用所选账号，再执行软删除。</v-alert><v-alert v-if="error" type="error">{{ error }}</v-alert></v-card-text><v-card-actions class="justify-end"><v-btn :disabled="busy" @click="deletion = []">取消</v-btn><v-btn color="error" :loading="busy" :disabled="busy || deletion.some(x => x.isEnabled)" @click="remove">确认软删除</v-btn></v-card-actions></v-card></v-dialog>
+  <v-dialog :model-value="!!deletion.length" max-width="520" :persistent="busy" @update:model-value="value => { if (!value && !busy) deletion = [] }"><v-card title="确认软删除账号"><v-card-text><p>账号将进入回收站，关联别名可能变为不可用。</p><p v-for="row in deletion" :key="row.id">{{ row.address }}</p><v-alert v-if="deletion.some(x => x.isEnabled)" type="warning">请先取消并停用所选账号，再执行软删除。</v-alert></v-card-text><v-card-actions class="justify-end"><v-btn :disabled="busy" @click="deletion = []">取消</v-btn><v-btn color="error" :loading="busy" :disabled="busy || deletion.some(x => x.isEnabled)" @click="remove">确认软删除</v-btn></v-card-actions></v-card></v-dialog>
   <v-dialog v-model="leaveOpen" max-width="440" @update:model-value="value => { if (!value) decideLeave(false) }"><v-card title="放弃未保存的修改？"><v-card-text>离开后当前草稿将丢失。</v-card-text><v-card-actions class="justify-end"><v-btn @click="decideLeave(false)">继续编辑</v-btn><v-btn color="error" @click="decideLeave(true)">放弃修改并离开</v-btn></v-card-actions></v-card></v-dialog>
 </template>
 <style scoped>

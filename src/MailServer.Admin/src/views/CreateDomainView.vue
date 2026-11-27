@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ApiError, api, jsonBody } from '../lib/api'
@@ -11,7 +12,6 @@ const { can } = usePermission()
 
 const form = ref({ name: '', dkimSelector: '' })
 const saving = ref(false)
-const error = ref('')
 const fieldErrors = ref<Record<string, string>>({})
 const touched = ref({ name: false, dkimSelector: false })
 const submitted = ref(false)
@@ -37,8 +37,8 @@ watch(() => dirty.value || saving.value, enabled => {
   if (enabled) globalThis.addEventListener('beforeunload', beforeUnload)
   else globalThis.removeEventListener('beforeunload', beforeUnload)
 }, { immediate: true })
-watch(() => form.value.name, () => { delete fieldErrors.value.name; error.value = '' })
-watch(() => form.value.dkimSelector, () => { delete fieldErrors.value.dkimSelector; error.value = '' })
+watch(() => form.value.name, () => { delete fieldErrors.value.name; })
+watch(() => form.value.dkimSelector, () => { delete fieldErrors.value.dkimSelector; })
 
 onBeforeRouteLeave(() => submitted.value || (!saving.value && (!dirty.value || globalThis.confirm('尚未创建邮件域，离开后已填写的内容将丢失。确定离开吗？'))))
 onBeforeUnmount(() => globalThis.removeEventListener('beforeunload', beforeUnload))
@@ -54,7 +54,6 @@ function validate() {
 async function submit() {
   if (!validate()) return
   saving.value = true
-  error.value = ''
   try {
     const created = await api<{ id: string }>('/domains', {
       method: 'POST',
@@ -73,7 +72,7 @@ async function submit() {
         if (messages[0]) fieldErrors.value[field] = messages[0]
       }
     }
-    error.value = cause instanceof Error ? cause.message : '创建域失败'
+    showNotification('error', cause instanceof Error ? cause.message : '创建域失败')
   } finally {
     saving.value = false
   }
@@ -91,7 +90,6 @@ async function submit() {
     <v-btn variant="outlined" prepend-icon="mdi-arrow-left" to="/domains" :disabled="saving">返回列表</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
 
   <v-card flat class="panel create-form-card">
     <div class="panel-head">

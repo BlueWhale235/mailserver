@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import StatusPill from './StatusPill.vue'
@@ -106,13 +107,9 @@ const rules = ref<MailRule[]>([])
 const folders = ref<FolderCoverage[]>([])
 const loading = ref(false)
 const saving = ref(false)
-const error = ref('')
-const notice = ref('')
 
 const editorOpen = ref(false)
 const editingId = ref<string | null>(null)
-const editorError = ref('')
-const editorNotice = ref('')
 const draft = ref({ name: '', matchMode: 'All' as MailRule['matchMode'], isEnabled: true })
 const conditions = ref<RuleCondition[]>([])
 const actions = ref<RuleAction[]>([])
@@ -166,7 +163,6 @@ async function load() {
   const directionValue = direction.value
   const key = `${domainId}:${directionValue}`
   loading.value = true
-  error.value = ''
   // 立即清空旧结果，避免切换分区/域后仍能对旧记录发起操作。
   rules.value = []
   folders.value = []
@@ -184,7 +180,7 @@ async function load() {
     if (unmounted || token !== loadToken) return
     rules.value = []
     folders.value = []
-    error.value = cause instanceof Error ? cause.message : '邮件规则加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '邮件规则加载失败')
   } finally {
     if (!unmounted && token === loadToken) loading.value = false
   }
@@ -312,15 +308,12 @@ function openEditor(rule?: MailRule) {
   })
   if (!conditions.value.length) conditions.value = [newCondition()]
   actions.value = (rule?.actions ?? []).map(action => ({ kind: action.kind, values: [...action.values] }))
-  editorError.value = ''
-  editorNotice.value = ''
   // 旧规则可能没有执行动作：补一个默认动作并明确提示，避免静默改变规则行为。
   if (!actions.value.length && rule) {
     actions.value = [defaultAction(isIncoming.value)]
-    editorNotice.value = '该规则没有执行动作（来自旧版本数据），已默认补充一个动作，请确认后再保存。'
+    showNotification('warning', '该规则没有执行动作（来自旧版本数据），已默认补充一个动作，请确认后再保存。')
   }
   if (!actions.value.length) actions.value = [defaultAction(isIncoming.value)]
-  notice.value = ''
   savedSnapshot = ''
   editorOpen.value = true
   savedSnapshot = editorSnapshot()
@@ -334,8 +327,6 @@ function defaultAction(incoming: boolean): RuleAction {
 function closeEditor() {
   editorOpen.value = false
   editingId.value = null
-  editorError.value = ''
-  editorNotice.value = ''
   savedSnapshot = ''
 }
 
@@ -411,17 +402,16 @@ async function save() {
     actions: actions.value.map(action => ({ kind: action.kind, values: [...action.values] })),
   }
   saving.value = true
-  editorError.value = ''
   try {
     if (ruleId) await api(`/domains/${domainId}/rules/${ruleId}`, { method: 'PUT', body: jsonBody(payload) })
     else await api(`/domains/${domainId}/rules`, { method: 'POST', body: jsonBody(payload) })
     if (unmounted) return
-    notice.value = ruleId ? `${sectionTitle}已保存。` : `${sectionTitle}已创建。`
+    showNotification('success', ruleId ? `${sectionTitle}已保存。` : `${sectionTitle}已创建。`)
     closeEditor()
     await load()
   } catch (cause) {
     if (unmounted) return
-    editorError.value = cause instanceof Error ? cause.message : '规则保存失败'
+    showNotification('error', cause instanceof Error ? cause.message : '规则保存失败')
   } finally {
     saving.value = false
   }
@@ -432,14 +422,13 @@ async function toggleRule(rule: MailRule) {
   const domainId = props.domainId
   const ruleId = rule.id
   saving.value = true
-  error.value = ''
   try {
     await api(`/domains/${domainId}/rules/${ruleId}`, { method: 'PUT', body: jsonBody(ruleTogglePayload(rule)) })
     const current = rules.value.find(item => item.id === ruleId)
     if (current) current.isEnabled = !current.isEnabled
-    notice.value = `规则「${rule.name}」已${current?.isEnabled ? '启用' : '停用'}。`
+    showNotification('success', `规则「${rule.name}」已${current?.isEnabled ? '启用' : '停用'}。`)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '规则状态更新失败'
+    showNotification('error', cause instanceof Error ? cause.message : '规则状态更新失败')
   } finally {
     saving.value = false
   }
@@ -450,14 +439,13 @@ async function removeRule(rule: MailRule) {
   if (!globalThis.confirm(`确认删除规则「${rule.name}」？该操作不可撤销。`)) return
   const domainId = props.domainId
   saving.value = true
-  error.value = ''
   try {
     await api(`/domains/${domainId}/rules/${rule.id}`, { method: 'DELETE' })
-    notice.value = `规则「${rule.name}」已删除。`
+    showNotification('success', `规则「${rule.name}」已删除。`)
     if (editingId.value === rule.id) closeEditor()
     await load()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '规则删除失败'
+    showNotification('error', cause instanceof Error ? cause.message : '规则删除失败')
   } finally {
     saving.value = false
   }
@@ -473,15 +461,14 @@ async function moveRule(rule: MailRule, offset: number) {
   const [moved] = ordered.splice(index, 1)
   ordered.splice(target, 0, moved!)
   saving.value = true
-  error.value = ''
   try {
     await api(`/domains/${domainId}/rules/order`, { method: 'PUT', body: jsonBody({ direction: ordered[0]!.direction, ruleIds: ordered.map(candidate => candidate.id) }) })
     if (unmounted) return
     await load()
-    notice.value = '规则执行顺序已更新。'
+    showNotification('success', '规则执行顺序已更新。')
   } catch (cause) {
     if (unmounted) return
-    error.value = cause instanceof Error ? cause.message : '规则排序失败'
+    showNotification('error', cause instanceof Error ? cause.message : '规则排序失败')
   } finally {
     saving.value = false
   }
@@ -546,8 +533,6 @@ function conditionRowError(condition: RuleCondition) {
         </div>
       </div>
 
-      <v-alert v-if="error" type="error" variant="tonal" closable class="ma-5" @click:close="error = ''">{{ error }}</v-alert>
-      <v-alert v-if="notice" type="success" variant="tonal" closable class="ma-5" @click:close="notice = ''">{{ notice }}</v-alert>
 
       <template v-if="!editorOpen">
         <div class="rule-list">
@@ -583,8 +568,6 @@ function conditionRowError(condition: RuleCondition) {
           <v-btn variant="text" prepend-icon="mdi-arrow-left" :disabled="saving" @click="requestCloseEditor">返回规则列表</v-btn>
           <div><b>{{ editingId ? '编辑' : '新建' }}{{ currentSection.title }}</b><small>{{ isIncoming ? '邮件投递给本地账号前按顺序执行' : '已认证账号外发时按顺序执行' }}</small></div>
         </div>
-        <v-alert v-if="editorError" type="error" variant="tonal" class="mb-4">{{ editorError }}</v-alert>
-        <v-alert v-if="editorNotice" type="info" variant="tonal" class="mb-4" closable @click:close="editorNotice = ''">{{ editorNotice }}</v-alert>
 
         <div class="editor-grid">
           <v-text-field v-model="draft.name" label="规则名称" placeholder="例如：隔离高风险附件" maxlength="128" counter="128" />

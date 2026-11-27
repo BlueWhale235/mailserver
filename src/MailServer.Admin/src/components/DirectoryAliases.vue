@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, ref, watch } from 'vue'
 import { api, jsonBody } from '../lib/api'
 import type { DirectoryAlias, DirectoryPage } from '../lib/accountDirectory'
 const props = defineProps<{ domainId: string; accountId?: string; accountAddress?: string; pending?: boolean; canManage: boolean }>()
 const emit = defineEmits<{ changed: []; dirty: [value: boolean]; busy: [value: boolean] }>()
 const rows = ref<DirectoryAlias[]>([]), page = ref(1), total = ref(0), search = ref('')
-const loading = ref(false), busy = ref(false), error = ref(''), notice = ref('')
+const loading = ref(false), busy = ref(false), error = useNotificationMessage('error')
 const editor = ref(false), editId = ref<string | null>(null), baseline = ref(''), discardOpen = ref(false)
 const draft = ref({ sourceLocalPart: '', targetAccountId: '', mode: 'SendReceive' as DirectoryAlias['mode'] })
 const targets = ref<{ id: string; address: string }[]>([]), targetSearch = ref(''), targetPage = ref(1), targetTotal = ref(0), targetLoading = ref(false)
@@ -51,7 +52,7 @@ function open(alias?: DirectoryAlias) {
   editId.value = alias?.id ?? null
   draft.value = { sourceLocalPart: alias?.source.split('@')[0] ?? '', targetAccountId: alias?.targetAccountId ?? props.accountId ?? '', mode: alias?.mode ?? 'SendReceive' }
   targets.value = draft.value.targetAccountId ? [{ id: draft.value.targetAccountId, address: alias?.targetAddress ?? props.accountAddress ?? '原目标账号（不可用）' }] : []
-  baseline.value = JSON.stringify(draft.value); editor.value = true; error.value = ''; notice.value = ''; targetSearch.value = ''; targetPage.value = 1
+  baseline.value = JSON.stringify(draft.value); editor.value = true; error.value = ''; targetSearch.value = ''; targetPage.value = 1
   void loadTargets()
 }
 function close() { if (busy.value) return; if (dirty.value) discardOpen.value = true; else editor.value = false }
@@ -60,14 +61,14 @@ async function save() {
   busy.value = true; error.value = ''
   try {
     await api(`/domains/${props.domainId}/aliases${editId.value ? `/${editId.value}` : ''}`, { method: editId.value ? 'PUT' : 'POST', body: jsonBody({ ...draft.value, sourceLocalPart: draft.value.sourceLocalPart.trim() }) })
-    editor.value = false; notice.value = '别名已保存。'; await load(); emit('changed')
+    editor.value = false; showNotification('success', '别名已保存。'); await load(); emit('changed')
   } catch (cause) { error.value = (cause as Error).message }
   finally { busy.value = false }
 }
 async function remove() {
   if (!deleteTarget.value || busy.value || !props.canManage) return
   busy.value = true; error.value = ''
-  try { await api(`/aliases/${deleteTarget.value.id}`, { method: 'DELETE' }); deleteTarget.value = null; notice.value = '别名已删除。'; await load(); emit('changed') }
+  try { await api(`/aliases/${deleteTarget.value.id}`, { method: 'DELETE' }); deleteTarget.value = null; showNotification('success', '别名已删除。'); await load(); emit('changed') }
   catch (cause) { error.value = (cause as Error).message }
   finally { busy.value = false }
 }
@@ -76,8 +77,7 @@ async function remove() {
 <template>
   <v-card flat class="panel alias-directory">
     <div class="alias-heading"><div><h2>{{ pending ? '待处理别名' : '关联别名' }}</h2><p>{{ pending ? '这些别名的目标账号不存在或已删除，请重新绑定。' : '别名与当前账号共用收件箱；可分别配置收发权限。' }}</p></div><v-btn v-if="canManage && !pending" color="primary" :disabled="editor || busy" @click="open()">添加别名</v-btn></div>
-    <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}<v-btn v-if="!editor && !deleteTarget" variant="text" @click="load">重试</v-btn></v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mb-4">{{ notice }}</v-alert>
+    <v-btn v-if="error && !editor && !deleteTarget" variant="text" @click="load">重试</v-btn>
     <div v-if="editor" class="alias-editor">
       <h3>{{ editId ? '编辑别名' : '添加别名' }}</h3>
       <v-text-field v-model="draft.sourceLocalPart" label="别名本地部分" :disabled="busy" />
@@ -96,7 +96,7 @@ async function remove() {
     </tbody></v-table>
     <div class="alias-footer"><span>共 {{ total }} 个别名</span><v-pagination v-model="page" :length="pages" :total-visible="5" :disabled="loading" /></div>
   </v-card>
-  <v-dialog :model-value="!!deleteTarget" max-width="480" :persistent="busy" @update:model-value="value => { if (!value && !busy) deleteTarget = null }"><v-card title="确认删除别名"><v-card-text>{{ deleteTarget?.source }} 将被永久删除，不会删除账号中的邮件。<v-alert v-if="error" type="error">{{ error }}</v-alert></v-card-text><v-card-actions class="justify-end"><v-btn :disabled="busy" @click="deleteTarget = null">取消</v-btn><v-btn color="error" :loading="busy" :disabled="busy" @click="remove">确认删除</v-btn></v-card-actions></v-card></v-dialog>
+  <v-dialog :model-value="!!deleteTarget" max-width="480" :persistent="busy" @update:model-value="value => { if (!value && !busy) deleteTarget = null }"><v-card title="确认删除别名"><v-card-text>{{ deleteTarget?.source }} 将被永久删除，不会删除账号中的邮件。</v-card-text><v-card-actions class="justify-end"><v-btn :disabled="busy" @click="deleteTarget = null">取消</v-btn><v-btn color="error" :loading="busy" :disabled="busy" @click="remove">确认删除</v-btn></v-card-actions></v-card></v-dialog>
   <v-dialog v-model="discardOpen" max-width="440"><v-card title="放弃别名修改？"><v-card-text>未保存的内容将丢失。</v-card-text><v-card-actions class="justify-end"><v-btn @click="discardOpen = false">继续编辑</v-btn><v-btn color="error" @click="editor = false; discardOpen = false">放弃修改</v-btn></v-card-actions></v-card></v-dialog>
 </template>
 <style scoped>

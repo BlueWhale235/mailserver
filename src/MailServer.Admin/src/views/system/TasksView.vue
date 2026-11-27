@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, api, jsonBody } from '../../lib/api'
 import PageHeader from '../../components/PageHeader.vue'
@@ -44,15 +45,13 @@ const { can } = usePermission()
 const tasks = ref<ScheduledTask[]>([])
 const executions = ref<TaskExecution[]>([])
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 
 const editOpen = ref(false)
 const editTarget = ref<ScheduledTask | null>(null)
 const editForm = ref<EditForm>({ enabled: true, intervalMinutes: 60, timeoutSeconds: 600, batchSize: 100 })
 const editOriginal = ref<EditForm | null>(null)
 const editLoading = ref(false)
-const editError = ref('')
 const discardEditOpen = ref(false)
 
 const runTarget = ref<ScheduledTask | null>(null)
@@ -65,7 +64,7 @@ const executionPage = ref(1)
 const executionPageSize = 20
 const executionTotalCount = ref(0)
 const executionLoading = ref(false)
-const executionError = ref('')
+const executionError = useNotificationMessage('error')
 const executionPageCount = computed(() => Math.max(1, Math.ceil(executionTotalCount.value / executionPageSize)))
 let executionRequest = 0
 
@@ -164,7 +163,6 @@ function openEdit(task: ScheduledTask) {
   editTarget.value = task
   editForm.value = { ...form }
   editOriginal.value = { ...form }
-  editError.value = ''
   editOpen.value = true
 }
 
@@ -187,7 +185,6 @@ function discardEdit() {
 async function saveEdit() {
   if (!editTarget.value || !editValid.value || !editDirty.value) return
   editLoading.value = true
-  editError.value = ''
   try {
     const targetName = editTarget.value.name
     await api(`/tasks/${editTarget.value.id}`, {
@@ -196,10 +193,10 @@ async function saveEdit() {
     })
     editOpen.value = false
     editOriginal.value = null
-    notice.value = `${targetName} 的调度配置已保存`
+    showNotification('success', `${targetName} 的调度配置已保存`)
     await loadTasks()
   } catch (cause) {
-    editError.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '更新任务失败'
+    showNotification('error', cause instanceof ApiError || cause instanceof Error ? cause.message : '更新任务失败')
   } finally {
     editLoading.value = false
   }
@@ -217,7 +214,7 @@ async function confirmRun() {
     const targetName = runTarget.value.name
     const result = await api<{ executionId: string }>(`/tasks/${runTarget.value.id}/run`, { method: 'POST' })
     runTarget.value = null
-    notice.value = `${targetName} 已执行，记录 ${result.executionId.slice(0, 8)}`
+    showNotification('success', `${targetName} 已执行，记录 ${result.executionId.slice(0, 8)}`)
     await loadTasks()
     await openExecutionDetail(result.executionId)
   } catch (cause) {
@@ -266,8 +263,6 @@ onMounted(loadTasks)
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadTasks">刷新</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
 
   <div v-if="!error" class="task-summary" aria-label="计划任务状态摘要">
     <span><b>{{ tasks.length }}</b>任务总数</span>
@@ -331,7 +326,7 @@ onMounted(loadTasks)
         />
       </div>
     </div>
-    <v-alert v-if="executionError" type="error" variant="tonal" class="mx-5 mb-3">{{ executionError }} <v-btn size="small" variant="text" @click="loadExecutions">重试</v-btn></v-alert>
+    <v-btn v-if="executionError" size="small" variant="text" @click="loadExecutions">重试</v-btn>
     <v-table>
       <thead><tr><th>任务</th><th>状态</th><th>处理结果</th><th>开始时间</th><th>耗时</th><th></th></tr></thead>
       <tbody>
@@ -358,7 +353,6 @@ onMounted(loadTasks)
     <v-card>
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-cog-outline</v-icon> 编辑任务 · {{ editTarget?.name }}</v-card-title>
       <v-card-text>
-        <v-alert v-if="editError" type="error" variant="tonal" density="compact" class="mb-4">{{ editError }}</v-alert>
         <v-switch v-model="editForm.enabled" label="启用自动调度" color="primary" :disabled="editLoading" />
         <v-text-field v-model.number="editForm.intervalMinutes" label="执行间隔（分钟）" type="number" min="1" max="525600" hint="允许 1 分钟至 1 年" persistent-hint :disabled="editLoading" />
         <v-text-field v-model.number="editForm.timeoutSeconds" label="单次超时（秒）" type="number" min="10" max="86400" hint="允许 10 秒至 24 小时" persistent-hint :disabled="editLoading" />

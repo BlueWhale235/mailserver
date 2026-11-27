@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiError, api, jsonBody } from '../../lib/api'
 import PageHeader from '../../components/PageHeader.vue'
@@ -55,13 +56,11 @@ const search = ref<string | null>('')
 const statusFilter = ref<'Any' | 'Active' | 'Expired' | 'Revoked'>('Any')
 let loadVersion = 0
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 
 const createOpen = ref(false)
 const createLoading = ref(false)
 const createResourcesLoading = ref(false)
-const createError = ref('')
 const createForm = ref({ name: '', expiresAt: null as string | null })
 const grantCatalog = ref<PermissionCatalogGroup[]>([])
 const grantSelection = ref<GrantInput[]>([{ permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' }])
@@ -70,7 +69,7 @@ const createBaseline = ref('')
 const secretOpen = ref(false)
 const secretValue = ref('')
 const secretSource = ref('新建')
-const copyState = ref<'idle' | 'success' | 'error'>('idle')
+const copyState = ref<'idle' | 'success'>('idle')
 const secretAcknowledged = ref(false)
 
 const editGrantsOpen = ref(false)
@@ -78,7 +77,6 @@ const editTarget = ref<ApiKey | null>(null)
 const editGrants = ref<GrantInput[]>([])
 const editGrantsLoading = ref(false)
 const editGrantsSaving = ref(false)
-const editGrantsError = ref('')
 const editGrantsBaseline = ref('')
 
 const rotateTarget = ref<ApiKey | null>(null)
@@ -141,7 +139,6 @@ async function loadPermissionResources() {
 
 async function openCreate() {
   createOpen.value = true
-  createError.value = ''
   createForm.value = { name: '', expiresAt: null }
   grantSelection.value = [{ permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' }]
   createBaseline.value = createSnapshot.value
@@ -149,7 +146,7 @@ async function openCreate() {
   try {
     await loadPermissionResources()
   } catch (cause) {
-    createError.value = cause instanceof Error ? cause.message : '权限目录加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '权限目录加载失败')
   } finally {
     createResourcesLoading.value = false
   }
@@ -158,7 +155,6 @@ async function openCreate() {
 async function createKey() {
   if (!createValid.value) return
   createLoading.value = true
-  createError.value = ''
   try {
     const created = await api<{ apiKey: string }>('/api-keys', {
       method: 'POST',
@@ -173,7 +169,7 @@ async function createKey() {
     showSecret(created.apiKey, 'API Key 已创建')
     await loadKeys()
   } catch (cause) {
-    createError.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '创建 API Key 失败'
+    showNotification('error', cause instanceof ApiError || cause instanceof Error ? cause.message : '创建 API Key 失败')
   } finally {
     createLoading.value = false
   }
@@ -207,7 +203,6 @@ async function openEditGrants(key: ApiKey) {
   editGrantsOpen.value = true
   editGrantsLoading.value = true
   editGrantsSaving.value = false
-  editGrantsError.value = ''
   editGrants.value = []
   editGrantsBaseline.value = ''
   try {
@@ -218,7 +213,7 @@ async function openEditGrants(key: ApiKey) {
     editGrants.value = current.map(grant => ({ ...grant }))
     editGrantsBaseline.value = editGrantsSnapshot.value
   } catch (cause) {
-    editGrantsError.value = cause instanceof Error ? cause.message : '授权信息加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '授权信息加载失败')
   } finally {
     editGrantsLoading.value = false
   }
@@ -227,7 +222,6 @@ async function openEditGrants(key: ApiKey) {
 async function saveEditGrants() {
   if (!editTarget.value || !editGrants.value.length || !editGrantsDirty.value) return
   editGrantsSaving.value = true
-  editGrantsError.value = ''
   try {
     await api(`/api-keys/${editTarget.value.id}/grants`, {
       method: 'PUT',
@@ -235,9 +229,9 @@ async function saveEditGrants() {
     })
     editGrantsOpen.value = false
     editGrantsBaseline.value = editGrantsSnapshot.value
-    notice.value = `API Key ${editTarget.value.name} 的授权已更新`
+    showNotification('success', `API Key ${editTarget.value.name} 的授权已更新`)
   } catch (cause) {
-    editGrantsError.value = cause instanceof Error ? cause.message : '保存授权失败'
+    showNotification('error', cause instanceof Error ? cause.message : '保存授权失败')
   } finally {
     editGrantsSaving.value = false
   }
@@ -257,7 +251,7 @@ async function confirmDelete() {
     await api(`/api-keys/${deleteTarget.value.id}`, { method: 'DELETE' })
     deleteTarget.value = null
     deleteConfirmation.value = ''
-    notice.value = `API Key ${deletedName} 已删除`
+    showNotification('success', `API Key ${deletedName} 已删除`)
     await loadKeys()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '删除 API Key 失败'
@@ -318,8 +312,9 @@ async function copySecret() {
     if (!globalThis.navigator.clipboard) throw new Error('clipboard unavailable')
     await globalThis.navigator.clipboard.writeText(secretValue.value)
     copyState.value = 'success'
+    showNotification('success', '密钥已写入剪贴板。')
   } catch {
-    copyState.value = 'error'
+    showNotification('warning', '无法访问剪贴板，请手动复制上方密钥。')
   }
 }
 
@@ -344,8 +339,6 @@ onBeforeUnmount(() => {
     <v-btn v-if="can('api-key.manage')" color="primary" prepend-icon="mdi-plus" @click="openCreate">新建 API Key</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
 
   <v-card flat class="panel table-panel">
     <div class="table-toolbar">
@@ -411,7 +404,6 @@ onBeforeUnmount(() => {
     <v-card class="grant-dialog-card">
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-key-plus</v-icon> 新建 API Key</v-card-title>
       <v-card-text class="grant-dialog-body">
-        <v-alert v-if="createError" type="error" variant="tonal" density="compact" class="mb-3">{{ createError }}</v-alert>
         <div class="form-grid">
           <v-text-field v-model="createForm.name" label="名称" placeholder="例如 metrics-exporter" autofocus />
           <v-text-field v-model="createForm.expiresAt" label="过期时间（可选）" type="datetime-local" />
@@ -433,8 +425,6 @@ onBeforeUnmount(() => {
         <v-textarea :model-value="secretValue" label="完整密钥" aria-label="生成的 API Key" readonly rows="3" spellcheck="false" />
         <div class="copy-row">
           <v-btn variant="outlined" :prepend-icon="copyState === 'success' ? 'mdi-check' : 'mdi-content-copy'" @click="copySecret">{{ copyState === 'success' ? '已复制' : '复制密钥' }}</v-btn>
-          <span v-if="copyState === 'success'" class="copy-success">密钥已写入剪贴板</span>
-          <span v-else-if="copyState === 'error'" class="copy-error">无法访问剪贴板，请手动复制上方密钥</span>
         </div>
         <v-checkbox v-model="secretAcknowledged" label="我已将完整密钥保存到安全位置" hide-details class="mt-3" />
       </v-card-text>
@@ -446,7 +436,6 @@ onBeforeUnmount(() => {
     <v-card class="grant-dialog-card">
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权 · {{ editTarget?.name }}</v-card-title>
       <v-card-text class="grant-dialog-body">
-        <v-alert v-if="editGrantsError" type="error" variant="tonal" density="compact" class="mb-3">{{ editGrantsError }}</v-alert>
         <v-progress-linear v-if="editGrantsLoading" indeterminate color="primary" />
           <PermissionGrantEditor v-else v-model="editGrants" :catalog="grantCatalog" :disabled="editGrantsSaving" />
       </v-card-text>
@@ -497,8 +486,6 @@ onBeforeUnmount(() => {
 .grant-dialog-card { max-height: min(880px, 92vh); }
 .grant-dialog-body { overflow-y: auto; }
 .copy-row { display: flex; align-items: center; gap: 12px; min-height: 40px; }
-.copy-success { color: #087a55; font-size: 13px; }
-.copy-error { color: #b42318; font-size: 13px; }
 .confirmation-copy { margin: 0 0 14px; color: var(--text-secondary); font-size: 14px; }
 @media (max-width: 720px) {
   .key-filters { grid-template-columns: 1fr; }

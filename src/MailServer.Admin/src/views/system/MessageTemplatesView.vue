@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import PageHeader from '../../components/PageHeader.vue'
@@ -31,14 +32,12 @@ const baseline = ref('')
 const ready = ref(false)
 const loading = ref(false)
 const saving = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 const activeTemplate = ref<TemplateKind>('permanent')
 const resetConfirmOpen = ref(false)
 const defaultsConfirmOpen = ref(false)
 const leaveConfirmOpen = ref(false)
 const previewBusy = ref(false)
-const previewError = ref('')
 const serverPreview = ref<{ key: string; renderedSubject: string; renderedHtml: string } | null>(null)
 let resolvePendingLeave: ((allow: boolean) => void) | null = null
 let previewVersion = 0
@@ -137,7 +136,6 @@ function reset() {
   if (!baseline.value) return
   settings.value = JSON.parse(baseline.value) as TemplateSettings
   error.value = ''
-  notice.value = ''
   resetConfirmOpen.value = false
   serverPreview.value = null
 }
@@ -149,7 +147,7 @@ async function restoreDefaults() {
   try {
     settings.value = await api<TemplateSettings>('/settings/message-templates/defaults')
     serverPreview.value = null
-    notice.value = '已载入系统默认模板，检查后点击“保存模板”才会生效。'
+    showNotification('success', '已载入系统默认模板，检查后点击“保存模板”才会生效。')
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加载系统默认模板失败'
   }
@@ -160,7 +158,6 @@ async function verifyPreview() {
   const key = previewKey.value
   const version = ++previewVersion
   previewBusy.value = true
-  previewError.value = ''
   try {
     const result = await api<{ renderedSubject: string; renderedHtml: string }>('/settings/message-templates/preview', {
       method: 'POST', body: jsonBody({ subject: currentSubject.value, body: currentBody.value, templateKind: activeTemplate.value }),
@@ -168,7 +165,7 @@ async function verifyPreview() {
     if (version === previewVersion && key === previewKey.value) serverPreview.value = { key, ...result }
   } catch (cause) {
     if (version === previewVersion && key === previewKey.value)
-      previewError.value = cause instanceof Error ? cause.message : '服务端预览失败'
+      showNotification('error', cause instanceof Error ? cause.message : '服务端预览失败')
   } finally {
     if (version === previewVersion) previewBusy.value = false
   }
@@ -182,7 +179,6 @@ async function save() {
   if (!dirty.value || !valid.value || saving.value || riskyMarkup.value) return
   saving.value = true
   error.value = ''
-  notice.value = ''
   try {
     const saved = await api<TemplateSettings>('/settings/message-templates', {
       method: 'PUT',
@@ -190,7 +186,7 @@ async function save() {
     })
     settings.value = saved
     baseline.value = JSON.stringify(saved)
-    notice.value = '退信消息模板已保存'
+    showNotification('success', '退信消息模板已保存')
   } catch (cause) {
     error.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '消息模板保存失败'
   } finally {
@@ -221,7 +217,7 @@ onBeforeRouteLeave(() => {
   leaveConfirmOpen.value = true
   return new Promise<boolean>(resolve => { resolvePendingLeave = resolve })
 })
-watch(previewKey, () => { previewError.value = '' })
+watch(previewKey, () => { })
 onMounted(() => {
   globalThis.addEventListener('beforeunload', protectPageExit)
   void load()
@@ -247,8 +243,7 @@ onBeforeUnmount(() => {
     <v-btn v-if="can('settings.manage')" color="primary" prepend-icon="mdi-content-save-outline" :loading="saving" :disabled="!dirty || !valid || riskyMarkup" @click="save">保存模板</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}<v-btn v-if="!ready" variant="text" @click="load">重试</v-btn></v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
+  <v-btn v-if="error && !ready" variant="text" @click="load">重试</v-btn>
   <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
 
   <template v-if="ready">
@@ -294,7 +289,6 @@ onBeforeUnmount(() => {
 
       <v-card flat class="panel preview-panel">
         <div class="panel-heading"><div><h2>模板预览</h2><p>{{ previewVerified ? '已按真实退信渲染链路通过服务端验证。' : '编辑器示意；点击服务端预览核对实际退信渲染。' }}</p></div><v-btn variant="tonal" size="small" prepend-icon="mdi-server-network" :loading="previewBusy" :disabled="saving || !valid" @click="verifyPreview">服务端预览</v-btn></div>
-        <v-alert v-if="previewError" type="error" variant="tonal" density="compact" class="mx-5 mt-4">{{ previewError }}</v-alert>
         <div class="mail-preview">
           <div class="mail-header">
             <dl><div><dt>发件人</dt><dd>{{ settings.senderDisplayName || '—' }}</dd></div><div><dt>收件人</dt><dd>original-sender@northwind.cn</dd></div><div><dt>主题</dt><dd>{{ previewSubject || '—' }}</dd></div></dl>

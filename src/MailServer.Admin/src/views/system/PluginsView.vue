@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import PageHeader from '../../components/PageHeader.vue'
@@ -51,15 +52,13 @@ const { can } = usePermission()
 const plugins = ref<Plugin[]>([])
 const loading = ref(false)
 const ordering = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 
 const configOpen = ref(false)
 const configTarget = ref<Plugin | null>(null)
 const configuration = ref<Configuration | null>(null)
 const configLoading = ref(false)
 const configSaving = ref(false)
-const configError = ref('')
 const enabled = ref(false)
 const values = ref<Record<string, SettingValue>>({})
 const clearedSecrets = ref<string[]>([])
@@ -108,7 +107,6 @@ async function openConfiguration(plugin: Plugin) {
   configOpen.value = true
   configTarget.value = plugin
   configuration.value = null
-  configError.value = ''
   configLoading.value = true
   clearedSecrets.value = []
   try {
@@ -118,7 +116,7 @@ async function openConfiguration(plugin: Plugin) {
     values.value = Object.fromEntries(result.values.map(setting => [setting.key, setting.value ?? '']))
     baseline.value = currentSnapshot()
   } catch (cause) {
-    configError.value = cause instanceof Error ? cause.message : '插件配置加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '插件配置加载失败')
   } finally {
     configLoading.value = false
   }
@@ -141,7 +139,6 @@ function closeConfiguration() {
   values.value = {}
   clearedSecrets.value = []
   baseline.value = ''
-  configError.value = ''
 }
 
 function updateValue(field: Definition, value: SettingValue) {
@@ -180,7 +177,6 @@ function validationMessage(field: Definition) {
 async function saveConfiguration() {
   if (!configuration.value || !configDirty.value || !configValid.value) return
   configSaving.value = true
-  configError.value = ''
   try {
     const payload: Record<string, SettingValue> = {}
     for (const field of configuration.value.definitions) {
@@ -194,10 +190,10 @@ async function saveConfiguration() {
       body: jsonBody({ enabled: enabled.value, values: payload, clearedSecrets: clearedSecrets.value }),
     })
     closeConfiguration()
-    notice.value = `${pluginName} 的配置已保存`
+    showNotification('success', `${pluginName} 的配置已保存`)
     await load()
   } catch (cause) {
-    configError.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '插件配置保存失败'
+    showNotification('error', cause instanceof ApiError || cause instanceof Error ? cause.message : '插件配置保存失败')
   } finally {
     configSaving.value = false
   }
@@ -216,7 +212,7 @@ async function move(index: number, offset: number) {
       method: 'PUT',
       body: jsonBody({ pluginIds: ordered.map(plugin => plugin.id) }),
     })
-    notice.value = `${item.displayName} 已${offset < 0 ? '上移' : '下移'}，执行顺序已保存`
+    showNotification('success', `${item.displayName} 已${offset < 0 ? '上移' : '下移'}，执行顺序已保存`)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '插件顺序保存失败'
   } finally {
@@ -245,8 +241,6 @@ onMounted(load)
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">刷新</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
   <v-alert v-if="failedCount" type="warning" variant="tonal" class="mb-4">
     {{ failedCount }} 个插件未能正常加载。请查看错误并先停用有问题的插件，再检查程序集与签名。
   </v-alert>
@@ -297,7 +291,6 @@ onMounted(load)
       </v-card-title>
       <v-card-text>
         <v-progress-linear v-if="configLoading" indeterminate color="primary" />
-        <v-alert v-if="configError" type="error" variant="tonal" class="mb-4">{{ configError }}</v-alert>
         <template v-if="configuration">
           <div class="config-lead">
             <div><h2>{{ configuration.plugin.displayName }}</h2><p><code>{{ configuration.plugin.id }}</code> · v{{ configuration.plugin.version }}</p></div>

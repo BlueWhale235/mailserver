@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import PageHeader from '../../components/PageHeader.vue'
@@ -74,7 +75,6 @@ const relay = ref<RelaySettings>({ host: '', port: 18443, pairingHost: '', pairi
   maxInboundConnections: 32, maxConnectionsPerIp: 4, idleTimeoutSeconds: 120 })
 const relayInvitation = ref<RelayInvitation | null>(null)
 const relayStatus = ref<RelayStatus | null>(null)
-const relayActionError = ref('')
 const relayBusy = ref(false)
 const mailboxes = ref<MailboxSettings>({ defaultFolders: [...systemFolders] })
 const certificates = ref<CertificateSettings>({ defaultMailHostName: null, allowSingleCertificateFallback: false, availableMailHostNames: [], effectiveDefaultMailHostName: null })
@@ -82,7 +82,6 @@ const resources = ref<ResourceSettings>({ profileId: null, profiles: [], values:
 const accountLoginCache = ref<AccountLoginCacheSettings>({ ttlSeconds: 30, supported: false })
 const resourceStatus = ref<ResourceStatus>({ totalCacheBudgetBytes: 0, totalEstimatedCacheBytes: 0,
   profileId: null, values: null, processes: [] })
-const statusError = ref('')
 const selectedProfile = computed(() => resources.value.profiles.find(x => x.id === resources.value.profileId))
 const resourceCustom = computed(() => Boolean(selectedProfile.value && resources.value.values
   && JSON.stringify(resources.value.values) !== JSON.stringify(profileValues(selectedProfile.value))))
@@ -90,17 +89,16 @@ const onlineCacheBytes = computed(() => resourceStatus.value.processes
   .filter(x => x.state !== 'unreported').reduce((sum, x) => sum + x.estimatedCacheBytes, 0))
 let statusTimer: ReturnType<typeof globalThis.setInterval> | undefined
 let statusLoading = false
+let statusUnavailable = false
 const baselines = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', cache: '' })
 const loaded = ref<Record<SectionKey, boolean>>({ delivery: false, smtp: false, relay: false, mailboxes: false, certificates: false, resources: false, cache: false })
 const sectionErrors = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', cache: '' })
 const loading = ref(false)
 const savingSection = ref<SectionKey | null>(null)
-const notice = ref('')
 const newFolder = ref('')
 const folderError = ref('')
 const reloadConfirmOpen = ref(false)
 const leaveConfirmOpen = ref(false)
-const navigationWarning = ref('')
 let resolvePendingLeave: ((allow: boolean) => void) | null = null
 
 const snapshots = computed<Record<SectionKey, string>>(() => ({
@@ -257,7 +255,6 @@ async function refreshRelayStatus() {
 
 async function relayAction(action: 'invitation' | 'cancel' | 'unpair') {
   relayBusy.value = true
-  relayActionError.value = ''
   try {
     if (action === 'invitation') {
       relayInvitation.value = await api<RelayInvitation>('/settings/relay/invitation', { method: 'POST' })
@@ -266,25 +263,24 @@ async function relayAction(action: 'invitation' | 'cancel' | 'unpair') {
       else {
         const result = await api<{ settings: RelaySettings; nodeRevoked: boolean }>('/settings/relay/pairing', { method: 'DELETE' })
         acceptRelay(result.settings)
-        if (!result.nodeRevoked) relayActionError.value = '主服务器已解除配对。中继当前不可达，请在中继服务器执行 mailserver relay reset 清除旧绑定。'
+        if (!result.nodeRevoked) showNotification('error', '主服务器已解除配对。中继当前不可达，请在中继服务器执行 mailserver relay reset 清除旧绑定。')
       }
       relayInvitation.value = null
     }
     await refreshRelayStatus()
   } catch (cause) {
-    relayActionError.value = cause instanceof Error ? cause.message : '中继操作失败'
+    showNotification('error', cause instanceof Error ? cause.message : '中继操作失败')
   } finally { relayBusy.value = false }
 }
 
 async function testRelayConnection() {
   relayBusy.value = true
-  relayActionError.value = ''
   try {
     await api('/settings/relay/test', { method: 'POST' })
-    notice.value = '中继身份验证与加密连接成功'
+    showNotification('success', '中继身份验证与加密连接成功')
     await refreshRelayStatus()
   } catch (cause) {
-    relayActionError.value = cause instanceof Error ? cause.message : '连接测试失败'
+    showNotification('error', cause instanceof Error ? cause.message : '连接测试失败')
   } finally { relayBusy.value = false }
 }
 
@@ -317,9 +313,10 @@ async function refreshResourceStatus() {
   statusLoading = true
   try {
     resourceStatus.value = await api<ResourceStatus>('/settings/resources/status')
-    statusError.value = ''
+    statusUnavailable = false
   } catch {
-    statusError.value = '暂时无法获取服务状态，显示的是上次收到的信息。'
+    if (!statusUnavailable) showNotification('warning', '暂时无法获取服务状态，显示的是上次收到的信息。')
+    statusUnavailable = true
   } finally { statusLoading = false }
 }
 
@@ -344,13 +341,14 @@ async function loadSection(section: SectionKey) {
     }
   } catch (cause) {
     loaded.value[section] = false
-    sectionErrors.value[section] = cause instanceof Error ? cause.message : `${sections.find(item => item.key === section)?.title}加载失败`
+    const message = cause instanceof Error ? cause.message : `${sections.find(item => item.key === section)?.title}加载失败`
+    sectionErrors.value[section] = message
+    showNotification('error', message)
   }
 }
 
 async function loadAll() {
   loading.value = true
-  notice.value = ''
   try {
     await Promise.all(sections.map(section => loadSection(section.key)))
   } finally {
@@ -383,7 +381,6 @@ function resetCurrent() {
     resources.value.values = saved.values
   }
   folderError.value = ''
-  notice.value = ''
 }
 
 async function saveCurrent() {
@@ -392,7 +389,6 @@ async function saveCurrent() {
   const sectionTitle = sections.find(item => item.key === section)?.title ?? '当前分区'
   savingSection.value = section
   sectionErrors.value[section] = ''
-  notice.value = ''
   try {
     if (section === 'delivery') {
       acceptDelivery(await api<DeliverySettings>('/settings/delivery', { method: 'PUT', body: jsonBody(delivery.value) }))
@@ -423,9 +419,11 @@ async function saveCurrent() {
     } else {
       return
     }
-    notice.value = `${sectionTitle}已保存`
+    showNotification('success', `${sectionTitle}已保存`)
   } catch (cause) {
-    sectionErrors.value[section] = cause instanceof ApiError || cause instanceof Error ? cause.message : `${sectionTitle}保存失败`
+    const message = cause instanceof ApiError || cause instanceof Error ? cause.message : `${sectionTitle}保存失败`
+    sectionErrors.value[section] = message
+    showNotification('error', message)
   } finally {
     savingSection.value = null
   }
@@ -454,7 +452,6 @@ function removeFolder(folder: string) {
 function switchSection(section: SectionKey) {
   if (savingSection.value) return
   activeSection.value = section
-  notice.value = ''
   folderError.value = ''
 }
 
@@ -473,7 +470,7 @@ function finishLeaveConfirmation(allow: boolean) {
 
 onBeforeRouteLeave(() => {
   if (savingSection.value) {
-    navigationWarning.value = `${sections.find(item => item.key === savingSection.value)?.title ?? '当前分区'}正在保存，请等待保存完成后再离开。`
+    showNotification('warning', `${sections.find(item => item.key === savingSection.value)?.title ?? '当前分区'}正在保存，请等待保存完成后再离开。`)
     return false
   }
   if (!dirtyCount.value) return true
@@ -509,8 +506,6 @@ onBeforeUnmount(() => {
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" :disabled="Boolean(savingSection)" @click="requestReload">重新加载</v-btn>
   </PageHeader>
 
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
-  <v-alert v-if="navigationWarning" type="warning" variant="tonal" closable class="mb-4" @click:close="navigationWarning = ''">{{ navigationWarning }}</v-alert>
 
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="全局设置分区">
@@ -534,7 +529,6 @@ onBeforeUnmount(() => {
 
       <v-progress-linear v-if="loading && !currentLoaded" indeterminate color="primary" />
       <div v-if="currentError" class="section-error">
-        <v-alert type="error" variant="tonal">{{ currentError }}</v-alert>
         <v-btn class="mt-4" variant="outlined" prepend-icon="mdi-refresh" @click="loadSection(activeSection)">重试当前分区</v-btn>
       </div>
 
@@ -575,7 +569,6 @@ onBeforeUnmount(() => {
             <v-text-field v-model.number="relay.idleTimeoutSeconds" label="无数据活动超时" type="number" min="1" max="3600" suffix="秒" :disabled="!can('settings.manage')" />
           </div>
           <p>收信容量由主服务器下发；中继连接后自动应用，修改后约 3 秒内更新。降低上限不会中断已有会话，直到连接数降至新上限前不再接收新连接。</p>
-          <v-alert v-if="relayActionError" type="error" variant="tonal">{{ relayActionError }}</v-alert>
           <p>状态：{{ relay.paired ? '已配对' : relay.pairingPending ? '等待配对' : '未配对' }} · {{ relayStatus?.connected ? '隧道已连接' : '隧道未连接' }} · 活动连接 {{ relayStatus?.activeStreams ?? 0 }}</p>
           <p v-if="relay.receiveEnabled">容量下发：{{ relayStatus?.appliedInboundLimits
             && relayStatus.appliedInboundLimits.maxInboundConnections === relay.maxInboundConnections
@@ -673,7 +666,6 @@ onBeforeUnmount(() => {
           </div>
           <p class="resource-help">档位不是整机内存上限或吞吐承诺。配置文件中更低的连接限制仍然有效；512 MB 档优先用于 SQLite 单进程部署。标准拆分部署按角色分配上面的预算，多副本分别计算。</p>
           <div class="resource-status-heading"><h3>服务应用情况</h3><span>在线实例缓存估算 {{ formatBytes(onlineCacheBytes) }} / {{ formatBytes(resourceStatus.totalCacheBudgetBytes) }}</span></div>
-          <v-alert v-if="statusError" type="warning" variant="tonal" density="compact">{{ statusError }}</v-alert>
           <div class="cache-processes">
             <details v-for="process in resourceStatus.processes" :key="process.processId" class="resource-process-detail">
               <summary><b>{{ process.instanceName }}</b><span>{{ process.roles.join(' · ') }}</span><StatusPill :label="resourceState(process).label" :tone="resourceState(process).tone" /></summary>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { ApiError, api, apiDownload, jsonBody } from '../../lib/api'
 import PageHeader from '../../components/PageHeader.vue'
@@ -59,9 +60,7 @@ const totalCount = ref(0)
 const page = ref(1)
 const pageSize = 20
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
-const filterError = ref('')
+const error = useNotificationMessage('error')
 const search = ref<string | null>('')
 const category = ref<'' | AuditCategory>('')
 const status = ref<'' | AuditStatus>('')
@@ -73,9 +72,8 @@ const exportLoading = ref(false)
 
 const detailOpen = ref(false)
 const detailLoading = ref(false)
-const detailError = ref('')
+const detailError = useNotificationMessage('error')
 const detail = ref<AuditDetail | null>(null)
-const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
 
 const categoryItems = [
   { title: '全部类别', value: '' },
@@ -143,14 +141,13 @@ async function loadAudit() {
 }
 
 function applyFilters() {
-  filterError.value = ''
   const next = draftFilters()
   if (!dateIsValid(next.from) || !dateIsValid(next.to)) {
-    filterError.value = '请输入有效的时间范围。'
+    showNotification('warning', '请输入有效的时间范围。')
     return
   }
   if (next.from && next.to && new Date(next.from) > new Date(next.to)) {
-    filterError.value = '开始时间不能晚于结束时间。'
+    showNotification('warning', '开始时间不能晚于结束时间。')
     return
   }
   appliedFilters.value = next
@@ -167,7 +164,6 @@ function resetFilters() {
   from.value = empty.from
   to.value = empty.to
   appliedFilters.value = empty
-  filterError.value = ''
   selectedIds.value = []
   page.value = 1
   void loadAudit()
@@ -200,7 +196,7 @@ async function exportSelected() {
     anchor.download = result.fileName
     anchor.click()
     globalThis.URL.revokeObjectURL(href)
-    notice.value = `已导出当前页选中的 ${selectedIds.value.length} 条审计记录：${result.fileName}`
+    showNotification('success', `已导出当前页选中的 ${selectedIds.value.length} 条审计记录：${result.fileName}`)
   } catch (cause) {
     error.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '审计日志导出失败'
   } finally {
@@ -213,7 +209,6 @@ async function openDetail(row: AuditListItem) {
   detailLoading.value = true
   detailError.value = ''
   detail.value = null
-  copyState.value = 'idle'
   try {
     detail.value = await api<AuditDetail>(`/audit/${row.id}`)
   } catch (cause) {
@@ -227,9 +222,9 @@ async function copyRawJson() {
   if (!detail.value?.rawJson) return
   try {
     await globalThis.navigator.clipboard.writeText(detail.value.rawJson)
-    copyState.value = 'copied'
+    showNotification('success', 'JSON 已复制到剪贴板。')
   } catch {
-    copyState.value = 'failed'
+    showNotification('warning', '浏览器未允许访问剪贴板，请手动选择复制。')
   }
 }
 
@@ -285,8 +280,6 @@ onMounted(loadAudit)
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAudit">刷新</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
 
   <v-card flat class="panel filter-panel mb-4">
     <div class="filter-title">
@@ -304,7 +297,6 @@ onMounted(loadAudit)
         <v-btn color="primary" prepend-icon="mdi-filter-outline" :disabled="!filtersChanged" @click="applyFilters">应用筛选</v-btn>
       </div>
     </div>
-    <v-alert v-if="filterError" type="warning" variant="tonal" density="compact" class="mt-3">{{ filterError }}</v-alert>
   </v-card>
 
   <v-card flat class="panel table-panel">
@@ -357,7 +349,7 @@ onMounted(loadAudit)
       </v-card-title>
       <v-card-text>
         <v-progress-linear v-if="detailLoading" indeterminate color="primary" />
-        <v-alert v-else-if="detailError" type="error" variant="tonal">{{ detailError }}</v-alert>
+        <template v-else-if="detailError" />
         <template v-else-if="detail">
           <div class="detail-lead">
             <div><span>{{ detail.number }}</span><h2>{{ detail.content }}</h2></div>
@@ -397,8 +389,6 @@ onMounted(loadAudit)
                   <span>敏感字段在服务端写入审计记录前已隐藏。</span>
                   <v-btn size="small" variant="text" prepend-icon="mdi-content-copy" @click="copyRawJson">复制 JSON</v-btn>
                 </div>
-                <v-alert v-if="copyState === 'copied'" type="success" density="compact" variant="tonal" class="mb-3">JSON 已复制到剪贴板。</v-alert>
-                <v-alert v-if="copyState === 'failed'" type="warning" density="compact" variant="tonal" class="mb-3">浏览器未允许访问剪贴板，请手动选择复制。</v-alert>
                 <pre>{{ detail.rawJson }}</pre>
               </v-expansion-panel-text>
             </v-expansion-panel>

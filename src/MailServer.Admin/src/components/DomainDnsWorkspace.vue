@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import StatusPill from './StatusPill.vue'
@@ -78,8 +79,6 @@ const currentSection = computed(() => sections.find(section => section.key === a
 const loading = ref(false)
 const saving = ref(false)
 const generatingDkim = ref(false)
-const error = ref('')
-const notice = ref('')
 const settings = ref<DomainDnsSettingsModel | null>(null)
 const records = ref<DomainDnsConfiguration['records']>([])
 const loadedSignature = ref('')
@@ -133,7 +132,6 @@ const canSave = computed(() => props.canManage && !saving.value && !loading.valu
 
 async function load() {
   loading.value = true
-  error.value = ''
   try {
     const config = await fetchDomainDns(props.domainId)
     settings.value = { ...config.settings }
@@ -141,7 +139,7 @@ async function load() {
     loadedSignature.value = JSON.stringify(settings.value)
     dkimSelectorInput.value = props.dkimSelector || `s${new Date().toISOString().slice(0, 7).replace('-', '')}`
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'DNS 配置加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : 'DNS 配置加载失败')
   } finally {
     loading.value = false
   }
@@ -154,23 +152,21 @@ function applyDirectMxPreset() {
   value.spfIncludeA = false
   value.spfIncludes = ''
   value.spfAllPolicy = '-all'
-  notice.value = '已应用 Direct MX 预设：仅允许本域 MX 主机发信。'
+  showNotification('success', '已应用 Direct MX 预设：仅允许本域 MX 主机发信。')
 }
 
 async function save() {
   if (!canSave.value || !settings.value) return
   saving.value = true
-  error.value = ''
-  notice.value = ''
   try {
     const config = await saveDomainDns(props.domainId, prepareDomainDnsSettings(settings.value))
     settings.value = { ...config.settings }
     records.value = config.records
     loadedSignature.value = JSON.stringify(settings.value)
-    notice.value = 'DNS 安全策略已保存，下方记录已重新生成。'
+    showNotification('success', 'DNS 安全策略已保存，下方记录已重新生成。')
     emit('saved', config)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'DNS 配置保存失败'
+    showNotification('error', cause instanceof Error ? cause.message : 'DNS 配置保存失败')
   } finally {
     saving.value = false
   }
@@ -180,20 +176,18 @@ async function generateDkim() {
   const selector = dkimSelectorInput.value.trim().toLowerCase()
   if (!props.canManage || generatingDkim.value) return
   if (!/^[a-z0-9-]{1,63}$/.test(selector)) {
-    error.value = 'DKIM selector 只能包含字母、数字和连字符，长度 1-63。'
+    showNotification('error', 'DKIM selector 只能包含字母、数字和连字符，长度 1-63。')
     return
   }
   generatingDkim.value = true
-  error.value = ''
-  notice.value = ''
   try {
     const result = await generateDomainDkim(props.domainId, selector)
     lastGeneratedKey.value = result.publicKey
     dkimSelectorInput.value = selector
-    notice.value = `DKIM 密钥已生成，请发布 selector「${selector}」对应的 TXT 记录。`
+    showNotification('success', `DKIM 密钥已生成，请发布 selector「${selector}」对应的 TXT 记录。`)
     emit('dkimGenerated', { selector, publicKey: result.publicKey })
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'DKIM 密钥生成失败'
+    showNotification('error', cause instanceof Error ? cause.message : 'DKIM 密钥生成失败')
   } finally {
     generatingDkim.value = false
   }
@@ -206,7 +200,7 @@ async function copyRecord(record: { name: string; type: string; value: string })
     copiedName.value = record.name
     globalThis.setTimeout(() => { if (copiedName.value === record.name) copiedName.value = '' }, 2000)
   } catch {
-    error.value = '浏览器未授予剪贴板权限，请手动复制记录值。'
+    showNotification('error', '浏览器未授予剪贴板权限，请手动复制记录值。')
   }
 }
 
@@ -217,7 +211,7 @@ async function copyAll() {
     copiedName.value = '__all__'
     globalThis.setTimeout(() => { if (copiedName.value === '__all__') copiedName.value = '' }, 2000)
   } catch {
-    error.value = '浏览器未授予剪贴板权限，请手动复制记录值。'
+    showNotification('error', '浏览器未授予剪贴板权限，请手动复制记录值。')
   }
 }
 
@@ -231,9 +225,7 @@ onMounted(() => {
 
 <template>
   <section class="dns-settings">
-    <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
     <v-alert v-if="formError" type="warning" variant="tonal" class="mb-4">{{ formError }}</v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
     <v-alert v-if="!canManage" type="info" variant="tonal" class="mb-4">当前账号只有只读权限，可以查看策略与记录，但不能修改。</v-alert>
 
     <v-progress-linear v-if="loading && !settings" indeterminate color="primary" class="mb-4" />

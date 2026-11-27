@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, jsonBody } from '../lib/api'
 import PageHeader from '../components/PageHeader.vue'
@@ -34,14 +35,11 @@ const page = ref(1)
 const pageSize = 20
 const totalCount = ref(0)
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
 const batchLoading = ref(false)
 const deleteOpen = ref(false)
 const deleteConfirm = ref('')
 const deleteBusy = ref(false)
 const deleteTargets = ref<Domain[]>([])
-const dialogError = ref('')
 const { can } = usePermission()
 let searchTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 let requestVersion = 0
@@ -76,7 +74,6 @@ async function loadDomains() {
   const current = ++requestVersion
   const query = queryString()
   loading.value = true
-  error.value = ''
   try {
     const result = await api<PagedResult<Domain>>(`/domains/search?${query}`)
     if (unmounted || current !== requestVersion) return
@@ -92,7 +89,7 @@ async function loadDomains() {
     if (unmounted || current !== requestVersion) return
     rows.value = []
     totalCount.value = 0
-    error.value = cause instanceof Error ? cause.message : '域列表加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '域列表加载失败')
   } finally {
     if (!unmounted && current === requestVersion) loading.value = false
   }
@@ -119,19 +116,17 @@ async function runDnsChecks() {
   if (!selected.value.length || loading.value || batchLoading.value || deleteBusy.value) return
   const domainIds = [...selected.value]
   batchLoading.value = true
-  error.value = ''
-  notice.value = ''
   try {
     await api('/domains/batch/dns-check', {
       method: 'POST',
       body: jsonBody({ domainIds }),
     })
     if (unmounted) return
-    notice.value = `已完成 ${domainIds.length} 个域的 Direct MX 检查。`
+    showNotification('success', `已完成 ${domainIds.length} 个域的 Direct MX 检查。`)
     await loadDomains()
   } catch (cause) {
     if (unmounted) return
-    error.value = cause instanceof Error ? cause.message : '批量 DNS 检查失败'
+    showNotification('error', cause instanceof Error ? cause.message : '批量 DNS 检查失败')
   } finally {
     if (!unmounted) batchLoading.value = false
   }
@@ -141,7 +136,6 @@ function openDelete() {
   deleteTargets.value = rows.value.filter(item => selected.value.includes(item.id))
   if (!deleteTargets.value.length) return
   deleteConfirm.value = ''
-  dialogError.value = ''
   deleteOpen.value = true
 }
 
@@ -149,19 +143,17 @@ async function confirmDelete() {
   const domainIds = deleteTargets.value.map(item => item.id)
   if (!domainIds.length || activeDeleteTargets.value.length || deleteConfirm.value !== '删除所选域' || deleteBusy.value) return
   deleteBusy.value = true
-  dialogError.value = ''
-  notice.value = ''
   try {
     await api('/domains/batch/delete', { method: 'POST', body: jsonBody({ domainIds }) })
     if (unmounted) return
     deleteOpen.value = false
     selected.value = []
     deleteTargets.value = []
-    notice.value = `已删除 ${domainIds.length} 个邮件域，关联资源已进入清理流程。`
+    showNotification('success', `已删除 ${domainIds.length} 个邮件域，关联资源已进入清理流程。`)
     await loadDomains()
   } catch (cause) {
     if (unmounted) return
-    dialogError.value = cause instanceof Error ? cause.message : '批量删除失败'
+    showNotification('error', cause instanceof Error ? cause.message : '批量删除失败')
   } finally {
     if (!unmounted) deleteBusy.value = false
   }
@@ -199,8 +191,6 @@ onMounted(loadDomains)
     <v-btn v-if="can('domain.manage')" variant="outlined" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || loading || batchLoading || deleteBusy" @click="openDelete">删除所选</v-btn>
     <v-btn v-if="can('domain.manage')" color="primary" prepend-icon="mdi-plus" to="/domains/new">添加域</v-btn>
   </PageHeader>
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
   <v-card flat class="panel table-panel">
     <div class="table-toolbar">
       <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索域名或邮件主机" hide-details density="compact" clearable :disabled="batchLoading || deleteBusy" />
@@ -233,7 +223,6 @@ onMounted(loadDomains)
     <v-card title="批量删除邮件域">
       <v-card-text>
         <v-alert type="error" variant="tonal" class="mb-4">即将删除 {{ deleteTargets.length }} 个邮件域。对应邮箱、别名、规则与证书会进入清理流程，客户端将立即无法收发邮件。</v-alert>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{ dialogError }}</v-alert>
         <v-alert v-if="activeDeleteTargets.length" type="warning" variant="tonal" class="mb-4">所选域中有 {{ activeDeleteTargets.length }} 个仍在运行。请取消操作，进入对应域详情停用服务后再删除。</v-alert>
         <ul class="delete-targets mb-4"><li v-for="domain in deleteTargets.slice(0, 5)" :key="domain.id">{{ domain.name }}<span v-if="domain.isActive">（运行中，不能删除）</span></li><li v-if="deleteTargets.length > 5">以及其他 {{ deleteTargets.length - 5 }} 个域</li></ul>
         <template v-if="!activeDeleteTargets.length"><p class="mb-3">请输入「删除所选域」确认操作。</p><v-text-field v-model="deleteConfirm" label="确认文字" autocomplete="off" :readonly="deleteBusy" autofocus /></template>

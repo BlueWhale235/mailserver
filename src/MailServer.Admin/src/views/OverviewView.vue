@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../lib/api'
 import PageHeader from '../components/PageHeader.vue'
@@ -36,20 +37,18 @@ const traffic = ref<Traffic | null>(null)
 const trafficDays = ref<1 | 7>(1)
 const loading = ref(false)
 const trafficLoading = ref(false)
-const error = ref('')
-const trafficError = ref('')
+const trafficError = useNotificationMessage('error')
 let trafficRequest = 0
 const readinessAttention = computed(() =>
   (data.value?.directMxAttentionDomains ?? 0) + (data.value?.directMxUncheckedDomains ?? 0))
 
 async function loadOverview() {
   loading.value = true
-  error.value = ''
   try {
     data.value = await api<Dashboard>('/overview')
   } catch (cause) {
     data.value = null
-    error.value = cause instanceof Error ? cause.message : '系统概览加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '系统概览加载失败')
   } finally {
     loading.value = false
   }
@@ -99,10 +98,7 @@ onMounted(loadOverview)
     <v-btn color="primary" prepend-icon="mdi-stethoscope" to="/domains">检查邮件域</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" class="mb-4">
-    <b>无法读取服务器状态</b><span>{{ error }}</span>
-  </v-alert>
-  <v-alert v-else-if="data && readinessAttention" class="readiness-alert" color="warning" variant="tonal" icon="mdi-alert-outline">
+  <v-alert v-if="data && readinessAttention" class="readiness-alert" color="warning" variant="tonal" icon="mdi-alert-outline">
     <b>Direct MX 就绪性需要关注</b>
     <span>{{ data.directMxAttentionDomains }} 个域检查失败，{{ data.directMxUncheckedDomains }} 个域尚未完成检查。告警不会阻止外发。</span>
     <template #append><v-btn variant="text" to="/domains">查看域</v-btn></template>
@@ -133,7 +129,7 @@ onMounted(loadOverview)
       </div>
     </div>
     <v-progress-linear v-if="trafficLoading" indeterminate color="primary" />
-    <v-alert v-if="trafficError" type="error" variant="tonal" class="ma-4">{{ trafficError }} <v-btn variant="text" size="small" @click="loadTraffic">重试</v-btn></v-alert>
+    <v-btn v-if="trafficError" variant="text" size="small" @click="loadTraffic">重试</v-btn>
     <template v-else-if="traffic">
       <div class="traffic-summary">
         <span>成功投递 P95：{{ traffic.p95DeliveryMilliseconds == null ? '暂无数据' : `${traffic.p95DeliveryMilliseconds} 毫秒` }}</span>

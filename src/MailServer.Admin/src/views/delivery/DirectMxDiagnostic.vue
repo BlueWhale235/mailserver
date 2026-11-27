@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../../lib/notifications'
 import { computed, ref, watch } from 'vue'
 import { api } from '../../lib/api'
 import { isPreviewMode } from '../../lib/mockApi'
@@ -10,7 +11,6 @@ const preview = isPreviewMode()
 const domain = ref('gmail.com')
 const selector = ref('mail')
 const loading = ref(false)
-const error = ref('')
 const result = ref<DnsDiagnosticResult | null>(null)
 const checkedAt = ref('')
 const checkedSelector = ref('')
@@ -63,12 +63,11 @@ async function diagnose() {
   if (loading.value) return
   const normalized = domain.value.trim().toLowerCase().replace(/\.$/, '')
   if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(normalized)) {
-    error.value = '请输入有效的收件域名，例如 gmail.com'
+    showNotification('error', '请输入有效的收件域名，例如 gmail.com')
     return
   }
   loading.value = true
   result.value = null
-  error.value = ''
   try {
     const query = new globalThis.URLSearchParams({ domain: normalized })
     if (selector.value.trim()) query.set('selector', selector.value.trim())
@@ -77,7 +76,7 @@ async function diagnose() {
     checkedAt.value = new Date().toISOString()
   } catch (cause) {
     result.value = null
-    error.value = cause instanceof Error ? cause.message : 'Direct MX 诊断失败'
+    showNotification('error', cause instanceof Error ? cause.message : 'Direct MX 诊断失败')
   } finally { loading.value = false }
 }
 
@@ -104,7 +103,6 @@ watch(() => props.refreshKey, () => { if (result.value) void diagnose() })
         <button type="button" @click="useExample('mail.secure.example')">DANE 域</button>
         <button type="button" @click="useExample('blocked.invalid')">Null MX</button>
       </div>
-      <v-alert v-if="error" type="error" variant="tonal" class="mx-5 mb-5" closable @click:close="error = ''">{{ error }}</v-alert>
       <div class="diagnostic-note"><v-icon size="18">mdi-information-outline</v-icon><p><b>诊断不会阻止外发</b><span>结果只反映本机视角；公网 25、PTR 与 IP 信誉仍需管理员确认。</span></p></div>
     </v-card>
 

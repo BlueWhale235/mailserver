@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../../lib/notifications'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../../lib/api'
 import StatusPill from '../../components/StatusPill.vue'
@@ -27,8 +28,6 @@ const totalCount = ref(0)
 const loading = ref(false)
 const actionBusy = ref(false)
 const actionId = ref('')
-const error = ref('')
-const notice = ref('')
 const detailTarget = ref<DeliveryJob | null>(null)
 const detailOpen = ref(false)
 const deleteTargets = ref<DeliveryJob[]>([])
@@ -85,7 +84,6 @@ function queryString() {
 async function load() {
   const version = ++loadVersion
   loading.value = true
-  error.value = ''
   try {
     const result = await api<PagedResult<DeliveryJob>>(`${queuePath()}?${queryString()}`)
     if (version !== loadVersion) return
@@ -97,7 +95,7 @@ async function load() {
     if (version !== loadVersion) return
     rows.value = []
     totalCount.value = 0
-    error.value = cause instanceof Error ? cause.message : '投递任务加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '投递任务加载失败')
   } finally { if (version === loadVersion) loading.value = false }
 }
 
@@ -119,24 +117,20 @@ async function retry(job: DeliveryJob) {
   if (!canManage.value || actionBusy.value) return
   actionBusy.value = true
   actionId.value = job.id
-  error.value = ''
-  notice.value = ''
   try {
     await api(queuePath('/' + job.id + '/retry'), {
       method: 'POST', body: JSON.stringify({ expectedAttempts: job.attempts }),
     })
-    notice.value = `已安排立即重试 ${job.recipient}`
+    showNotification('success', `已安排立即重试 ${job.recipient}`)
     await load()
     emit('changed')
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : '重试请求失败' }
+  } catch (cause) { showNotification('error', cause instanceof Error ? cause.message : '重试请求失败') }
   finally { actionId.value = ''; actionBusy.value = false }
 }
 
 async function retrySelected() {
   if (!retryableSelected.value.length || actionBusy.value || !canManage.value) return
   actionBusy.value = true
-  error.value = ''
-  notice.value = ''
   const jobs = [...retryableSelected.value]
   try {
     const result = await api<DeliveryBatchResult>(queuePath('/batch/retry'), {
@@ -146,12 +140,12 @@ async function retrySelected() {
       }),
     })
     const failed = result.items.filter(item => item.status !== 'Succeeded')
-    notice.value = result.succeeded ? `已安排 ${result.succeeded} 个任务立即重试` : ''
+    showNotification('success', result.succeeded ? `已安排 ${result.succeeded} 个任务立即重试` : '')
     selected.value = failed.map(item => item.id)
     await load()
-    if (failed.length) error.value = failed.map(item => `${shortId(item.id)}：${item.detail || item.status}`).join('；')
+    if (failed.length) showNotification('error', failed.map(item => `${shortId(item.id)}：${item.detail || item.status}`).join('；'))
     emit('changed')
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : '批量重试失败' }
+  } catch (cause) { showNotification('error', cause instanceof Error ? cause.message : '批量重试失败') }
   finally { actionBusy.value = false }
 }
 
@@ -164,21 +158,19 @@ function requestDelete(jobs: DeliveryJob[]) {
 async function confirmDelete() {
   if (!deleteTargets.value.length || deleteConfirmation.value !== '永久删除' || actionBusy.value || !canManage.value) return
   actionBusy.value = true
-  error.value = ''
-  notice.value = ''
   const jobs = [...deleteTargets.value]
   try {
     const result = await api<DeliveryBatchResult>(queuePath('/batch/delete'), {
       method: 'POST', body: JSON.stringify({ ids: jobs.map(job => job.id) }),
     })
     const failed = result.items.filter(item => item.status !== 'Succeeded')
-    notice.value = result.succeeded ? `已永久删除 ${result.succeeded} 个投递任务` : ''
+    showNotification('success', result.succeeded ? `已永久删除 ${result.succeeded} 个投递任务` : '')
     deleteTargets.value = []
     selected.value = failed.map(item => item.id)
     await load()
-    if (failed.length) error.value = failed.map(item => `${shortId(item.id)}：${item.detail || item.status}`).join('；')
+    if (failed.length) showNotification('error', failed.map(item => `${shortId(item.id)}：${item.detail || item.status}`).join('；'))
     emit('changed')
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : '删除投递任务失败' }
+  } catch (cause) { showNotification('error', cause instanceof Error ? cause.message : '删除投递任务失败') }
   finally { actionBusy.value = false }
 }
 
@@ -197,7 +189,6 @@ watch(page, () => { selected.value = []; void load() })
 watch(() => props.mode, () => {
   search.value = ''
   status.value = null
-  notice.value = ''
   detailOpen.value = false
   resetPageAndLoad()
 })
@@ -217,8 +208,6 @@ onBeforeUnmount(() => { ++loadVersion; globalThis.clearTimeout(searchTimer) })
       </div>
     </div>
 
-    <v-alert v-if="error" type="error" variant="tonal" class="mx-4 mb-3" closable @click:close="error = ''">{{ error }}</v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mx-4 mb-3" closable @click:close="notice = ''">{{ notice }}</v-alert>
 
     <div class="table-toolbar delivery-filterbar">
       <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索发件人、收件人或错误" hide-details density="compact" clearable />

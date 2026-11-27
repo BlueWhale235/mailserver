@@ -3,6 +3,9 @@ import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import ConnectionProtectionPanel from './ConnectionProtectionPanel.vue'
 import { api } from '../lib/api'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 vi.mock('../stores/auth', () => ({ useAuthStore: () => ({ can: () => true }) }))
@@ -50,7 +53,7 @@ describe('connection protection settings', () => {
     await flushPromises()
     const save = vi.mocked(api).mock.calls.find(x => x[1]?.method === 'PUT')!
     expect(JSON.parse(String(save[1]!.body)).enabled).toBe(false)
-    expect(wrapper.text()).toContain('连接防护设置已保存')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('连接防护设置已保存')
     wrapper.unmount()
   })
 })

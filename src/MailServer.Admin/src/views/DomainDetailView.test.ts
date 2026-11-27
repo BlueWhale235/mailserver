@@ -3,6 +3,9 @@ import { defineComponent } from 'vue'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import DomainDetailView from './DomainDetailView.vue'
 import { api } from '../lib/api'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 const MockRoute = { params: { id: 'domain-1', tab: 'aliases' }, query: {} as Record<string, unknown> }
@@ -164,7 +167,7 @@ describe('domain alias deletion safeguards', () => {
     else rejectOld(new Error('obsolete request failed'))
     await flushPromises()
     expect(wrapper.text()).toContain('page-two@example.test')
-    expect(wrapper.text()).not.toContain('obsolete request failed')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).not.toContain('obsolete request failed')
     expect(wrapper.text()).not.toContain('sales@example.test')
   })
 
@@ -325,7 +328,7 @@ describe('domain account deletion safeguards', () => {
     await flushPromises()
     expect(accountDeleteCalls()).toHaveLength(1)
     expect(accountDeleteCalls()[0]?.[0]).toBe('/accounts/acc-disabled')
-    expect(wrapper.text()).toContain('可在回收站恢复')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('可在回收站恢复')
   })
 
   it('keeps a failed single-account deletion in the dialog for retry', async () => {
@@ -344,7 +347,7 @@ describe('domain account deletion safeguards', () => {
     await flushPromises()
 
     expect(wrapper.find('.qa-dialog').exists()).toBe(true)
-    expect(wrapper.text()).toContain('账号仍被后台任务占用')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('账号仍被后台任务占用')
     expect(wrapper.text()).toContain('archive@example.test')
   })
 
@@ -378,7 +381,7 @@ describe('domain account deletion safeguards', () => {
 
     expect(batchCalls()).toHaveLength(1)
     expect(JSON.parse(String(batchCalls()[0]?.[1]?.body))).toEqual({ ids: ['acc-disabled', 'acc-second'] })
-    expect(wrapper.text()).toContain('已软删除 2 个邮箱账号')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('已软删除 2 个邮箱账号')
   })
 })
 
@@ -417,8 +420,9 @@ describe('domain DNS unsaved-change protection', () => {
     await wrapper.find('.qa-tab-quota').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('正在保存，请等待保存完成后再离开')
-    expect(wrapper.findAll('button').find(button => button.text().trim() === '放弃修改并离开')!.attributes('disabled')).toBeDefined()
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('正在保存，请等待保存完成后再离开')
+    expect(wrapper.findComponent({ name: 'DomainDnsWorkspace' }).exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('放弃修改并离开')
   })
 
   it('protects certificate secrets before leaving the certificate tab', async () => {

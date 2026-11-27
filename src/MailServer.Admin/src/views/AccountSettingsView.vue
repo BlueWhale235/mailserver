@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, jsonBody } from "../lib/api";
@@ -21,8 +22,7 @@ const context = ref<DirectoryContext | null>(null),
   account = ref<DirectoryAccount | null>(null);
 const loading = ref(false),
   saving = ref(""),
-  error = ref(""),
-  notice = ref(""),
+  error = useNotificationMessage('error'),
   deleteOpen = ref(false);
 const localPart = ref(""),
   password = ref(""),
@@ -167,7 +167,7 @@ async function create() {
       params: { id: domainId.value, accountId: row.id },
       query: route.query,
     });
-    notice.value = "账号已创建，可以继续添加别名。";
+    showNotification('success', "账号已创建，可以继续添加别名。");
   } catch (cause) {
     error.value = (cause as Error).message;
   } finally {
@@ -184,7 +184,6 @@ async function saveSettings() {
     return;
   saving.value = "settings";
   error.value = "";
-  notice.value = "";
   try {
     await api(`/accounts/${accountId.value}`, {
       method: "PATCH",
@@ -194,7 +193,7 @@ async function saveSettings() {
       }),
     });
     baseline.value = JSON.stringify(draft.value);
-    notice.value = "账号设置已保存。";
+    showNotification('success', "账号设置已保存。");
     await refreshSummary();
     aliasRefresh.value++;
   } catch (cause) {
@@ -209,7 +208,6 @@ async function savePassword() {
     return;
   saving.value = "password";
   error.value = "";
-  notice.value = "";
   try {
     await api(`/accounts/${accountId.value}/password`, {
       method: "POST",
@@ -217,7 +215,7 @@ async function savePassword() {
     });
     password.value = "";
     confirm.value = "";
-    notice.value = "密码已更新。";
+    showNotification('success', "密码已更新。");
   } catch (cause) {
     error.value = (cause as Error).message;
   } finally {
@@ -261,8 +259,7 @@ async function remove() {
     >
       <v-btn v-if="!isNew && context && !dirty" variant="outlined" prepend-icon="mdi-refresh" :disabled="busy || loading" @click="load">刷新</v-btn>
     </PageHeader>
-    <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}<v-btn v-if="!context" variant="text" @click="load">重试</v-btn></v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mb-4">{{ notice }}</v-alert>
+    <v-btn v-if="error && !context" variant="text" @click="load">重试</v-btn>
     <v-progress-linear v-if="loading" indeterminate color="primary" />
     <template v-else-if="context && (isNew || account)">
       <v-card v-if="isNew && context.canManageAccounts" flat class="account-card create-card">
@@ -357,7 +354,7 @@ async function remove() {
         </div>
       </template>
     </template>
-    <v-dialog v-model="deleteOpen" max-width="500" :persistent="busy"><v-card title="确认软删除账号"><v-card-text>{{ account?.address }} 将进入回收站。<v-alert v-if="error" type="error">{{ error }}</v-alert></v-card-text><v-card-actions class="justify-end"><v-btn :disabled="busy" @click="deleteOpen = false">取消</v-btn><v-btn color="error" :disabled="busy" :loading="saving === 'delete'" @click="remove">确认软删除</v-btn></v-card-actions></v-card></v-dialog>
+    <v-dialog v-model="deleteOpen" max-width="500" :persistent="busy"><v-card title="确认软删除账号"><v-card-text>{{ account?.address }} 将进入回收站。</v-card-text><v-card-actions class="justify-end"><v-btn :disabled="busy" @click="deleteOpen = false">取消</v-btn><v-btn color="error" :disabled="busy" :loading="saving === 'delete'" @click="remove">确认软删除</v-btn></v-card-actions></v-card></v-dialog>
     <v-dialog v-model="discardOpen" max-width="440"><v-card title="撤销账号设置修改？"><v-card-text>账号设置将恢复为最近读取的内容。</v-card-text><v-card-actions class="justify-end"><v-btn @click="discardOpen = false">继续编辑</v-btn><v-btn color="error" @click="resetSettings(); discardOpen = false">确认撤销</v-btn></v-card-actions></v-card></v-dialog>
     <v-dialog v-model="leaveOpen" max-width="440" @update:model-value="value => { if (!value) decideLeave(false) }"><v-card title="放弃未保存的修改？"><v-card-text>离开后当前草稿将丢失。</v-card-text><v-card-actions class="justify-end"><v-btn @click="decideLeave(false)">继续编辑</v-btn><v-btn color="error" @click="decideLeave(true)">放弃修改并离开</v-btn></v-card-actions></v-card></v-dialog>
   </div>

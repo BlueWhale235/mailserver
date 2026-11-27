@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LoginIllustration from '../components/LoginIllustration.vue'
 import { isPreviewMode } from '../lib/mockApi'
+import { showNotification } from '../lib/notifications'
 import { firstAccessiblePath } from '../lib/pageAccess'
 import { useAuthStore } from '../stores/auth'
 
@@ -15,25 +16,23 @@ const password = ref('')
 const remember = ref(false)
 const showPassword = ref(false)
 const loading = ref(false)
-const error = ref('')
-const sessionExpired = ref(route.query.expired === '1')
 const previewCredentialsApplied = ref(false)
 const form = ref<{ validate: () => Promise<{ valid: boolean }> } | null>(null)
 const requiredAccount = (value: string) => !!value.trim() || '请输入管理员账号'
 const requiredPassword = (value: string) => !!value || '请输入密码'
 
+watch(() => route.query.expired, expired => {
+  if (expired === '1') showNotification('warning', '登录会话已过期，请重新登录后继续。')
+}, { immediate: true })
+
 function applyPreviewCredentials() {
   userName.value = 'preview-admin'
   password.value = 'preview-password'
-  error.value = ''
-  sessionExpired.value = false
   previewCredentialsApplied.value = true
 }
 
 async function submit() {
   if (loading.value) return
-  error.value = ''
-  sessionExpired.value = false
 
   if (!(await form.value?.validate())?.valid) return
 
@@ -49,7 +48,7 @@ async function submit() {
       : firstAccessiblePath(auth)
     await router.replace(safeRedirect)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '登录失败，请检查账号和密码'
+    showNotification('error', cause instanceof Error ? cause.message : '登录失败，请检查账号和密码')
   } finally {
     loading.value = false
   }
@@ -90,13 +89,6 @@ async function submit() {
         </div>
 
         <v-form ref="form" class="login-form" :aria-busy="loading" @submit.prevent="submit">
-          <v-alert v-if="error" role="alert" type="error" variant="tonal" density="compact" class="login-notice">
-            {{ error }}
-          </v-alert>
-          <v-alert v-if="sessionExpired && !error" role="status" type="warning" variant="tonal" density="compact" class="login-notice">
-            登录会话已过期，请重新登录后继续。
-          </v-alert>
-
           <label for="administrator-account">管理员账号</label>
           <v-text-field
             id="administrator-account"
@@ -111,7 +103,7 @@ async function submit() {
             :readonly="loading"
             required
             autofocus
-            @update:model-value="value => { userName = String(value ?? ''); error = ''; sessionExpired = false }"
+            @update:model-value="value => userName = String(value ?? '')"
           />
 
           <label for="administrator-password">密码</label>
@@ -128,7 +120,7 @@ async function submit() {
             :rules="[requiredPassword]"
             :readonly="loading"
             required
-            @update:model-value="value => { password = String(value ?? ''); error = ''; sessionExpired = false }"
+            @update:model-value="value => password = String(value ?? '')"
           >
             <template #append-inner>
               <v-btn

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../lib/api'
@@ -22,7 +23,6 @@ const router = useRouter()
 const tab = ref<DeliveryTab>(normalizeTab(route.query.tab))
 const summary = ref<DeliverySummary | null>(null)
 const summaryLoading = ref(false)
-const error = ref('')
 const refreshKey = ref(0)
 
 const activeQueueCount = computed(() => summary.value
@@ -38,9 +38,8 @@ const tabItems = computed(() => [
 
 async function loadSummary() {
   summaryLoading.value = true
-  error.value = ''
   try { summary.value = await api<DeliverySummary>('/queues/summary') }
-  catch (cause) { error.value = cause instanceof Error ? cause.message : '投递摘要加载失败' }
+  catch (cause) { showNotification('error', cause instanceof Error ? cause.message : '投递摘要加载失败') }
   finally { summaryLoading.value = false }
 }
 
@@ -71,7 +70,6 @@ onMounted(loadSummary)
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="summaryLoading" @click="refreshCurrent">刷新当前视图</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
 
   <section class="delivery-summary delivery-command-summary">
     <div><span class="icon-blue"><v-icon>mdi-tray-full</v-icon></span><p>等待处理<strong>{{ summary ? summary.pending + summary.processing : '—' }}</strong><small>{{ summary?.processing ?? 0 }} 封正在投递</small></p></div>

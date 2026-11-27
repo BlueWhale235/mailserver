@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
@@ -11,26 +12,23 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const logoutBusy = ref(false)
-const logoutError = ref('')
 const selectedPage = ref<string | null>(null)
 const passwordOpen = ref(false)
 const passwordBusy = ref(false)
-const passwordError = ref('')
-const passwordNotice = ref('')
 const passwordDraft = ref({ currentPassword: '', newPassword: '', confirm: '' })
 const passwordValid = computed(() => passwordDraft.value.newPassword.length >= 12 && passwordDraft.value.newPassword === passwordDraft.value.confirm)
 function openPassword() {
   passwordDraft.value = { currentPassword: '', newPassword: '', confirm: '' }
-  passwordError.value = ''; passwordNotice.value = ''; passwordOpen.value = true
+  passwordOpen.value = true
 }
 async function changePassword() {
   if (!passwordValid.value || passwordBusy.value) return
-  passwordBusy.value = true; passwordError.value = ''
+  passwordBusy.value = true
   try {
     await api('/admins/me/password', { method: 'POST', body: jsonBody({ currentPassword: passwordDraft.value.currentPassword, newPassword: passwordDraft.value.newPassword }) })
-    passwordNotice.value = '密码已更新，请在下次登录时使用新密码。'
+    showNotification('success', '密码已更新，请在下次登录时使用新密码。')
     passwordDraft.value = { currentPassword: '', newPassword: '', confirm: '' }
-  } catch (e) { passwordError.value = e instanceof Error ? e.message : '密码修改失败' }
+  } catch (e) { showNotification('error', e instanceof Error ? e.message : '密码修改失败') }
   finally { passwordBusy.value = false }
 }
 const pageOptions = computed(() => searchablePages
@@ -56,9 +54,9 @@ onUnmounted(() => globalThis.clearInterval(timer))
 
 async function logout() {
   if (logoutBusy.value) return
-  logoutBusy.value = true; logoutError.value = ''
+  logoutBusy.value = true
   try { await auth.logout(); await router.push('/login') }
-  catch (e) { logoutError.value = e instanceof Error ? e.message : '退出失败，请重试' }
+  catch (e) { showNotification('error', e instanceof Error ? e.message : '退出失败，请重试') }
   finally { logoutBusy.value = false }
 }
 </script>
@@ -135,7 +133,6 @@ async function logout() {
 
     <v-main>
       <main class="page-container">
-        <v-alert v-if="logoutError" type="error" variant="tonal" class="mb-4">{{ logoutError }}</v-alert>
         <router-view />
       </main>
     </v-main>
@@ -143,8 +140,6 @@ async function logout() {
     <v-dialog v-model="passwordOpen" max-width="560" :persistent="passwordBusy">
       <v-card title="修改登录密码">
         <v-card-text>
-          <v-alert v-if="passwordError" type="error" variant="tonal" class="mb-4">{{ passwordError }}</v-alert>
-          <v-alert v-if="passwordNotice" type="success" variant="tonal" class="mb-4">{{ passwordNotice }}</v-alert>
           <v-text-field v-model="passwordDraft.currentPassword" type="password" label="当前密码" autocomplete="current-password" />
           <v-text-field v-model="passwordDraft.newPassword" type="password" label="新密码" autocomplete="new-password" hint="至少 12 个字符" persistent-hint />
           <v-text-field v-model="passwordDraft.confirm" type="password" label="确认新密码" autocomplete="new-password" :error-messages="passwordDraft.confirm && passwordDraft.newPassword !== passwordDraft.confirm ? '两次输入的密码不一致' : ''" />

@@ -6,6 +6,9 @@ import DomainRuleWorkspace from './DomainRuleWorkspace.vue'
 import { api } from '../lib/api'
 import { VForm } from 'vuetify/components/VForm'
 import { VTextField } from 'vuetify/components/VTextField'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 
@@ -120,7 +123,7 @@ describe('mail rule workspace safeguards', () => {
     await flushPromises()
     expect((wrapper.find('input').element as HTMLInputElement).disabled).toBe(false)
     expect((wrapper.find('input').element as HTMLInputElement).value).toBe('保存失败后保留的草稿')
-    expect(wrapper.text()).toContain('测试保存失败')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('测试保存失败')
   })
 
   it('protects dirty drafts against page exit and removes protection after closing or unmounting', async () => {
