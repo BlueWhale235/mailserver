@@ -65,4 +65,25 @@ describe('account directory routes', () => {
     expect(router.currentRoute.value.name).toBe('account-directory')
     expect(router.currentRoute.value.query).toEqual({ query: 'sales', page: '2' })
   })
+
+  it('shares the workspace between details and accounts while enforcing each route permission', async () => {
+    const auth = useAuthStore()
+    auth.initialized = true
+    auth.session = { id: 'admin', userName: 'admin' }
+    auth.permissions.domainPermissions = { 'domain.read': ['domain-a'], 'domain.account.read': ['domain-a', 'domain-b'] }
+
+    await router.push('/domains/domain-a/overview')
+    expect(router.currentRoute.value.name).toBe('domain-detail')
+    const workspace = router.currentRoute.value.matched.at(-1)?.components?.default
+    expect(workspace).toBeDefined()
+
+    await router.push('/domains/domain-a/accounts')
+    expect(router.currentRoute.value.name).toBe('account-directory')
+    expect(router.currentRoute.value.matched.at(-1)?.components?.default).toBe(workspace)
+
+    await router.push('/domains/domain-b/accounts')
+    expect(router.currentRoute.value.name).toBe('account-directory')
+    await router.push('/domains/domain-b/overview')
+    expect(router.currentRoute.value.name).toBe('forbidden')
+  })
 })

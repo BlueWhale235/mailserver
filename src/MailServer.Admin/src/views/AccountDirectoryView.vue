@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { showNotification, useNotificationMessage } from '../lib/notifications'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, jsonBody } from '../lib/api'
 import { storageSize, type DirectoryAccount, type DirectoryContext, type DirectoryPage } from '../lib/accountDirectory'
@@ -8,6 +8,7 @@ import PageHeader from '../components/PageHeader.vue'
 import DirectoryAliases from '../components/DirectoryAliases.vue'
 import { usePageDraftGuard } from '../composables/usePageDraftGuard'
 defineProps<{ embedded?: boolean }>()
+const emit = defineEmits<{ changed: [] }>()
 const route = useRoute(), router = useRouter()
 const domainId = computed(() => String(route.params.id))
 const context = ref<DirectoryContext | null>(null), rows = ref<DirectoryAccount[]>([]), total = ref(0)
@@ -38,6 +39,7 @@ async function load() {
   finally { if (current === request) loading.value = false }
 }
 watch(() => route.fullPath, () => { query.value = String(route.query.query ?? ''); enabled.value = String(route.query.enabled ?? 'all'); void load() }, { immediate: true })
+onBeforeUnmount(() => { ++request })
 function filter() { void router.replace({ query: { ...route.query, query: query.value?.trim() || undefined, enabled: enabled.value === 'all' ? undefined : enabled.value, page: undefined } }); if (query.value === String(route.query.query ?? '') && enabled.value === String(route.query.enabled ?? 'all')) void load() }
 function setPage(value: number) { return router.replace({ query: { ...route.query, page: value === 1 ? undefined : value } }) }
 function toggle(id: string) { selected.value = selected.value.includes(id) ? selected.value.filter(x => x !== id) : [...selected.value, id] }
@@ -45,14 +47,14 @@ async function batch(action: string) {
   if (!selected.value.length || busy.value || !context.value?.canManageAccounts) return
   const ids = rows.value.filter(x => selected.value.includes(x.id)).map(x => x.id)
   busy.value = true; error.value = ''
-  try { await api(`/domains/${domainId.value}/accounts/${action}`, { method: 'POST', body: jsonBody({ ids }) }); showNotification('success', '账号状态已更新。'); await load() }
+  try { await api(`/domains/${domainId.value}/accounts/${action}`, { method: 'POST', body: jsonBody({ ids }) }); showNotification('success', '账号状态已更新。'); emit('changed'); await load() }
   catch (cause) { error.value = (cause as Error).message }
   finally { busy.value = false }
 }
 async function remove() {
   if (busy.value || !deletion.value.length || deletion.value.some(x => x.isEnabled) || !context.value?.canManageAccounts) return
   busy.value = true; error.value = ''
-  try { await api(`/domains/${domainId.value}/accounts/batch-delete`, { method: 'POST', body: jsonBody({ ids: deletion.value.map(x => x.id) }) }); deletion.value = []; showNotification('success', '账号已软删除，可在回收站恢复。'); await load() }
+  try { await api(`/domains/${domainId.value}/accounts/batch-delete`, { method: 'POST', body: jsonBody({ ids: deletion.value.map(x => x.id) }) }); deletion.value = []; showNotification('success', '账号已软删除，可在回收站恢复。'); emit('changed'); await load() }
   catch (cause) { error.value = (cause as Error).message }
   finally { busy.value = false }
 }
@@ -67,7 +69,7 @@ function detailRoute(row: DirectoryAccount) { return { name: 'account-settings',
   <div v-else class="directory-intro"><div><h2>账号和别名</h2><p>按账号查看邮箱与关联别名，可同时搜索账号和别名地址。</p></div><v-btn v-if="context?.canManageAccounts" color="primary" prepend-icon="mdi-plus" :to="{ name: 'account-create', params: { id: domainId }, query: route.query }">新建账号</v-btn></div>
   <v-btn v-if="error" variant="text" @click="load">重试</v-btn>
   <div class="directory-tabs"><v-btn :variant="pending ? 'text' : 'tonal'" :disabled="aliasesDirty || aliasesBusy" :to="{ query: { ...route.query, view: undefined, page: undefined } }">账号列表</v-btn><v-btn v-if="context?.canReadAliases" :variant="pending ? 'tonal' : 'text'" :disabled="aliasesDirty || aliasesBusy" :to="{ query: { ...route.query, view: 'pending', page: undefined } }">待处理别名</v-btn></div>
-  <DirectoryAliases v-if="pending && context?.canReadAliases" :key="domainId" :domain-id="domainId" pending :can-manage="context.canManageAliases" @dirty="aliasesDirty = $event" @busy="aliasesBusy = $event" />
+  <DirectoryAliases v-if="pending && context?.canReadAliases" :key="domainId" :domain-id="domainId" pending :can-manage="context.canManageAliases" @changed="emit('changed')" @dirty="aliasesDirty = $event" @busy="aliasesBusy = $event" />
   <v-card v-else flat class="panel directory-panel">
     <form class="directory-filter" @submit.prevent="filter">
       <v-text-field v-model="query" :label="context?.canReadAliases ? '搜索账号或别名地址' : '搜索账号地址'" clearable hide-details prepend-inner-icon="mdi-magnify" @click:clear="query = ''; filter()" />

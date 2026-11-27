@@ -452,7 +452,7 @@ async function loadPage(refreshDns = false) {
     health.value = nextHealth;
     dnsCheck.value = nextDns;
     quotaGiB.value = Math.round(nextManagement.domain.quotaBytes / 1024 ** 3);
-    if (route.name !== "account-directory") {
+    if (tab.value === "aliases" || (tab.value === "accounts" && route.name !== "account-directory")) {
       await Promise.all([loadAccounts(), loadAliases(), loadAliasTargetAccounts()]);
     }
   } catch (cause) {
@@ -1184,6 +1184,14 @@ async function reloadHealth() {
   health.value = await api<DomainHealth>(`/domains/${domainId.value}/health`);
 }
 
+async function onDirectoryChanged() {
+  try {
+    await reloadHealth();
+  } catch (cause) {
+    showNotification('error', cause instanceof Error ? cause.message : "域运行摘要刷新失败");
+  }
+}
+
 async function onCertificateChanged(next: DomainCertificateModel | null) {
   if (management.value) management.value.certificate = next;
   try {
@@ -1243,16 +1251,8 @@ function aliasModeLabel(mode: AliasMode) {
 }
 
 function requestTab(value: unknown) {
-  if (value === "accounts" || value === "aliases") {
-    void router.push({ name: "account-directory", params: { id: domainId.value } });
-    return;
-  }
   const next = normalizeTab(value);
   if (next === tab.value) return;
-  if (route.name === "account-directory") {
-    void router.push({ name: "domain-detail", params: { id: domainId.value, tab: next } });
-    return;
-  }
   if (currentEditorSaving.value) {
     notifyEditorSaving();
     return;
@@ -1262,7 +1262,17 @@ function requestTab(value: unknown) {
     leaveDialogOpen.value = true;
     return;
   }
-  tab.value = next;
+  openTab(next);
+}
+
+function openTab(next: TabKey) {
+  if (next === "accounts" || next === "aliases") {
+    void router.push({ name: "account-directory", params: { id: domainId.value } });
+  } else if (route.name === "account-directory") {
+    void router.push({ name: "domain-detail", params: { id: domainId.value, tab: next } });
+  } else {
+    tab.value = next;
+  }
 }
 
 function cancelEditorLeave() {
@@ -1279,7 +1289,7 @@ function confirmEditorLeave() {
     quotaGiB.value = Math.round(domain.value.quotaBytes / 1024 ** 3);
   pendingTab.value = null;
   leaveDialogOpen.value = false;
-  tab.value = next;
+  openTab(next);
 }
 
 function notifyEditorSaving() {
@@ -1493,7 +1503,7 @@ onMounted(() => {
       </div>
       <div
         :class="{ 'is-clickable': can('domain.quarantine.read', domainId) }"
-        @click="can('domain.quarantine.read', domainId) && (tab = 'quarantine')"
+        @click="can('domain.quarantine.read', domainId) && requestTab('quarantine')"
       >
         <span>隔离待审</span><strong>{{ health.pendingQuarantineCount }}</strong
         ><small>{{
@@ -1655,7 +1665,7 @@ onMounted(() => {
     </section>
 
     <section v-else-if="tab === 'accounts' && route.name === 'account-directory'" class="account-directory-workspace">
-      <AccountDirectoryView embedded />
+      <AccountDirectoryView embedded @changed="onDirectoryChanged" />
     </section>
 
     <section v-else-if="tab === 'accounts'" class="tab-panel panel">

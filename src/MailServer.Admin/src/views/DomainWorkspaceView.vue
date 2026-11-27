@@ -7,10 +7,11 @@ import DomainDetailView from './DomainDetailView.vue'
 
 const route = useRoute()
 const { can } = usePermission()
-const canReadDomain = computed(() => can('domain.read', String(route.params.id)))
+const domainId = computed(() => String(route.params.id))
+const showDomainDetails = computed(() => route.name !== 'account-directory' || can('domain.read', domainId.value))
 </script>
 
 <template>
-  <DomainDetailView v-if="canReadDomain" />
-  <AccountDirectoryView v-else />
+  <DomainDetailView v-if="showDomainDetails" :key="domainId" />
+  <AccountDirectoryView v-else :key="domainId" />
 </template>
