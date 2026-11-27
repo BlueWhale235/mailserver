@@ -208,7 +208,7 @@ public sealed class MailRulesAndAliasesTests
     }
 
     [Fact]
-    public async Task DisablingRuleDoesNotTriggerMultipleCollectionQueryWarning()
+    public async Task UpdatingRuleReplacesConditionsAndActions()
     {
         SqliteNative.Initialize();
         var path = Path.Combine(Path.GetTempPath(), $"mailserver-rule-warning-{Guid.NewGuid():N}.db");
@@ -242,14 +242,26 @@ public sealed class MailRulesAndAliasesTests
                 [new MailRuleActionInput(MailRuleActionKind.ForwardTo, ["target@example.test"])]);
             var created = await service.CreateAsync(domainId, input, "test", CancellationToken.None);
 
-            var disabled = await service.UpdateAsync(
+            var subjectCondition = new MailRuleConditionInput(MailRuleField.Subject, MailRuleOperator.ContainsAny, ["invoice"]);
+            var updated = await service.UpdateAsync(
                 domainId,
                 created.Id,
-                input with { IsEnabled = false },
+                input with
+                {
+                    IsEnabled = false,
+                    Conditions = [input.Conditions[0], subjectCondition],
+                    Actions = [new(MailRuleActionKind.ForwardTo, ["new-target@example.test"])]
+                },
                 "test",
                 CancellationToken.None);
 
-            Assert.False(disabled.IsEnabled);
+            var saved = Assert.Single(await service.GetRulesAsync(domainId, input.Direction, CancellationToken.None));
+            Assert.False(saved.IsEnabled);
+            Assert.Equal(updated.Conditions.Select(x => x.Id), saved.Conditions.Select(x => x.Id));
+            Assert.Collection(saved.Conditions,
+                first => Assert.Equal(MailRuleField.Sender, first.Field),
+                second => Assert.Equal(subjectCondition.Values, second.Values));
+            Assert.Equal("new-target@example.test", Assert.Single(Assert.Single(saved.Actions).Values));
         }
         finally
         {

@@ -247,27 +247,17 @@ public sealed partial class MailRuleService(
         await using var transaction = db.Database.IsRelational()
             ? await db.Database.BeginTransactionAsync(cancellationToken)
             : null;
-        var rule = await db.MailRules.SingleOrDefaultAsync(
-            x => x.Id == ruleId && x.DomainId == domainId,
-            cancellationToken)
+        var rule = await db.MailRules
+            .Include(x => x.Conditions)
+            .Include(x => x.Actions)
+            .AsSplitQuery()
+            .SingleOrDefaultAsync(x => x.Id == ruleId && x.DomainId == domainId, cancellationToken)
             ?? throw new KeyNotFoundException("Mail rule not found.");
         if (rule.Direction != input.Direction)
             throw new InvalidOperationException("Rule direction cannot be changed.");
 
-        if (db.Database.IsRelational())
-        {
-            await db.MailRuleConditions.Where(x => x.RuleId == rule.Id).ExecuteDeleteAsync(cancellationToken);
-            await db.MailRuleActions.Where(x => x.RuleId == rule.Id).ExecuteDeleteAsync(cancellationToken);
-        }
-        else
-        {
-            db.MailRuleConditions.RemoveRange(await db.MailRuleConditions
-                .Where(x => x.RuleId == rule.Id)
-                .ToListAsync(cancellationToken));
-            db.MailRuleActions.RemoveRange(await db.MailRuleActions
-                .Where(x => x.RuleId == rule.Id)
-                .ToListAsync(cancellationToken));
-        }
+        db.MailRuleConditions.RemoveRange(rule.Conditions);
+        db.MailRuleActions.RemoveRange(rule.Actions);
 
         rule.Name = normalized.Name;
         rule.MatchMode = input.MatchMode;
