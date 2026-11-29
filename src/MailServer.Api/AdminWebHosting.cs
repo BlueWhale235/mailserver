@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
 
 namespace MailServer.Api;
 
@@ -48,6 +49,8 @@ public static class AdminWebHosting
     {
         var options = configuration.GetSection(AdminServerOptions.SectionName).Get<AdminServerOptions>()
             ?? new AdminServerOptions();
+        services.AddMemoryCache();
+        services.AddSingleton<AdminSessionStore>();
         services.AddAntiforgery(value =>
         {
             value.HeaderName = AntiforgeryHeader;
@@ -87,6 +90,7 @@ public static class AdminWebHosting
             SessionLoginRequest request,
             HttpContext context,
             AdminApplicationService administration,
+            AdminSessionStore sessions,
             IAntiforgery antiforgery) =>
         {
             await antiforgery.ValidateRequestAsync(context);
@@ -97,13 +101,16 @@ public static class AdminWebHosting
                 return AdminApiProblems.InvalidCredentials(context);
             }
 
+            sessions.Revoke(context.User);
             var startedAt = DateTimeOffset.UtcNow;
+            var expiresAt = startedAt.Add(AdminSessionStore.Lifetime);
             var claims = new[]
             {
                 new Claim(ClaimTypes.NameIdentifier, admin.Id.ToString()),
                 new Claim(ClaimTypes.Name, admin.UserName),
                 new Claim("auth_type", "admin"),
-                new Claim("session_started", startedAt.ToUnixTimeSeconds().ToString())
+                new Claim("session_started", startedAt.ToUnixTimeSeconds().ToString()),
+                sessions.Create()
             };
             await context.SignInAsync(
                 CookieScheme,
@@ -113,9 +120,9 @@ public static class AdminWebHosting
                     IsPersistent = request.Remember,
                     AllowRefresh = true,
                     IssuedUtc = startedAt,
-                    ExpiresUtc = startedAt.AddHours(8)
+                    ExpiresUtc = expiresAt
                 });
-            return Results.Ok(new { id = admin.Id, userName = admin.UserName, expiresAt = startedAt.AddHours(8) });
+            return Results.Ok(new { id = admin.Id, userName = admin.UserName, expiresAt });
         }).AllowAnonymous().RequireRateLimiting("admin-login")
             .AddEndpointFilterFactory(RequiredInputValidation.Create);
 
@@ -143,10 +150,15 @@ public static class AdminWebHosting
             });
         }).RequireAuthorization("admin");
 
-        app.MapPost("/api/v1/session/logout", async (HttpContext context, IAntiforgery antiforgery) =>
+        app.MapPost("/api/v1/session/logout", async (HttpContext context, IAntiforgery antiforgery, IOptions<AntiforgeryOptions> antiforgeryOptions, AdminSessionStore sessions) =>
         {
             await antiforgery.ValidateRequestAsync(context);
+            sessions.Revoke(context.User);
             await context.SignOutAsync(CookieScheme);
+            var csrfCookie = antiforgeryOptions.Value.Cookie;
+            var deletion = csrfCookie.Build(context);
+            deletion.Path = csrfCookie.Path ?? (context.Request.PathBase.HasValue ? context.Request.PathBase.Value : "/");
+            context.Response.Cookies.Delete(csrfCookie.Name!, deletion);
             return Results.NoContent();
         }).RequireAuthorization("admin");
 
@@ -221,7 +233,8 @@ public static class AdminWebHosting
             options.SlidingExpiration = true;
             options.Events.OnValidatePrincipal = async context =>
             {
-                if (!await AdminPrincipalValidation.IsActiveAsync(
+                var sessions = context.HttpContext.RequestServices.GetRequiredService<AdminSessionStore>();
+                if (!sessions.IsActive(context.Principal) || !await AdminPrincipalValidation.IsActiveAsync(
                         context.Principal,
                         context.HttpContext.RequestServices,
                         context.HttpContext.RequestAborted))

@@ -342,33 +342,48 @@ public sealed class HttpAcceptanceTests
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
-    [Fact]
-    public async Task CookieLoginRequiresCsrfAndProtectsWritesAndLogout()
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("/mailops", true)]
+    public async Task CookieLoginRequiresCsrfAndProtectsWritesAndLogout(string pathBase, bool remember)
     {
-        await using var host = await AcceptanceHost.StartAsync();
-        using var cookies = new HttpClient(new HttpClientHandler { CookieContainer = new CookieContainer() })
+        await using var host = await AcceptanceHost.StartAsync(pathBase: pathBase);
+        var jar = new CookieContainer();
+        using var cookies = new HttpClient(new HttpClientHandler { CookieContainer = jar })
         { BaseAddress = host.Anonymous.BaseAddress };
-        var login = new { userName = "acceptance-admin", password = AcceptanceHost.Password };
-        using var rejectedLogin = await cookies.PostAsJsonAsync("/api/v1/session/login", login);
+        var login = new { userName = "acceptance-admin", password = AcceptanceHost.Password, remember };
+        using var rejectedLogin = await cookies.PostAsJsonAsync($"{pathBase}/api/v1/session/login", login);
         Assert.Equal(HttpStatusCode.BadRequest, rejectedLogin.StatusCode);
         await AcceptanceHost.AssertProblemAsync(rejectedLogin, 400);
-        var csrf = await cookies.GetFromJsonAsync<JsonElement>("/api/v1/session/csrf");
+        var csrf = await cookies.GetFromJsonAsync<JsonElement>($"{pathBase}/api/v1/session/csrf");
         cookies.DefaultRequestHeaders.Add(csrf.GetProperty("headerName").GetString()!, csrf.GetProperty("token").GetString());
-        using var acceptedLogin = await cookies.PostAsJsonAsync("/api/v1/session/login", login);
+        using var acceptedLogin = await cookies.PostAsJsonAsync($"{pathBase}/api/v1/session/login", login);
         Assert.Equal(HttpStatusCode.OK, acceptedLogin.StatusCode);
-        var me = await cookies.GetFromJsonAsync<JsonElement>("/api/v1/session/me");
+        var me = await cookies.GetFromJsonAsync<JsonElement>($"{pathBase}/api/v1/session/me");
         Assert.True(me.GetProperty("authenticated").GetBoolean());
         cookies.DefaultRequestHeaders.Remove(csrf.GetProperty("headerName").GetString()!);
-        using var rejectedWrite = await cookies.PutAsJsonAsync("/api/v1/settings/smtp", new { commandTimeoutSeconds = 301 });
+        using var rejectedWrite = await cookies.PutAsJsonAsync($"{pathBase}/api/v1/settings/smtp", new { commandTimeoutSeconds = 301 });
         Assert.Equal(HttpStatusCode.BadRequest, rejectedWrite.StatusCode);
         await AcceptanceHost.AssertProblemAsync(rejectedWrite, 400);
-        csrf = await cookies.GetFromJsonAsync<JsonElement>("/api/v1/session/csrf");
+        csrf = await cookies.GetFromJsonAsync<JsonElement>($"{pathBase}/api/v1/session/csrf");
         cookies.DefaultRequestHeaders.Add(csrf.GetProperty("headerName").GetString()!, csrf.GetProperty("token").GetString());
-        using var acceptedWrite = await cookies.PutAsJsonAsync("/api/v1/settings/smtp", new { commandTimeoutSeconds = 301 });
+        using var acceptedWrite = await cookies.PutAsJsonAsync($"{pathBase}/api/v1/settings/smtp", new { commandTimeoutSeconds = 301 });
         Assert.Equal(HttpStatusCode.OK, acceptedWrite.StatusCode);
-        using var logout = await cookies.PostAsync("/api/v1/session/logout", null);
+        var sessionUri = new Uri(cookies.BaseAddress!, $"{pathBase}/api/v1/session/me");
+        var originalCookies = jar.GetCookieHeader(sessionUri);
+        Assert.Contains("MailServer.Admin=", originalCookies);
+        Assert.Contains("MailServer.Csrf=", originalCookies);
+        using var replayClient = new HttpClient(new HttpClientHandler { UseCookies = false });
+        replayClient.DefaultRequestHeaders.Add("Cookie", originalCookies);
+        using var beforeLogout = await replayClient.GetAsync(sessionUri);
+        Assert.Equal(HttpStatusCode.OK, beforeLogout.StatusCode);
+        using var logout = await cookies.PostAsync($"{pathBase}/api/v1/session/logout", null);
         Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
-        using var loggedOut = await cookies.GetAsync("/api/v1/session/me");
+        Assert.DoesNotContain("MailServer.Admin=", jar.GetCookieHeader(sessionUri));
+        Assert.DoesNotContain("MailServer.Csrf=", jar.GetCookieHeader(sessionUri));
+        using var replayed = await replayClient.GetAsync(sessionUri);
+        Assert.Equal(HttpStatusCode.Unauthorized, replayed.StatusCode);
+        using var loggedOut = await cookies.GetAsync($"{pathBase}/api/v1/session/me");
         Assert.Equal(HttpStatusCode.Unauthorized, loggedOut.StatusCode);
     }
 
@@ -738,7 +753,7 @@ public sealed class HttpAcceptanceTests
         public Task<ResourceSettingsView> SaveResourceProfileAsync(string id) =>
             services.GetRequiredService<ResourceSettingsService>().SaveAsync(id, "independent-process", CancellationToken.None);
 
-        public static async Task<AcceptanceHost> StartAsync(bool runAll = false)
+        public static async Task<AcceptanceHost> StartAsync(bool runAll = false, string pathBase = "")
         {
             var root = Path.Combine(Path.GetTempPath(), "mailserver-http-acceptance-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
@@ -752,6 +767,7 @@ public sealed class HttpAcceptanceTests
                 ["ConnectionStrings:MailDatabase"] = $"Data Source={Path.Combine(root, "acceptance.db")}",
                 ["Storage:RootPath"] = Path.Combine(root, "messages"),
                 ["SecurityAssets:RootPath"] = Path.Combine(root, "security"),
+                ["AdminServer:PathBase"] = pathBase,
                 ["AdminServer:BindAddress"] = "127.0.0.1", ["AdminServer:Http:Enabled"] = "true",
                 ["AdminServer:Http:Port"] = port.ToString(), ["AdminServer:Https:Enabled"] = "false",
                 ["Jwt:SigningKey"] = "acceptance-only-signing-key-" + Guid.NewGuid().ToString("N"),
@@ -786,13 +802,13 @@ public sealed class HttpAcceptanceTests
                     if (process.HasExited) throw new InvalidOperationException(string.Join(Environment.NewLine, host.logs));
                     try
                     {
-                        using var ready = await host.Anonymous.GetAsync("/api/v1/health/ready");
+                        using var ready = await host.Anonymous.GetAsync($"{pathBase}/api/v1/health/ready");
                         if (ready.IsSuccessStatusCode) break;
                     }
                     catch (HttpRequestException) { }
                     await Task.Delay(100);
                 }
-                using var login = await host.Anonymous.PostAsJsonAsync("/api/v1/auth/token", new { userName = "acceptance-admin", password = Password });
+                using var login = await host.Anonymous.PostAsJsonAsync($"{pathBase}/api/v1/auth/token", new { userName = "acceptance-admin", password = Password });
                 login.EnsureSuccessStatusCode();
                 var token = await login.Content.ReadFromJsonAsync<JsonElement>();
                 host.Admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.GetProperty("accessToken").GetString());
