@@ -90,11 +90,11 @@ const Checkbox = defineComponent({
   emits: ['update:modelValue'],
   template: '<button class="qa-checkbox" @click="$emit(\'update:modelValue\', !modelValue)">select</button>',
 })
-const Tabs = defineComponent({
-  name: 'WorkspaceTabs',
-  props: ['modelValue'],
-  emits: ['update:modelValue'],
-  template: '<div><button class="qa-tab-overview" @click="$emit(\'update:modelValue\', \'overview\')">overview</button><button class="qa-tab-quota" @click="$emit(\'update:modelValue\', \'quota\')">quota</button><slot /></div>',
+const Navigation = defineComponent({
+  name: 'DomainNavigation',
+  props: ['active', 'domainId'],
+  emits: ['select'],
+  template: '<div><button class="qa-tab-overview" @click="$emit(\'select\', \'overview\')">overview</button><button class="qa-tab-quota" @click="$emit(\'select\', \'quota\')">quota</button><slot /></div>',
 })
 
 function mountView(tab = 'aliases') {
@@ -108,7 +108,7 @@ function mountView(tab = 'aliases') {
         VTooltip: Tooltip, VAlert: SlotWrapper, VList: true,
         VCard: SlotWrapper, VCardTitle: SlotWrapper, VCardText: SlotWrapper, VCardActions: SlotWrapper,
         VTable: SlotWrapper, VDialog: Dialog, VBtn: Button, VCheckboxBtn: Checkbox,
-        WorkspaceTabs: Tabs, VPagination: Pagination,
+        teleport: true, DomainNavigation: Navigation, VPagination: Pagination,
         VTextField: TextField, VSelect: SlotWrapper, VSwitch: SlotWrapper, VTextarea: SlotWrapper,
       },
     },
@@ -442,7 +442,7 @@ describe('domain DNS unsaved-change protection', () => {
     const wrapper = mountView('quota')
     await flushPromises()
     const quota = wrapper.findAllComponents({ name: 'VTextField' })
-      .find(field => field.props('label') === '新配额（GiB）')!
+      .find(field => field.props('label') === '存储配额')!
     await quota.find('input').setValue('2048')
     await flushPromises()
 

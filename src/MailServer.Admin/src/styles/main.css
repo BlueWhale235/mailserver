@@ -1,5 +1,5 @@
 /* =========================================================================
-   MailServer 管理中心 · 全局样式
+   MailServer 管理中心，全局样式
    设计令牌与通用组件风格（Vuetify 之上的精细化覆盖）
    ========================================================================= */
 
@@ -158,12 +158,6 @@ a { text-decoration: none; color: inherit; }
   backdrop-filter: saturate(180%) blur(8px);
 }
 
-.top-time {
-  font-size: 12px;
-  color: #7a879a;
-  margin-right: 24px;
-}
-
 /* -------------------------------------------------------------------------
    页面容器与页头
    ------------------------------------------------------------------------- */
@@ -184,13 +178,21 @@ a { text-decoration: none; color: inherit; }
 .page-header h1 {
   font-size: 26px;
   line-height: 1.25;
-  margin: 0 0 7px;
+  margin: 0;
   letter-spacing: -0.5px;
   color: var(--text);
 }
 
-.page-header p,
 .panel-head p { margin: 0; color: var(--text-secondary); font-size: 13px; }
+
+.domain-page-container .page-header { margin-bottom: 16px; }
+.domain-page-container .page-header h1 { font-size: 20px; }
+.domain-page-container .page-actions .bg-primary { color: #fff !important; }
+.domain-list-panel { padding: 24px; min-width: 0; }
+.domain-list-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.domain-list-filters .v-text-field { flex: 1 1 240px; min-width: 0; }
+.domain-list-filters .v-select { flex: 0 1 190px; min-width: 130px; }
+@media (max-width: 720px) { .domain-list-panel { padding: 12px; } }
 
 .page-actions { display: flex; align-items: center; gap: 10px; }
 
@@ -358,8 +360,8 @@ a { text-decoration: none; color: inherit; }
 .table-toolbar .v-select { max-width: 170px; }
 
 .v-table th {
-  font-size: 11px !important;
-  color: #7b8799 !important;
+  font-size: 12px !important;
+  color: #536176 !important;
   font-weight: 700 !important;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -367,7 +369,7 @@ a { text-decoration: none; color: inherit; }
 }
 
 .v-table td {
-  height: 68px !important;
+  height: 56px !important;
   font-size: 13px !important;
   border-color: #edf0f4 !important;
   color: var(--text);
@@ -400,9 +402,11 @@ a { text-decoration: none; color: inherit; }
 .breadcrumb {
   display: flex;
   align-items: center;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 6px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 16px;
+  line-height: 1.5;
   margin-bottom: 16px;
 }
 .breadcrumb a { color: #2765ca; }
@@ -533,7 +537,7 @@ a { text-decoration: none; color: inherit; }
   overflow: hidden;
 }
 
-.open-list article {
+.open-list .module-link {
   display: flex;
   align-items: center;
   gap: 16px;
@@ -542,8 +546,9 @@ a { text-decoration: none; color: inherit; }
   transition: background 0.12s ease;
   cursor: pointer;
 }
-.open-list article:last-child { border: 0; }
-.open-list article:hover { background: #fafcff; }
+.open-list .module-link:last-child { border: 0; }
+.open-list .module-link:hover { background: #fafcff; }
+.open-list .module-link:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
 
 .module-icon {
   width: 42px;
@@ -557,7 +562,8 @@ a { text-decoration: none; color: inherit; }
   flex: none;
 }
 
-.open-list article > div { flex: 1; min-width: 0; }
+.open-list .module-link > div { flex: 1; min-width: 0; }
+.module-chevron { display: grid; place-items: center; width: 40px; flex: none; }
 .open-list p { margin: 0; color: var(--text-muted); font-size: 12px; }
 
 .settings-list {
@@ -565,7 +571,7 @@ a { text-decoration: none; color: inherit; }
   grid-template-columns: 1fr 1fr;
   margin-top: 0;
 }
-.settings-list article:nth-child(odd) { border-right: 1px solid #edf0f4; }
+.settings-list .module-link:nth-child(odd) { border-right: 1px solid #edf0f4; }
 
 /* -------------------------------------------------------------------------
    辅助工具类
@@ -603,4 +609,17 @@ a { text-decoration: none; color: inherit; }
 @media (min-width: 2200px) {
   .page-container { max-width: 1920px; }
   .traffic-chart { height: 360px; }
+}
+
+.readiness-actions { display: flex; flex-wrap: wrap; }
+@media (max-width: 680px) {
+  .page-container { padding: 16px 12px 32px; min-width: 0; }
+  .page-header { flex-direction: column; gap: 10px; margin-bottom: 16px; }
+  .page-header h1 { font-size: 22px; }
+  .page-actions, .table-toolbar, .table-footer { flex-wrap: wrap; }
+  .table-toolbar .v-input { flex: 1 1 140px; }
+  .table-toolbar .v-spacer { display: none; }
+  .readiness-alert .v-alert__append { grid-column: 2 / -1; margin: 6px 0 0; }
+  .topbar .topbar-title { white-space: nowrap; }
+  .topbar .topbar-search { max-width: 160px; min-width: 0; }
 }

@@ -64,6 +64,10 @@ const sections: Array<{ key: SectionKey; title: string; description: string; ico
   { key: 'cache', title: '缓存优化', description: '用户登录缓存', icon: 'mdi-database-clock-outline' },
   { key: 'resources', title: '资源与性能', description: '内存档位与服务运行状态', icon: 'mdi-memory' },
 ]
+const affectedServices: Partial<Record<SectionKey, string>> = {
+  delivery: '投递 Worker', smtp: 'SMTP', relay: '中继收发通道', mailboxes: '此后创建的邮箱',
+  certificates: 'SMTP 与 IMAP 的 TLS 连接', resources: '邮件服务进程'
+}
 const systemFolders = ['INBOX', 'Sent', 'Drafts', 'Trash', 'Junk', 'Archives']
 
 const activeSection = ref<SectionKey>('delivery')
@@ -495,13 +499,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>全局设置</span>
-  </div>
-
-  <PageHeader title="全局设置" description="管理直接影响投递、SMTP、邮箱初始化与证书选择的运行参数">
+  <PageHeader title="全局设置">
     <v-chip v-if="dirtyCount" color="warning" variant="tonal" size="small">{{ dirtyCount }} 个分区未保存</v-chip>
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" :disabled="Boolean(savingSection)" @click="requestReload">重新加载</v-btn>
   </PageHeader>
@@ -516,7 +514,7 @@ onBeforeUnmount(() => {
         <i v-else-if="dirtySections.includes(section.key)" class="status-dot is-dirty" :title="`${section.title}有未保存修改`" />
         <v-icon v-else size="16" color="success">mdi-check-circle-outline</v-icon>
       </button>
-      <div class="nav-note"><v-icon size="17">mdi-information-outline</v-icon><span>保存仅作用于当前分区，不会重启 SMTP、IMAP 或 Worker 进程。</span></div>
+
     </nav>
 
     <v-card flat class="panel settings-panel">
@@ -569,7 +567,7 @@ onBeforeUnmount(() => {
             <v-text-field v-model.number="relay.idleTimeoutSeconds" label="无数据活动超时" type="number" min="1" max="3600" suffix="秒" :disabled="!can('settings.manage')" />
           </div>
           <p>收信容量由主服务器下发；中继连接后自动应用，修改后约 3 秒内更新。降低上限不会中断已有会话，直到连接数降至新上限前不再接收新连接。</p>
-          <p>状态：{{ relay.paired ? '已配对' : relay.pairingPending ? '等待配对' : '未配对' }} · {{ relayStatus?.connected ? '隧道已连接' : '隧道未连接' }} · 活动连接 {{ relayStatus?.activeStreams ?? 0 }}</p>
+          <p>状态：{{ relay.paired ? '已配对' : relay.pairingPending ? '等待配对' : '未配对' }}，{{ relayStatus?.connected ? '隧道已连接' : '隧道未连接' }}，活动连接 {{ relayStatus?.activeStreams ?? 0 }}</p>
           <p v-if="relay.receiveEnabled">容量下发：{{ relayStatus?.appliedInboundLimits
             && relayStatus.appliedInboundLimits.maxInboundConnections === relay.maxInboundConnections
             && relayStatus.appliedInboundLimits.maxConnectionsPerIp === relay.maxConnectionsPerIp
@@ -600,7 +598,7 @@ onBeforeUnmount(() => {
           <div class="folder-list">
             <div v-for="folder in mailboxes.defaultFolders" :key="folder.toLowerCase()" class="folder-row">
               <v-icon :color="isSystemFolder(folder) ? 'primary' : undefined">{{ isSystemFolder(folder) ? 'mdi-folder-lock-outline' : 'mdi-folder-outline' }}</v-icon>
-              <div><b>{{ folder }}</b><span>{{ isSystemFolder(folder) ? '系统文件夹 · 必须保留' : '自定义默认文件夹' }}</span></div>
+              <div><b>{{ folder }}</b><span>{{ isSystemFolder(folder) ? '系统文件夹，必须保留' : '自定义默认文件夹' }}</span></div>
               <v-chip v-if="isSystemFolder(folder)" size="x-small" variant="tonal">系统</v-chip>
               <v-btn v-else icon="mdi-delete-outline" variant="text" color="error" :aria-label="`移除默认文件夹 ${folder}`" @click="removeFolder(folder)" />
             </div>
@@ -668,7 +666,7 @@ onBeforeUnmount(() => {
           <div class="resource-status-heading"><h3>服务应用情况</h3><span>在线实例缓存估算 {{ formatBytes(onlineCacheBytes) }} / {{ formatBytes(resourceStatus.totalCacheBudgetBytes) }}</span></div>
           <div class="cache-processes">
             <details v-for="process in resourceStatus.processes" :key="process.processId" class="resource-process-detail">
-              <summary><b>{{ process.instanceName }}</b><span>{{ process.roles.join(' · ') }}</span><StatusPill :label="resourceState(process).label" :tone="resourceState(process).tone" /></summary>
+              <summary><b>{{ process.instanceName }}</b><span>{{ process.roles.join('、') }}</span><StatusPill :label="resourceState(process).label" :tone="resourceState(process).tone" /></summary>
               <dl v-if="process.usage">
                 <div><dt>配置缓存估算用量</dt><dd>{{ formatBytes(process.estimatedCacheBytes) }} / {{ formatBytes(process.usage.cacheBudgetBytes) }}</dd></div>
                 <div v-if="process.roles.includes('worker')"><dt>正在投递 / 并发上限</dt><dd>{{ process.usage.activeDeliveries }} / {{ process.usage.deliveryLimit }}</dd></div>
@@ -683,12 +681,12 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="activeSection === 'cache'">
           <v-alert v-if="!accountLoginCache.supported" type="info" variant="tonal" density="compact" class="mb-4">
-            此设置适用于单机 run all 模式。
+            用户登录缓存适用于单机 run all 模式。
           </v-alert>
           <div class="cache-setting-row">
             <div>
               <label for="account-login-cache-ttl">用户登录</label>
-              <p class="field-help">最长 365 天</p>
+              <p class="field-help">最大值：{{ maxAccountLoginCacheSeconds }}秒</p>
             </div>
             <v-text-field id="account-login-cache-ttl" v-model.number="accountLoginCache.ttlSeconds" type="number"
               min="1" :max="maxAccountLoginCacheSeconds" step="1" suffix="秒" hide-details="auto"
@@ -701,6 +699,7 @@ onBeforeUnmount(() => {
         <span v-if="currentDirty">当前分区有未保存修改</span><span v-else>当前分区已与服务器同步</span>
         <v-spacer />
         <v-btn variant="text" :disabled="!currentDirty || Boolean(savingSection)" @click="resetCurrent">撤销当前修改</v-btn>
+        <span v-if="currentDirty && affectedServices[activeSection]">生效范围：{{ affectedServices[activeSection] }}</span>
         <v-btn v-if="can('settings.manage')" color="primary" :loading="savingSection === activeSection" :disabled="!currentDirty || !currentValid || Boolean(savingSection)" @click="saveCurrent">保存当前设置</v-btn>
       </div>
     </v-card>
@@ -733,7 +732,7 @@ onBeforeUnmount(() => {
 .profile-grid b { font-size: 14px; }
 .profile-grid span, .profile-grid small, .resource-help { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
 .resource-custom-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 0 14px; }
-.resource-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; }
+.resource-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 14px; }
 .resource-advanced { margin: 4px 0 16px; }
 .resource-advanced summary, .resource-process-detail summary { cursor: pointer; }
 .resource-advanced > .resource-field-grid { padding-top: 16px; }
@@ -754,7 +753,6 @@ onBeforeUnmount(() => {
 .status-dot { width: 8px; height: 8px; border-radius: 50%; }
 .status-dot.is-dirty { background: #e9a23b; box-shadow: 0 0 0 4px #fff4de; }
 .status-dot.is-error { background: #d94a5c; box-shadow: 0 0 0 4px #ffedf0; }
-.nav-note { display: flex; align-items: flex-start; gap: 8px; padding: 14px; color: var(--text-muted); background: #f8fafc; font-size: 11px; line-height: 1.55; }
 .settings-panel { overflow: hidden; }
 .section-header { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 20px 22px; border-bottom: 1px solid var(--border); }
 .section-header > div { min-width: 0; }
@@ -807,7 +805,6 @@ onBeforeUnmount(() => {
   .settings-layout { grid-template-columns: 1fr; }
   .settings-nav { position: static; display: grid; grid-template-columns: repeat(2, 1fr); }
   .settings-nav button { border-right: 1px solid var(--border); }
-  .nav-note { grid-column: 1 / -1; }
   .certificate-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 700px) {

@@ -20,7 +20,7 @@ watch(page, () => { void load() }, { immediate: true })
 function search() { if (page.value === 1) void load(); else page.value = 1 }
 </script>
 <template>
-  <PageHeader title="账号和别名" description="选择已授权的邮件域，管理其中的账号和别名。" />
+  <PageHeader title="账号和别名" />
   <v-card flat class="panel pa-6">
     <form class="domain-search" @submit.prevent="search"><v-text-field v-model="query" label="搜索邮件域" hide-details clearable /><v-btn type="submit" color="primary" :disabled="loading">搜索</v-btn></form>
     <v-btn v-if="error" variant="text" @click="load">重试</v-btn>

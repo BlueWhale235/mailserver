@@ -97,7 +97,6 @@
   line-height: 1.2;
   letter-spacing: -.04em;
 }
-.login-subtitle { margin: 10px 0 30px; color: var(--login-muted); font-size: 14px; }
 
 .login-preview {
   display: flex;

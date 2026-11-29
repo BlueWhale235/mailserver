@@ -98,7 +98,7 @@ describe('message template editor', () => {
     await button(wrapper, '服务端预览').trigger('click')
     await flushPromises()
     expect(vi.mocked(api)).toHaveBeenCalledWith('/settings/message-templates/preview', expect.objectContaining({ method: 'POST' }))
-    expect(wrapper.text()).toContain('已按真实退信渲染链路通过服务端验证')
+    expect(wrapper.text()).toContain('服务端预览已更新')
     await button(wrapper, '恢复系统默认值').trigger('click')
     await button(wrapper, '载入默认值').trigger('click')
     await flushPromises()

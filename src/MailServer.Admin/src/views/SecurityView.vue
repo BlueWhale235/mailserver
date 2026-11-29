@@ -4,14 +4,11 @@ import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { inspectFirewallLines } from '../lib/firewallInput'
 import PageHeader from '../components/PageHeader.vue'
-import ConnectionProtectionPanel from '../components/ConnectionProtectionPanel.vue'
+import StatusPill from '../components/StatusPill.vue'
 import { api, jsonBody } from '../lib/api'
 import { useAuthStore } from '../stores/auth'
 interface Rule { id: string; cidr: string; note?: string; isEnabled: boolean }
 const auth = useAuthStore()
-const canReadQuarantine = computed(() => auth.permissions.fullAccess
-  || auth.permissions.allDomainPermissions.some(code => ['domain.read', 'domain.manage', 'domain.quarantine.read', 'domain.quarantine.manage'].includes(code))
-  || Object.entries(auth.permissions.domainPermissions).some(([code, ids]) => ids.length > 0 && ['domain.read', 'domain.manage', 'domain.quarantine.read', 'domain.quarantine.manage'].includes(code)))
 const rules = ref<Rule[]>([])
 const search = ref<string | null>('')
 const statusFilter = ref('all')
@@ -130,32 +127,25 @@ async function remove() {
   } catch (e) { showNotification('error', e instanceof Error ? e.message : '删除失败') }
   finally { saving.value = false }
 }
-onMounted(() => { if (auth.can('firewall.read')) void load() })
+onMounted(() => void load())
 </script>
 
 <template>
-  <PageHeader title="邮件安全" description="管理 IP 防火墙规则与安全配置">
-    <v-btn v-if="canReadQuarantine" to="/security/quarantine" variant="outlined" prepend-icon="mdi-email-lock-outline">隔离区</v-btn>
-    <v-btn v-if="auth.can('firewall.read')" :loading="busy" :disabled="saving" @click="load">刷新</v-btn>
-    <v-btn v-if="auth.can('firewall.manage')" color="primary" prepend-icon="mdi-plus" @click="edit(null)">新建防火墙规则</v-btn>
-  </PageHeader>
-  <section v-if="auth.can('firewall.read')" class="panel">
-    <div class="panel-head"><div><h2>IP 防火墙</h2><p>启用的规则将拦截匹配来源的连接，请核对网段范围。</p></div><span>{{ totalCount }} 条规则</span></div>
-    <div class="table-toolbar"><v-text-field v-model="search" label="筛选 IP 或备注" clearable hide-details/><v-select v-model="statusFilter" label="规则状态" :items="[{ title: '全部状态', value: 'all' }, { title: '已启用', value: 'enabled' }, { title: '已禁用', value: 'disabled' }]" hide-details/><v-select v-model="pageSize" label="每页" :items="[20, 50, 100]" hide-details/><span class="text-caption">共 {{ totalCount }} 条</span></div>
+  <section v-if="auth.can('firewall.read')" class="panel security-panel">
+    <PageHeader title="IP 防火墙">
+      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="busy" :disabled="saving" @click="load()">刷新</v-btn>
+      <v-btn v-if="auth.can('firewall.manage')" color="primary" prepend-icon="mdi-plus" @click="edit(null)">新建防火墙规则</v-btn>
+    </PageHeader>
+    <div class="domain-list-filters"><v-text-field v-model="search" label="搜索 IP / CIDR 或备注" prepend-inner-icon="mdi-magnify" clearable hide-details/><v-select v-model="statusFilter" label="规则状态" :items="[{ title: '全部状态', value: 'all' }, { title: '已启用', value: 'enabled' }, { title: '已禁用', value: 'disabled' }]" hide-details/><v-select v-model="pageSize" label="每页" :items="[20, 50, 100]" hide-details/></div>
     <v-progress-linear v-if="busy" indeterminate/>
     <v-table><thead><tr><th>IP / CIDR</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody>
-      <tr v-for="rule in rules" :key="rule.id"><td>{{ rule.cidr }}</td><td>{{ rule.note || '—' }}</td><td>{{ rule.isEnabled ? '已启用' : '已禁用' }}</td><td><template v-if="auth.can('firewall.manage')"><v-btn variant="text" @click="edit(rule)">编辑</v-btn><v-btn variant="text" color="error" @click="requestDelete(rule)">删除</v-btn></template></td></tr>
+      <tr v-for="rule in rules" :key="rule.id"><td>{{ rule.cidr }}</td><td>{{ rule.note || '—' }}</td><td><StatusPill :label="rule.isEnabled ? '已启用' : '已停用'" :tone="rule.isEnabled ? 'success' : 'neutral'" /></td><td><template v-if="auth.can('firewall.manage')"><v-btn variant="text" @click="edit(rule)">编辑</v-btn><v-btn variant="text" color="error" @click="requestDelete(rule)">删除</v-btn></template></td></tr>
       <tr v-if="!rules.length && !busy"><td colspan="4">{{ error ? '规则加载失败，请刷新重试' : search ? '没有匹配的规则' : '尚未配置防火墙规则' }}</td></tr>
     </tbody></v-table>
-    <div class="table-footer"><span>第 {{ page }} / {{ pageCount }} 页</span><v-pagination v-model="page" :length="pageCount" density="compact"/></div>
+    <div class="table-footer"><span>共 {{ totalCount }} 条规则</span><v-pagination v-model="page" :length="pageCount" density="compact"/></div>
   </section>
   <v-alert v-else type="info" variant="tonal">当前账号没有查看防火墙的权限。</v-alert>
-  <ConnectionProtectionPanel/>
-  <div class="d-flex ga-3 mt-5">
-    <v-btn v-if="auth.can('settings.read')" to="/system/plugins" variant="outlined">插件配置</v-btn>
-    <v-btn v-if="auth.can('audit.read')" to="/system/audit" variant="outlined">审计日志</v-btn>
-    <v-btn v-if="auth.can('settings.read')" to="/system/settings" variant="outlined">全局安全设置</v-btn>
-  </div>
+
   <v-dialog v-model="editor" max-width="640" persistent scrollable><v-card :title="target ? '编辑防火墙规则' : '新建防火墙规则'"><v-form @submit.prevent="save"><v-card-text>
     <v-text-field v-model="form.note" label="备注" placeholder="例如：异常连接来源" :readonly="saving" class="mb-6"/>
     <v-textarea v-model="form.cidr" label="IP / CIDR（一行一个）" :placeholder="'192.0.2.10\n198.51.100.0/24\n2001:db8::/64'" rows="7" :hide-details="false" :error-messages="form.cidr ? inputCheck.errors : []" :readonly="!!target || saving" class="mb-4"/>

@@ -68,9 +68,9 @@ function mountWorkspace(realInputs = false) {
     props: { domainId: 'domain-1', domainName: 'example.test', canManage: true },
     global: { plugins: realInputs ? [createVuetify({ components: { VForm, VTextField } })] : [], stubs: {
       StatusPill, VIcon: true, VSpacer: true, VProgressLinear: true, VAlert: SlotWrapper,
-      VCard: SlotWrapper, VCardText: true, VCardActions: true, VSwitch: true,
+      PageHeader: SlotWrapper, VTable: SlotWrapper, VCard: SlotWrapper, VCardText: true, VCardActions: true, VSwitch: true,
       VBtn: Button, VTextField: realInputs ? false : TextField, VSelect: true, VCombobox: true, VTooltip: Tooltip,
-      VForm: realInputs ? false : SlotWrapper,
+      VForm: realInputs ? false : SlotWrapper, VPagination: true,
     } },
   })
   mounted.push(wrapper)
@@ -103,6 +103,32 @@ beforeEach(() => {
 afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.unstubAllGlobals() })
 
 describe('mail rule workspace safeguards', () => {
+  it('keeps global priorities and reorders across page boundaries', async () => {
+    const [rule] = rulesFor('Incoming')
+    const rules = Array.from({ length: 21 }, (_, index) => ({
+      ...rule, id: `rule-${index + 1}`, name: `测试规则 ${index + 1}`,
+    }))
+    vi.mocked(api).mockImplementation(apiHandler(() => rules))
+    const wrapper = mountWorkspace()
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(20)
+    expect(wrapper.text()).toContain('共 21 条规则，每页 20 条')
+
+    wrapper.getComponent({ name: 'VPagination' }).vm.$emit('update:modelValue', 2)
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('tbody td').text()).toBe('21')
+    await rowButton(wrapper, '上移规则')!.trigger('click')
+
+    expect(api).toHaveBeenCalledWith('/domains/domain-1/rules/order', {
+      method: 'PUT',
+      body: JSON.stringify({
+        direction: 'Incoming',
+        ruleIds: [...rules.slice(0, 19).map(item => item.id), 'rule-21', 'rule-20'],
+      }),
+    })
+  })
+
   it('disables real Vuetify inputs during a pending save and restores the draft after failure', async () => {
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
     const wrapper = mountWorkspace(true)

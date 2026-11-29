@@ -8,8 +8,8 @@ const open = ref(false)
 const busy = ref(false)
 const data = ref<{ directMxAttentionDomains: number; directMxUncheckedDomains: number; expiringCertificates: number; failedDeliveries: number } | null>(null)
 const alerts = computed(() => data.value ? [
-  { count: data.value.directMxAttentionDomains, title: '个域 Direct MX 检查失败', to: '/domains' },
-  { count: data.value.directMxUncheckedDomains, title: '个域尚未完成检查', to: '/domains' },
+  { count: data.value.directMxAttentionDomains, title: '个域 Direct MX 检查失败', to: '/domains?readiness=Unhealthy' },
+  { count: data.value.directMxUncheckedDomains, title: '个域尚未完成检查', to: '/domains?readiness=PendingConfiguration' },
   { count: data.value.expiringCertificates, title: '张证书将在 30 天内到期', to: '/domains' },
   { count: data.value.failedDeliveries, title: '封邮件投递失败', to: '/delivery' },
 ].filter(a => a.count > 0) : [])

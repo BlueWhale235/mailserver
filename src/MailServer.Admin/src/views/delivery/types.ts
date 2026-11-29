@@ -1,6 +1,8 @@
 export type DeliveryStatus = 'Pending' | 'Processing' | 'Delivered' | 'Deferred' | 'Failed'
 
 export interface DeliveryJob {
+  traceId?: string | null
+  internetMessageId?: string | null
   id: string
   sender: string
   recipient: string
@@ -61,7 +63,7 @@ export interface PagedResult<T> {
   totalCount: number
 }
 
-export type DeliveryWorkspace = 'queue' | 'history' | 'bounces'
+export type DeliveryWorkspace = 'queue' | 'history' | 'bounces' | 'operations'
 
 export type TlsReportStatus = 'Pending' | 'Retrying' | 'Failed' | 'Completed'
 

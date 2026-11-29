@@ -68,7 +68,7 @@ async function submit() {
         <span>MailServer</span>
       </div>
       <div class="login-visual__art"><LoginIllustration /></div>
-      <p class="login-visual__note">专业邮件管理 · Direct MX</p>
+      <p class="login-visual__note">邮件管理控制台</p>
     </section>
 
     <section class="login-workspace" aria-labelledby="login-title">
@@ -79,7 +79,6 @@ async function submit() {
         </div>
 
         <h1 id="login-title">登录控制台</h1>
-        <p class="login-subtitle">使用管理员账号继续</p>
 
         <div v-if="previewMode" class="login-preview" role="status">
           <span>预览环境</span>
@@ -150,7 +149,7 @@ async function submit() {
           <v-btn type="submit" block :loading="loading" :disabled="loading" class="login-submit">
             登录控制台
           </v-btn>
-          <p class="login-security-note">仅限授权管理员访问</p>
+          
         </v-form>
       </div>
     </section>

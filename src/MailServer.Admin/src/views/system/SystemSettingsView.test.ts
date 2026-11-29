@@ -37,7 +37,7 @@ const TextField = defineComponent({
   name: 'VTextField',
   props: ['modelValue', 'label'],
   emits: ['update:modelValue'],
-  template: '<label>{{ label }}<input :value="modelValue" @input="$emit(`update:modelValue`, Number($event.target.value))" /></label>',
+  template: '<label>{{ label }}<input :value="modelValue" @input="$emit(`update:modelValue`, $event.target.value)" /></label>',
 })
 
 function deferred<T>() {
@@ -121,6 +121,7 @@ describe('system settings safeguards', () => {
     expect(save.attributes('disabled')).toBeDefined()
     await field.find('input').setValue('31536000')
     expect(save.attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('最大值：31536000秒')
     await save.trigger('click')
     await flushPromises()
     expect(api).toHaveBeenCalledWith('/settings/cache/account-login',
@@ -176,7 +177,7 @@ describe('system settings safeguards', () => {
     const cacheField = wrapper.findAllComponents(TextField).find(x => x.props('label') === '配置缓存总预算（MiB）')!
     cacheField.vm.$emit('update:modelValue', 96)
     await nextTick()
-    expect(wrapper.text()).toContain('自定义（基于大型 · 16 GB 以上）')
+    expect(wrapper.text()).toContain('自定义（基于大型（16 GB 以上））')
     await wrapper.findAll('button').find(x => x.text() === '恢复该预设')!.trigger('click')
     expect(wrapper.find('.cache-summary').text()).toContain('128.00 MiB')
     expect(wrapper.text()).toContain('当前分区有未保存修改')

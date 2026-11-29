@@ -42,7 +42,7 @@ async function loadRaw() {
   const version = requestVersion
   rawLoading.value = true
   try {
-    const result = await api<DeliveryRawMessage>(queuePath('/' + props.job.id + '/raw'))
+    const result = await api<DeliveryRawMessage>(queuePath('/' + props.job.id + '/raw?headersOnly=true'))
     if (version === requestVersion) raw.value = result
   }
   catch (cause) { if (version === requestVersion) showNotification('error', cause instanceof Error ? cause.message : '原始邮件加载失败') }
@@ -58,7 +58,7 @@ function close() { emit('update:modelValue', false) }
 
 function downloadRaw() {
   if (!raw.value) return
-  const url = globalThis.URL.createObjectURL(new globalThis.Blob([raw.value.content], { type: 'message/rfc822;charset=utf-8' }))
+  const url = globalThis.URL.createObjectURL(new globalThis.Blob([raw.value.content], { type: 'text/plain;charset=utf-8' }))
   const anchor = globalThis.document.createElement('a')
   anchor.href = url
   anchor.download = raw.value.fileName
@@ -106,7 +106,7 @@ onBeforeUnmount(() => { ++requestVersion })
               <div><span>创建时间</span><b>{{ formatDate(job.createdAt) }}</b></div>
               <div><span>最近更新</span><b>{{ formatDate(job.updatedAt) }}</b></div>
               <div><span>尝试次数</span><b>{{ job.attempts }}</b></div>
-              <div><span>下次动作</span><b>{{ job.status === 'Pending' || job.status === 'Deferred' ? formatDate(job.nextAttemptAt) : '无需重试' }}</b></div>
+              <div><span>下次动作</span><b>{{ job.status === 'Pending' || job.status === 'Deferred' ? formatDate(job.nextAttemptAt) : '未安排自动重试' }}</b></div>
             </div>
 
             <v-progress-linear v-if="attemptsLoading" indeterminate color="primary" class="mt-6" />
@@ -125,18 +125,19 @@ onBeforeUnmount(() => { ++requestVersion })
                 <div class="attempt-marker"><v-icon size="16">{{ attempt.succeeded ? 'mdi-check' : attempt.permanentFailure ? 'mdi-close' : 'mdi-clock-outline' }}</v-icon></div>
                 <article>
                   <header>
-                    <div><b>第 {{ attempt.attemptNumber }} 次 · {{ stageLabels[attempt.stage] || attempt.stage }}</b><span>{{ formatDate(attempt.createdAt) }}</span></div>
+                    <div><b>第 {{ attempt.attemptNumber }} 次尝试： {{ stageLabels[attempt.stage] || attempt.stage }}</b><span>{{ formatDate(attempt.createdAt) }}</span></div>
                     <StatusPill :label="attempt.succeeded ? '成功' : attempt.permanentFailure ? '永久失败' : '临时失败'" :tone="attempt.succeeded ? 'success' : attempt.permanentFailure ? 'danger' : 'warning'" />
                   </header>
                   <div class="attempt-grid">
                     <div><span>MX 主机</span><b>{{ attempt.mxHost || '尚未解析' }}</b><small>{{ attempt.remoteAddress || '无远端地址' }}</small></div>
-                    <div><span>SMTP 响应</span><b>{{ [attempt.smtpStatusCode, attempt.enhancedStatusCode].filter(Boolean).join(' · ') || '—' }}</b><small>{{ attempt.failureCategory || '无失败分类' }}</small></div>
+                    <div><span>SMTP 响应</span><b>{{ [attempt.smtpStatusCode, attempt.enhancedStatusCode].filter(Boolean).join(' ') || '—' }}</b><small>{{ attempt.failureCategory || '无失败分类' }}</small></div>
                     <div><span>TLS</span><b>{{ attempt.tlsProtocol || '未建立 TLS' }}</b><small>{{ attempt.tlsCipherSuite || '—' }}</small></div>
-                    <div><span>耗时</span><b>{{ attempt.durationMilliseconds.toLocaleString('zh-CN') }} ms</b><small>{{ attempt.nextRetryAt ? `下次 ${formatDate(attempt.nextRetryAt)}` : '无后续重试' }}</small></div>
+                    <div><span>耗时</span><b>{{ attempt.durationMilliseconds.toLocaleString('zh-CN') }} ms</b><small>{{ attempt.nextRetryAt ? `下次 ${formatDate(attempt.nextRetryAt)}` : '未安排自动重试' }}</small></div>
                   </div>
+                  <p v-if="!attempt.succeeded && attempt.enhancedStatusCode === '5.1.1'"><strong>收件地址不存在。</strong>请核对收件人地址，修正后重新发送。</p>
                   <p v-if="attempt.response" class="attempt-response">{{ attempt.response }}</p>
                   <details v-if="attempt.sessionSummary" class="session-summary">
-                    <summary>查看会话摘要 <span v-if="attempt.sessionSummary.includes('[敏感信息已脱敏]')">· 已脱敏</span><span v-if="attempt.sessionSummary.includes('[摘要已截断至 64 KiB]')">· 已截断</span></summary>
+                    <summary>查看会话摘要 <span v-if="attempt.sessionSummary.includes('[敏感信息已脱敏]')">（已脱敏）</span><span v-if="attempt.sessionSummary.includes('[摘要已截断至 64 KiB]')">（已截断）</span></summary>
                     <pre>{{ attempt.sessionSummary }}</pre>
                   </details>
                 </article>
@@ -148,8 +149,8 @@ onBeforeUnmount(() => { ++requestVersion })
         <v-window-item value="message">
           <v-card-text class="raw-message-content">
             <div class="raw-message-toolbar">
-              <div><b>原始 MIME 邮件</b><span>仅对具备队列读取权限的管理员开放；预览环境正文已脱敏。</span></div>
-              <v-btn variant="outlined" prepend-icon="mdi-download-outline" :disabled="!raw" @click="downloadRaw">下载 .eml</v-btn>
+              <div><b>原始邮件头</b></div>
+              <v-btn variant="outlined" prepend-icon="mdi-download-outline" :disabled="!raw" @click="downloadRaw">下载邮件头</v-btn>
             </div>
             <v-progress-linear v-if="rawLoading" indeterminate color="primary" />
             <pre v-else-if="raw" class="raw-message">{{ raw.content }}</pre>

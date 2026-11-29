@@ -162,6 +162,6 @@ it('labels a sanitized and truncated delivery session summary', async () => {
   mounted.push(wrapper)
   await flushPromises()
   expect(wrapper.text()).toContain('查看会话摘要')
-  expect(wrapper.text()).toContain('· 已脱敏')
-  expect(wrapper.text()).toContain('· 已截断')
+  expect(wrapper.text()).toContain('（已脱敏）')
+  expect(wrapper.text()).toContain('（已截断）')
 })

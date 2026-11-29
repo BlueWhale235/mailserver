@@ -117,7 +117,7 @@ describe('administrator management safeguards', () => {
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '授权')!.trigger('click')
     await flushPromises()
-    const grantsDialog = wrapper.findAll('.qa-dialog').find(dialog => dialog.text().includes('编辑授权 · operator'))!
+    const grantsDialog = wrapper.findAll('.qa-dialog').find(dialog => dialog.text().includes('编辑授权：operator'))!
     expect(grantsDialog.findAll('button').find(button => button.text() === '保存授权')!.attributes('disabled')).toBeDefined()
     await grantsDialog.find('.qa-change-grants').trigger('click')
     await wrapper.vm.$nextTick()

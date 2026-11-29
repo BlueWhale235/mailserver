@@ -26,11 +26,19 @@ interface PagedResult<T> {
   totalCount: number
 }
 
+const props = defineProps<{ readiness?: unknown }>()
+function initialDnsFilter(value: unknown) {
+  return value === 'Unhealthy' || value === 'PendingConfiguration' ? value : null
+}
 const rows = ref<Domain[]>([])
 const selected = ref<string[]>([])
 const search = ref<string | null>('')
-const activeFilter = ref<boolean | null>(null)
-const dnsFilter = ref<string | null>(null)
+const activeFilter = ref<boolean | null>(initialDnsFilter(props.readiness) ? true : null)
+const dnsFilter = ref<string | null>(initialDnsFilter(props.readiness))
+watch(() => props.readiness, value => {
+  dnsFilter.value = initialDnsFilter(value)
+  activeFilter.value = dnsFilter.value ? true : null
+})
 const page = ref(1)
 const pageSize = 20
 const totalCount = ref(0)
@@ -50,7 +58,7 @@ const allSelected = computed(() => rows.value.length > 0 && rows.value.every(ite
 const activeDeleteTargets = computed(() => deleteTargets.value.filter(item => item.isActive))
 const activeItems = [
   { title: '全部状态', value: null },
-  { title: '运行中', value: true },
+  { title: '已启用', value: true },
   { title: '已停用', value: false },
 ]
 const dnsItems = [
@@ -186,37 +194,39 @@ onMounted(loadDomains)
 </script>
 
 <template>
-  <PageHeader title="域与邮箱" description="管理邮件域、邮箱账号、别名与 Direct MX 配置">
-    <v-btn v-if="can('domain.manage')" variant="outlined" prepend-icon="mdi-dns-outline" :disabled="!selected.length || loading || deleteBusy" :loading="batchLoading" @click="runDnsChecks">检查所选域</v-btn>
-    <v-btn v-if="can('domain.manage')" variant="outlined" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || loading || batchLoading || deleteBusy" @click="openDelete">删除所选</v-btn>
-    <v-btn v-if="can('domain.manage')" color="primary" prepend-icon="mdi-plus" to="/domains/new">添加域</v-btn>
+  <PageHeader title="域与邮箱">
+    <v-btn icon="mdi-refresh" variant="text" aria-label="刷新域列表" :loading="loading" @click="loadDomains" />
+    <v-btn v-if="can('domain.manage')" class="add-domain-button" color="primary" prepend-icon="mdi-plus" to="/domains/new">添加域</v-btn>
   </PageHeader>
   <v-card flat class="panel table-panel">
     <div class="table-toolbar">
       <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索域名或邮件主机" hide-details density="compact" clearable :disabled="batchLoading || deleteBusy" />
-      <v-select v-model="activeFilter" :items="activeItems" hide-details density="compact" :disabled="batchLoading || deleteBusy" />
-      <v-select v-model="dnsFilter" :items="dnsItems" hide-details density="compact" :disabled="batchLoading || deleteBusy" />
-      <v-spacer />
-      <v-btn icon="mdi-refresh" variant="text" aria-label="刷新域列表" :loading="loading" @click="loadDomains" />
+      <v-select v-model="activeFilter" aria-label="启用状态" :items="activeItems" hide-details density="compact" :disabled="batchLoading || deleteBusy" />
+      <v-select v-model="dnsFilter" aria-label="Direct MX 就绪状态" :items="dnsItems" hide-details density="compact" :disabled="batchLoading || deleteBusy" />
     </div>
     <v-table>
-      <thead><tr><th><v-checkbox-btn :model-value="allSelected" :disabled="loading || batchLoading || deleteBusy" aria-label="选择当前页" @update:model-value="toggleAll" /></th><th>域名</th><th>服务状态</th><th>DIRECT MX</th><th>邮箱</th><th>证书有效期</th><th>存储配额</th><th></th></tr></thead>
+      <thead><tr><th><v-checkbox-btn :model-value="allSelected" :disabled="loading || batchLoading || deleteBusy" aria-label="选择当前页" @update:model-value="toggleAll" /></th><th>域名</th><th>启用状态</th><th>DIRECT MX</th><th>邮箱</th><th>证书有效期</th><th>存储配额</th><th>操作</th></tr></thead>
       <tbody>
         <tr v-if="loading"><td colspan="8"><v-progress-linear indeterminate color="primary" /></td></tr>
         <tr v-else-if="!rows.length"><td colspan="8" class="text-center py-10 text-medium-emphasis">没有符合条件的邮件域</td></tr>
         <tr v-for="domain in rows" v-else :key="domain.id">
           <td><v-checkbox-btn :model-value="selected.includes(domain.id)" :disabled="batchLoading || deleteBusy" :aria-label="`选择 ${domain.name}`" @update:model-value="value => toggleOne(domain.id, value)" /></td>
-          <td><router-link :to="`/domains/${domain.id}`" class="domain-link">{{ domain.name }}</router-link><small>{{ domain.mailHostName || '未配置邮件主机' }}</small></td>
-          <td><StatusPill :label="domain.isActive ? '运行中' : '已停用'" :tone="domain.isActive ? 'success' : 'neutral'" /></td>
+          <td><router-link :to="`/domains/${domain.id}`" class="domain-link">{{ domain.name }}</router-link></td>
+          <td><StatusPill :label="domain.isActive ? '已启用' : '已停用'" :tone="domain.isActive ? 'success' : 'neutral'" /></td>
           <td><StatusPill v-bind="dnsPresentation(domain.dnsStatus)" /><small v-if="domain.dnsCheckedAt">{{ new Date(domain.dnsCheckedAt).toLocaleString('zh-CN') }}</small></td>
-          <td>{{ domain.accountCount }}</td>
+          <td><router-link v-if="can('domain.account.read', domain.id) || can('domain.alias.read', domain.id)" :to="`/domains/${domain.id}/accounts`" :aria-label="`查看 ${domain.name} 的 ${domain.accountCount} 个邮箱`">{{ domain.accountCount }}</router-link><span v-else>{{ domain.accountCount }}</span></td>
           <td>{{ domain.certificateNotAfter ? new Date(domain.certificateNotAfter).toLocaleDateString('zh-CN') : '未配置' }}</td>
           <td><div class="quota"><v-progress-linear :model-value="domain.quotaBytes ? domain.usedBytes / domain.quotaBytes * 100 : 0" height="5" rounded /><small>{{ bytes(domain.usedBytes) }} / {{ bytes(domain.quotaBytes) }}</small></div></td>
-          <td><v-btn :to="`/domains/${domain.id}`" icon="mdi-chevron-right" variant="text" :aria-label="`打开 ${domain.name}`" /></td>
+          <td><v-btn :to="`/domains/${domain.id}`" size="small" color="primary" variant="text" :aria-label="`打开 ${domain.name}`">管理域</v-btn></td>
         </tr>
       </tbody>
     </v-table>
-    <div class="table-footer"><span>共 {{ totalCount }} 个域<span v-if="selected.length"> · 已选择 {{ selected.length }} 个</span></span><v-pagination v-model="page" :length="pageCount" density="compact" /></div>
+    <div class="table-footer domain-footer">
+      <div class="batch-tools"><span v-if="selected.length">已选择 {{ selected.length }} 个域</span>
+    <v-btn v-if="can('domain.manage')" variant="outlined" prepend-icon="mdi-dns-outline" :disabled="!selected.length || loading || deleteBusy" :loading="batchLoading" @click="runDnsChecks">检查所选域</v-btn>
+    <v-btn v-if="can('domain.manage')" variant="outlined" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || loading || batchLoading || deleteBusy" @click="openDelete">删除所选</v-btn>
+      </div>
+      <span>共 {{ totalCount }} 个域</span><v-pagination v-model="page" :length="pageCount" density="compact" /></div>
   </v-card>
 
   <v-dialog v-model="deleteOpen" max-width="580" :persistent="deleteBusy">
@@ -224,7 +234,7 @@ onMounted(loadDomains)
       <v-card-text>
         <v-alert type="error" variant="tonal" class="mb-4">即将删除 {{ deleteTargets.length }} 个邮件域。对应邮箱、别名、规则与证书会进入清理流程，客户端将立即无法收发邮件。</v-alert>
         <v-alert v-if="activeDeleteTargets.length" type="warning" variant="tonal" class="mb-4">所选域中有 {{ activeDeleteTargets.length }} 个仍在运行。请取消操作，进入对应域详情停用服务后再删除。</v-alert>
-        <ul class="delete-targets mb-4"><li v-for="domain in deleteTargets.slice(0, 5)" :key="domain.id">{{ domain.name }}<span v-if="domain.isActive">（运行中，不能删除）</span></li><li v-if="deleteTargets.length > 5">以及其他 {{ deleteTargets.length - 5 }} 个域</li></ul>
+        <ul class="delete-targets mb-4"><li v-for="domain in deleteTargets.slice(0, 5)" :key="domain.id">{{ domain.name }}<span v-if="domain.isActive">（已启用，请先停用）</span></li><li v-if="deleteTargets.length > 5">以及其他 {{ deleteTargets.length - 5 }} 个域</li></ul>
         <template v-if="!activeDeleteTargets.length"><p class="mb-3">请输入「删除所选域」确认操作。</p><v-text-field v-model="deleteConfirm" label="确认文字" autocomplete="off" :readonly="deleteBusy" autofocus /></template>
       </v-card-text>
       <v-card-actions><v-spacer /><v-btn :disabled="deleteBusy" @click="deleteOpen = false">取消</v-btn><v-btn color="error" :loading="deleteBusy" :disabled="activeDeleteTargets.length > 0 || deleteConfirm !== '删除所选域'" @click="confirmDelete">确认删除</v-btn></v-card-actions>
@@ -233,5 +243,9 @@ onMounted(loadDomains)
 </template>
 
 <style scoped>
+.add-domain-button.bg-primary { color: #fff !important; }
+.batch-tools, .domain-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.batch-tools { margin-right: auto; }
+
 .delete-targets { max-height: 160px; overflow: auto; padding-left: 22px; color: var(--text-secondary); }
 </style>

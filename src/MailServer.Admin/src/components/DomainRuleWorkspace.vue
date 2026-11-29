@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import PageHeader from './PageHeader.vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import StatusPill from './StatusPill.vue'
 import { api, jsonBody } from '../lib/api'
@@ -75,6 +76,7 @@ const sections: Array<{ key: SectionKey; title: string; description: string; ico
 
 const route = useRoute()
 const router = useRouter()
+const isCreatePage = computed(() => route.name === 'domain-rule-create')
 const sectionKeys: SectionKey[] = ['incoming', 'outgoing']
 function normalizeSection(value: unknown): SectionKey {
   return sectionKeys.includes(value as SectionKey) ? value as SectionKey : 'incoming'
@@ -94,6 +96,7 @@ watch(() => route.params.section, value => {
   if (next !== activeSection.value) activeSection.value = next
 })
 watch(activeSection, value => {
+  if (isCreatePage.value) return
   const clean = !('tab' in route.query) && !('section' in route.query)
   if (route.params.tab === 'rules' && String(route.params.section ?? '') === value && clean) return
   void router.replace(rulesLocation(value))
@@ -104,6 +107,11 @@ const isIncoming = computed(() => direction.value === 'Incoming')
 const currentSection = computed(() => sections.find(section => section.key === activeSection.value)!)
 
 const rules = ref<MailRule[]>([])
+const pageSize = 20
+const page = ref(1)
+const pageCount = computed(() => Math.max(1, Math.ceil(rules.value.length / pageSize)))
+const pageOffset = computed(() => (page.value - 1) * pageSize)
+const pageRules = computed(() => rules.value.slice(pageOffset.value, pageOffset.value + pageSize))
 const folders = ref<FolderCoverage[]>([])
 const loading = ref(false)
 const saving = ref(false)
@@ -162,6 +170,7 @@ async function load() {
   const domainId = props.domainId
   const directionValue = direction.value
   const key = `${domainId}:${directionValue}`
+  const creating = isCreatePage.value
   loading.value = true
   // 立即清空旧结果，避免切换分区/域后仍能对旧记录发起操作。
   rules.value = []
@@ -169,11 +178,12 @@ async function load() {
   loadedKey.value = ''
   try {
     const [nextRules, nextFolders] = await Promise.all([
-      api<MailRule[]>(`/domains/${domainId}/rules?direction=${directionValue}`),
+      creating ? [] : api<MailRule[]>(`/domains/${domainId}/rules?direction=${directionValue}`),
       api<FolderCoverage[]>(`/domains/${domainId}/rule-folders`),
     ])
     if (unmounted || token !== loadToken) return
     rules.value = nextRules
+    page.value = Math.min(page.value, pageCount.value)
     folders.value = nextFolders
     loadedKey.value = key
   } catch (cause) {
@@ -186,20 +196,9 @@ async function load() {
   }
 }
 
-watch([activeSection, () => props.domainId], () => {
-  closeEditor()
-  void load()
-}, { immediate: true })
-
-/** 切换收信/发信分区：先落 URL，未保存草稿在路由守卫里确认。 */
-function requestSectionChange(key: SectionKey) {
-  if (saving.value || key === activeSection.value) return
-  void router.replace(rulesLocation(key))
-}
-
 onBeforeRouteUpdate((to, from) => {
-  const paramsChanged = to.params.id !== from.params.id || to.params.tab !== from.params.tab || to.params.section !== from.params.section
-  if (!paramsChanged) return true
+  const samePage = to.name === from.name && to.params.id === from.params.id && to.params.tab === from.params.tab && to.params.section === from.params.section
+  if (samePage) return true
   if (saving.value) return false
   return confirmDiscardDraft(`「${currentSection.value.title}」还有未保存的修改，离开后将丢失。确定离开吗？`)
 })
@@ -332,6 +331,10 @@ function closeEditor() {
 
 function requestCloseEditor() {
   if (saving.value) return
+  if (isCreatePage.value) {
+    void router.replace(rulesLocation(activeSection.value))
+    return
+  }
   if (!confirmDiscardDraft('当前规则还有未保存的修改，返回列表后将丢失。确定返回吗？')) return
   closeEditor()
 }
@@ -387,7 +390,7 @@ function changeActionKind(action: RuleAction, kind: string) {
 const moveFolder = computed(() => actions.value.find(action => action.kind === 'MoveToFolder')?.values[0] ?? '')
 
 async function save() {
-  if (!editorValid.value || saving.value) return
+  if (!props.canManage || !editorValid.value || saving.value) return
   // 请求开始时固定目标域、规则 ID、方向与文案，避免保存期间切换页面后串写。
   const domainId = props.domainId
   const ruleId = editingId.value
@@ -408,6 +411,11 @@ async function save() {
     if (unmounted) return
     showNotification('success', ruleId ? `${sectionTitle}已保存。` : `${sectionTitle}已创建。`)
     closeEditor()
+    if (isCreatePage.value) {
+      saving.value = false
+      await router.replace(rulesLocation(activeSection.value))
+      return
+    }
     await load()
   } catch (cause) {
     if (unmounted) return
@@ -479,7 +487,7 @@ function actionSummary(rule: MailRule) {
   return rule.actions.map(action => {
     const label = ruleActionLabel(action.kind, rule.direction)
     return action.values.length ? `${label}：${action.values.join('、')}` : label
-  }).join(' · ')
+  }).join('、')
 }
 
 function normalizeTagValues(value: unknown): string[] {
@@ -502,71 +510,80 @@ function actionPairError() {
 function conditionRowError(condition: RuleCondition) {
   return conditionError(condition)
 }
+watch([activeSection, () => props.domainId, isCreatePage], () => {
+  page.value = 1
+  if (isCreatePage.value) openEditor()
+  else closeEditor()
+  void load()
+}, { immediate: true })
 </script>
 
 <template>
   <div class="rule-page">
-    <nav class="rule-nav" aria-label="收发信规则分区">
-      <button v-for="section in sections" :key="section.key" type="button" :class="{ active: activeSection === section.key }" :disabled="saving" @click="requestSectionChange(section.key)">
-        <v-icon size="20">{{ section.icon }}</v-icon>
-        <span><b>{{ section.title }}</b><small>{{ section.description }}</small></span>
-        <v-icon size="16">mdi-chevron-right</v-icon>
-      </button>
-      <div class="nav-note">
-        <v-icon size="17">mdi-information-outline</v-icon>
-        <span>规则按优先级从上到下执行，命中第一条后停止继续匹配。</span>
-      </div>
-    </nav>
-
-    <v-card flat class="panel rule-panel">
-      <div class="section-header">
-        <div>
-          <span>收发信规则</span>
-          <h2>{{ currentSection.title }}</h2>
-          <p>{{ isIncoming ? '匹配条件支持 * 与 ? 通配符；可移动文件夹或转发给其他地址。' : '匹配条件支持 * 与 ? 通配符；可保存 Sent 副本、转发或直接拒绝发信。' }}</p>
-        </div>
-        <div class="section-actions">
-          <StatusPill v-if="editorOpen && editorDirty" label="未保存" tone="warning" />
-          <StatusPill v-else-if="editorOpen" label="编辑中" tone="neutral" />
-          <v-btn v-else icon="mdi-refresh" variant="text" aria-label="刷新规则" :loading="loading" :disabled="saving" @click="load" />
-          <v-btn v-if="canManage && !editorOpen" color="primary" prepend-icon="mdi-plus" :disabled="saving || loading" @click="openEditor()">新建{{ isIncoming ? '收信' : '发信' }}规则</v-btn>
-        </div>
-      </div>
-
-
-      <template v-if="!editorOpen">
-        <div class="rule-list">
-          <div v-for="(rule, index) in rules" :key="rule.id">
-            <span class="rule-priority">{{ index + 1 }}</span>
-            <span class="rule-main">
-              <b>{{ rule.name }}</b>
-              <small>{{ rule.matchMode === 'Any' ? '满足任一条件' : '满足全部条件' }} · {{ actionSummary(rule) }}</small>
-              <span class="rule-conditions">
-                <code v-for="(condition, position) in rule.conditions" :key="position">{{ ruleConditionSummary(condition) }}</code>
-              </span>
-            </span>
-            <StatusPill :label="rule.isEnabled ? '已启用' : '已停用'" :tone="rule.isEnabled ? 'success' : 'neutral'" />
-            <span v-if="canManage" class="rule-actions">
-              <v-tooltip text="上移（更早执行）"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-arrow-up" size="small" variant="text" aria-label="上移规则" :disabled="index === 0 || saving || !listReady" @click="moveRule(rule, -1)" /></template></v-tooltip>
-              <v-tooltip text="下移（更晚执行）"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-arrow-down" size="small" variant="text" aria-label="下移规则" :disabled="index === rules.length - 1 || saving || !listReady" @click="moveRule(rule, 1)" /></template></v-tooltip>
-              <v-tooltip :text="rule.isEnabled ? '停用规则' : '启用规则'"><template #activator="{ props: tip }"><v-btn v-bind="tip" :icon="rule.isEnabled ? 'mdi-toggle-switch' : 'mdi-toggle-switch-off-outline'" size="small" variant="text" :aria-label="rule.isEnabled ? '停用规则' : '启用规则'" :disabled="saving || !listReady" @click="toggleRule(rule)" /></template></v-tooltip>
-              <v-tooltip text="编辑规则"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-pencil-outline" size="small" variant="text" aria-label="编辑规则" :disabled="saving || !listReady" @click="openEditor(rule)" /></template></v-tooltip>
-              <v-tooltip text="删除规则"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-delete-outline" size="small" variant="text" color="error" aria-label="删除规则" :disabled="saving || !listReady" @click="removeRule(rule)" /></template></v-tooltip>
-            </span>
-          </div>
-          <div v-if="loading" class="rule-empty"><v-progress-linear indeterminate color="primary" /></div>
-          <div v-else-if="!rules.length" class="rule-empty">尚未配置{{ currentSection.title }}，点击右上角新建。</div>
-        </div>
-        <div v-if="isIncoming" class="panel-action">
-          <span>目标文件夹可用性</span>
-          <span class="folder-coverage"><span v-for="folder in folders" :key="folder.name"><b>{{ folder.name }}</b>{{ folder.availableAccounts }}/{{ folder.totalAccounts }}</span></span>
+    <v-btn
+      v-if="isCreatePage"
+      class="rule-back mb-2"
+      variant="text"
+      prepend-icon="mdi-arrow-left"
+      :disabled="saving"
+      @click="requestCloseEditor"
+    >返回规则列表</v-btn>
+    <PageHeader
+      :title="isCreatePage ? `新建${currentSection.title}` : currentSection.title"
+    >
+      <StatusPill v-if="editorOpen && editorDirty" label="未保存" tone="warning" />
+      <StatusPill v-else-if="editorOpen" label="编辑中" tone="neutral" />
+      <v-btn v-else icon="mdi-refresh" variant="text" aria-label="刷新规则" :loading="loading" :disabled="saving" @click="load" />
+      <v-btn
+        v-if="canManage && !editorOpen && !isCreatePage"
+        color="primary"
+        prepend-icon="mdi-plus"
+        :disabled="saving || loading"
+        :to="{ ...rulesLocation(activeSection), name: 'domain-rule-create' }"
+      >新建{{ isIncoming ? '收信' : '发信' }}规则</v-btn>
+    </PageHeader>
+    <v-card flat class="panel">
+      <template v-if="!editorOpen && !isCreatePage">
+        <v-table>
+          <thead><tr>
+            <th scope="col">优先级</th>
+            <th scope="col">规则</th>
+            <th scope="col">状态</th>
+            <th v-if="canManage" scope="col" class="text-right">操作</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="(rule, index) in pageRules" :key="rule.id">
+              <td>{{ pageOffset + index + 1 }}</td>
+              <td class="rule-main">
+                <b>{{ rule.name }}</b>
+                <small>{{ rule.matchMode === 'Any' ? '满足任一条件' : '满足全部条件' }}，{{ actionSummary(rule) }}</small>
+                <span class="rule-conditions">
+                  <code v-for="(condition, position) in rule.conditions" :key="position">{{ ruleConditionSummary(condition) }}</code>
+                </span>
+              </td>
+              <td><StatusPill :label="rule.isEnabled ? '已启用' : '已停用'" :tone="rule.isEnabled ? 'success' : 'neutral'" /></td>
+              <td v-if="canManage" class="text-right"><div class="rule-actions">
+                <v-tooltip text="上移（更早执行）"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-arrow-up" size="small" variant="text" aria-label="上移规则" :disabled="pageOffset + index === 0 || saving || !listReady" @click="moveRule(rule, -1)" /></template></v-tooltip>
+                <v-tooltip text="下移（更晚执行）"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-arrow-down" size="small" variant="text" aria-label="下移规则" :disabled="pageOffset + index === rules.length - 1 || saving || !listReady" @click="moveRule(rule, 1)" /></template></v-tooltip>
+                <v-tooltip :text="rule.isEnabled ? '停用规则' : '启用规则'"><template #activator="{ props: tip }"><v-btn v-bind="tip" :icon="rule.isEnabled ? 'mdi-toggle-switch' : 'mdi-toggle-switch-off-outline'" size="small" variant="text" :aria-label="rule.isEnabled ? '停用规则' : '启用规则'" :disabled="saving || !listReady" @click="toggleRule(rule)" /></template></v-tooltip>
+                <v-tooltip text="编辑规则"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-pencil-outline" size="small" variant="text" aria-label="编辑规则" :disabled="saving || !listReady" @click="openEditor(rule)" /></template></v-tooltip>
+                <v-tooltip text="删除规则"><template #activator="{ props: tip }"><v-btn v-bind="tip" icon="mdi-delete-outline" size="small" variant="text" color="error" aria-label="删除规则" :disabled="saving || !listReady" @click="removeRule(rule)" /></template></v-tooltip>
+              </div></td>
+            </tr>
+            <tr v-if="loading"><td :colspan="canManage ? 4 : 3"><v-progress-linear indeterminate color="primary" /></td></tr>
+            <tr v-else-if="!rules.length"><td :colspan="canManage ? 4 : 3" class="rule-empty">尚未配置{{ currentSection.title }}</td></tr>
+          </tbody>
+        </v-table>
+        <div v-if="!loading" class="table-footer">
+          <span>共 {{ rules.length }} 条规则，每页 {{ pageSize }} 条</span>
+          <v-pagination v-model="page" :length="pageCount" :total-visible="5" :disabled="saving" />
         </div>
       </template>
 
-      <v-form v-else class="rule-editor" :disabled="saving" :aria-busy="saving" @submit.prevent="save">
-        <div class="editor-head">
+      <v-form v-else-if="editorOpen" class="rule-editor" :disabled="saving" :aria-busy="saving" @submit.prevent="save">
+        <div v-if="!isCreatePage" class="editor-head">
           <v-btn variant="text" prepend-icon="mdi-arrow-left" :disabled="saving" @click="requestCloseEditor">返回规则列表</v-btn>
-          <div><b>{{ editingId ? '编辑' : '新建' }}{{ currentSection.title }}</b><small>{{ isIncoming ? '邮件投递给本地账号前按顺序执行' : '已认证账号外发时按顺序执行' }}</small></div>
+          <div><b>编辑{{ currentSection.title }}</b><small>{{ isIncoming ? '邮件投递给本地账号前按顺序执行' : '已认证账号外发时按顺序执行' }}</small></div>
         </div>
 
         <div class="editor-grid">
@@ -689,34 +706,13 @@ function conditionRowError(condition: RuleCondition) {
 </template>
 
 <style scoped>
-.rule-page { display: grid; grid-template-columns: 268px minmax(0, 1fr); gap: 18px; align-items: start; }
-.rule-nav { position: sticky; top: 76px; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
-.rule-nav button { display: grid; grid-template-columns: 25px minmax(0, 1fr) 18px; align-items: center; gap: 10px; width: 100%; padding: 14px 15px; border: 0; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: transparent; text-align: left; cursor: pointer; }
-.rule-nav button:hover { background: #f8fafc; }
-.rule-nav button.active { color: #175cb8; background: #f2f7ff; box-shadow: inset 3px 0 #2c72d6; }
-.rule-nav button span { display: flex; flex-direction: column; gap: 2px; }
-.rule-nav button b { font-size: 13px; }
-.rule-nav button small { color: var(--text-muted); font-size: 11px; }
-.nav-note { display: flex; gap: 8px; padding: 12px 14px; color: var(--text-muted); background: #fafbfc; font-size: 11px; line-height: 1.6; }
-.nav-note :deep(.v-icon) { flex: none; margin-top: 2px; }
-.section-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 18px 22px; border-bottom: 1px solid var(--border); }
-.section-header span { color: var(--text-muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
-.section-header h2 { margin: 3px 0 0; color: var(--text); font-size: 17px; }
-.section-header p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; }
-.section-actions { display: flex; align-items: center; gap: 8px; }
-.rule-list > div { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 12px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--border); }
-.rule-list > div:last-of-type { border-bottom: 0; }
-.rule-priority { display: grid; width: 28px; height: 28px; place-items: center; color: #436385; background: #edf3f9; border-radius: 6px; font-size: 11px; font-weight: 700; }
-.rule-main { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.rule-back { padding-inline-start: 0; }
 .rule-main b { color: var(--text); font-size: 13px; }
 .rule-main small { color: var(--text-muted); font-size: 11px; }
 .rule-conditions { display: flex; flex-wrap: wrap; gap: 6px; }
 .rule-conditions code { padding: 2px 7px; color: #3d5170; background: #f1f5fa; border-radius: 5px; font-size: 10.5px; }
-.rule-actions { display: flex; align-items: center; gap: 2px; }
+.rule-actions { display: flex; justify-content: flex-end; align-items: center; gap: 2px; }
 .rule-empty { padding: 30px 20px; color: var(--text-muted); font-size: 12px; text-align: center; }
-.panel-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 11px; }
-.folder-coverage { display: flex; flex-wrap: wrap; gap: 12px; }
-.folder-coverage b { margin-right: 4px; color: var(--text); }
 .rule-editor { padding: 20px 22px 24px; }
 .editor-head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
 .editor-head div { display: flex; flex-direction: column; }
@@ -741,13 +737,8 @@ function conditionRowError(condition: RuleCondition) {
 .editor-hint.is-error { color: var(--error, #c43131); }
 .editor-actions { display: flex; align-items: center; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
 @media (max-width: 1100px) {
-  .rule-page { grid-template-columns: 1fr; }
-  .rule-nav { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .rule-nav button { border-right: 1px solid var(--border); }
-  .nav-note { grid-column: 1 / -1; }
 }
 @media (max-width: 720px) {
   .editor-grid, .editor-row, .editor-row--action, .size-input, .time-input { grid-template-columns: 1fr; }
-  .rule-nav { grid-template-columns: 1fr; }
 }
 </style>

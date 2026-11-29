@@ -80,20 +80,14 @@ async function submit() {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/domains">域与邮箱</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>添加邮件域</span>
-  </div>
-
-  <PageHeader title="添加邮件域" description="创建新的邮件域并配置基础的 Direct MX 投递参数">
+  <PageHeader title="添加邮件域">
     <v-btn variant="outlined" prepend-icon="mdi-arrow-left" to="/domains" :disabled="saving">返回列表</v-btn>
   </PageHeader>
 
 
   <v-card flat class="panel create-form-card">
     <div class="panel-head">
-      <div><h2>基础信息</h2><p>域名创建后即可进行 DNS 检查与邮箱管理</p></div>
+      <div><h2>基础信息</h2></div>
     </div>
     <div class="create-form-body">
       <v-form @submit.prevent="submit">
@@ -121,7 +115,7 @@ async function submit() {
 
         <v-alert type="info" variant="tonal" class="mb-5">域创建后，请前往“DNS 与安全”生成 DKIM 密钥并发布 MX、SPF、DKIM、DMARC 记录。检查失败只会持续告警，不会阻止 Direct MX 外发。</v-alert>
 
-        <dl v-if="!nameError" class="create-preview mb-5"><div><dt>邮件域</dt><dd>{{ normalizedName }}</dd></div><div><dt>默认邮件主机</dt><dd>mail.{{ normalizedName }}</dd></div><div><dt>初始状态</dt><dd>启用 · Direct MX 待检查</dd></div></dl>
+        <dl v-if="!nameError" class="create-preview mb-5"><div><dt>邮件域</dt><dd>{{ normalizedName }}</dd></div><div><dt>默认邮件主机</dt><dd>mail.{{ normalizedName }}</dd></div><div><dt>初始状态</dt><dd>启用，Direct MX 待检查</dd></div></dl>
 
         <div class="create-form-actions">
           <v-spacer />

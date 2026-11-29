@@ -130,7 +130,7 @@ describe('API Key one-time secret', () => {
     await wrapper.find('button[aria-label="刷新 API Key 列表"]').trigger('click')
     await flushPromises()
     expect(api).toHaveBeenLastCalledWith('/api-keys?page=1&pageSize=20')
-    expect(wrapper.text()).toContain('第 1 / 1 页 · 共 20 个')
+    expect(wrapper.text()).toContain('第 1 / 1 页，共 20 个')
     wrapper.unmount()
   })
 
@@ -166,7 +166,7 @@ describe('API Key one-time secret', () => {
     await flushPromises()
     await wrapper.find('button[aria-label="编辑 metrics 的授权"]').trigger('click')
     await flushPromises()
-    const dialog = wrapper.findAll('.qa-dialog').find(item => item.text().includes('编辑授权 · metrics'))!
+    const dialog = wrapper.findAll('.qa-dialog').find(item => item.text().includes('编辑授权：metrics'))!
     expect(dialog.findAll('button').find(button => button.text() === '保存授权')!.attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })

@@ -231,13 +231,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>插件</span>
-  </div>
-
-  <PageHeader title="插件" description="管理邮件处理扩展的状态、执行顺序与运行参数">
+  <PageHeader title="插件">
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">刷新</v-btn>
   </PageHeader>
 
@@ -269,10 +263,10 @@ onMounted(load)
             <code>{{ plugin.id }}</code>
           </td>
           <td><StatusPill :label="plugin.enabled ? '已启用' : '已禁用'" :tone="plugin.enabled ? 'success' : 'neutral'" /></td>
-          <td><StatusPill v-bind="runtimeStatus(plugin)" /><small v-if="plugin.loadError" class="load-error">{{ plugin.loadError }}</small></td>
+          <td><StatusPill v-bind="runtimeStatus(plugin)" /><small v-if="plugin.loadError" class="load-error">{{ plugin.loadError }}</small><v-btn v-if="plugin.loadError" size="small" variant="text" @click="openConfiguration(plugin)">查看配置</v-btn></td>
           <td><code>v{{ plugin.version }}</code></td>
           <td class="actions-cell">
-            <v-btn size="small" variant="text" prepend-icon="mdi-tune-variant" :aria-label="`配置 ${plugin.displayName}`" @click="openConfiguration(plugin)">配置</v-btn>
+            <v-btn v-if="!plugin.loadError" size="small" variant="text" prepend-icon="mdi-tune-variant" :aria-label="`配置 ${plugin.displayName}`" @click="openConfiguration(plugin)">配置</v-btn>
             <template v-if="can('settings.manage')">
               <v-btn size="small" variant="text" icon="mdi-arrow-up" :disabled="ordering || index === 0" :aria-label="`${plugin.displayName} 上移`" @click="move(index, -1)" />
               <v-btn size="small" variant="text" icon="mdi-arrow-down" :disabled="ordering || index === plugins.length - 1" :aria-label="`${plugin.displayName} 下移`" @click="move(index, 1)" />
@@ -293,7 +287,7 @@ onMounted(load)
         <v-progress-linear v-if="configLoading" indeterminate color="primary" />
         <template v-if="configuration">
           <div class="config-lead">
-            <div><h2>{{ configuration.plugin.displayName }}</h2><p><code>{{ configuration.plugin.id }}</code> · v{{ configuration.plugin.version }}</p></div>
+            <div><h2>{{ configuration.plugin.displayName }}</h2><p><code>{{ configuration.plugin.id }}</code> <span>版本</span> {{ configuration.plugin.version }}</p></div>
             <v-chip size="small" variant="tonal">{{ configuration.plugin.system ? '系统插件' : '扩展插件' }}</v-chip>
           </div>
           <v-alert v-if="configuration.plugin.loadError" type="warning" variant="tonal" density="compact" class="mb-4">

@@ -7,7 +7,7 @@ import { usePermission } from '../../composables/usePermission'
 import { formatDate, shortId, tlsReportStatusPresentation } from './deliveryPresentation'
 import type { PagedResult, TlsReportDelivery, TlsReportDeliveryDetail, TlsReportStatus } from './types'
 
-const props = defineProps<{ refreshKey: number }>()
+const props = defineProps<{ refreshKey?: number }>()
 const { can } = usePermission()
 const rows = ref<TlsReportDelivery[]>([])
 const search = ref<string | null>('')

@@ -6,7 +6,7 @@ import { isPreviewMode } from '../../lib/mockApi'
 import StatusPill from '../../components/StatusPill.vue'
 import type { DnsDiagnosticResult } from './types'
 
-const props = defineProps<{ refreshKey: number }>()
+const props = defineProps<{ refreshKey?: number }>()
 const preview = isPreviewMode()
 const domain = ref('gmail.com')
 const selector = ref('mail')
@@ -26,7 +26,7 @@ const stageRows = computed(() => {
       key: 'dns', icon: 'mdi-dns-outline', title: 'DNS 路由',
       status: nullMx.value ? 'danger' : !current.mx.length ? 'warning' : 'success',
       label: nullMx.value ? 'Null MX' : current.mx.length ? `${current.mx.length} 个 MX` : '未找到 MX',
-      description: nullMx.value ? '收件域明确声明不接收邮件，投递应永久失败。' : current.mx.join(' · ') || '真实投递会继续尝试 A/AAAA 回退。',
+      description: nullMx.value ? '收件域明确声明不接收邮件，投递应永久失败。' : current.mx.join('、') || '真实投递会继续尝试 A/AAAA 回退。',
     },
     {
       key: 'connect', icon: 'mdi-lan-connect', title: '25 端口连通性',
@@ -38,19 +38,19 @@ const stageRows = computed(() => {
       key: 'tls', icon: 'mdi-shield-lock-outline', title: '传输安全策略',
       status: 'warning',
       label: current.mtaSts.length ? '发现 MTA-STS 记录' : current.tlsa.length ? '发现 TLSA 记录' : '未发现强制策略记录',
-      description: current.mtaSts.length ? current.mtaSts.join(' · ') : current.tlsa.length ? `${current.tlsa.length} 条 TLSA 记录` : '未发现强制策略；支持时仍会发起 STARTTLS。',
+      description: current.mtaSts.length ? current.mtaSts.join('、') : current.tlsa.length ? `${current.tlsa.length} 条 TLSA 记录` : '未发现强制策略；支持时仍会发起 STARTTLS。',
     },
     {
       key: 'identity', icon: 'mdi-domain', title: '域身份记录',
       status: current.spf.length && current.dmarc.length ? 'success' : 'warning',
       label: `${current.spf.length + current.dmarc.length + current.dkim.length} 条策略`,
-      description: `SPF ${current.spf.length ? '已发布' : '缺失'} · DMARC ${current.dmarc.length ? '已发布' : '缺失'} · DKIM ${checkedSelector.value ? current.dkim.length ? '已找到' : '未找到' : '未指定选择器'}`,
+      description: `SPF ${current.spf.length ? '已发布' : '缺失'}，DMARC ${current.dmarc.length ? '已发布' : '缺失'}，DKIM ${checkedSelector.value ? current.dkim.length ? '已找到' : '未找到' : '未指定选择器'}`,
     },
     {
       key: 'rpt', icon: 'mdi-file-chart-outline', title: 'TLS 报告',
       status: current.tlsRpt.length ? 'success' : 'neutral',
       label: current.tlsRpt.length ? '已配置 TLS-RPT' : '未配置',
-      description: current.tlsRpt.join(' · ') || '不会影响正常 Direct MX 投递，但无法接收聚合 TLS 失败报告。',
+      description: current.tlsRpt.join('、') || '不会影响正常 Direct MX 投递，但无法接收聚合 TLS 失败报告。',
     },
   ] as const
 })
@@ -115,7 +115,7 @@ watch(() => props.refreshKey, () => { if (result.value) void diagnose() })
       <v-card v-else flat class="panel diagnostic-results">
         <header class="diagnostic-result-head">
           <div><h2>{{ result?.domain || domain }}</h2><p v-if="checkedAt">检查于 {{ new Date(checkedAt).toLocaleString('zh-CN', { hour12: false }) }}</p></div>
-          <StatusPill v-if="result" :label="nullMx ? 'Null MX · 不接收邮件' : reachable ? 'TCP 可达 · 投递尚未验证' : '连通性需确认'" :tone="nullMx ? 'danger' : 'warning'" />
+          <StatusPill v-if="result" :label="nullMx ? 'Null MX，不接收邮件' : reachable ? 'TCP 可达，投递尚未验证' : '连通性需确认'" :tone="nullMx ? 'danger' : 'warning'" />
         </header>
         <v-progress-linear v-if="loading" indeterminate color="primary" />
         <template v-if="result">
@@ -134,7 +134,7 @@ watch(() => props.refreshKey, () => { if (result.value) void diagnose() })
           </div>
 
           <div class="connectivity-section">
-            <div><h3>MX / IP 故障转移路径</h3><p>同优先级 MX 在真实投递时会随机化；单一路径失败不会立即终止。</p></div>
+            <div><h3>MX / IP 故障转移路径</h3></div>
             <v-table density="compact">
               <thead><tr><th>MX 主机</th><th>地址</th><th>协议</th><th>端口</th><th>探测结果</th></tr></thead>
               <tbody>

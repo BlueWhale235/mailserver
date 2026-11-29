@@ -106,7 +106,7 @@ onBeforeUnmount(() => { active = false; version++ })
       <span>已选域</span>
       <v-chip v-if="allSelected" size="small" closable :disabled="disabled" @click:close="toggleAll">所有域</v-chip>
       <v-chip v-for="id in specificIds" :key="id" size="small" closable :disabled="disabled" @click:close="toggleDomain(id)">
-        {{ names[id] ?? `未知或无权域 · ${id}` }}
+        {{ names[id] ?? `未知或无权域，${id}` }}
       </v-chip>
       <span v-if="!selected.length" class="text-medium-emphasis">尚未选择</span>
     </div>
@@ -119,7 +119,7 @@ onBeforeUnmount(() => { active = false; version++ })
       <v-checkbox v-for="domain in items" v-else :key="domain.id" :model-value="specificIds.includes(domain.id)" :label="domain.name" hide-details density="compact" :disabled="disabled" @update:model-value="toggleDomain(domain.id)" />
     </div>
     <div v-if="!error" class="domain-picker-footer">
-      <span>第 {{ page }} / {{ pageCount }} 页 · 共 {{ totalCount }} 个可选域</span>
+      <span>第 {{ page }} / {{ pageCount }} 页，共 {{ totalCount }} 个可选域</span>
       <div>
         <v-btn variant="text" size="small" :disabled="disabled || loading || page <= 1" @click="changePage(page - 1)">上一页</v-btn>
         <v-btn variant="text" size="small" :disabled="disabled || loading || page >= pageCount" @click="changePage(page + 1)">下一页</v-btn>

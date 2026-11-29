@@ -231,13 +231,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>消息模板</span>
-  </div>
-
-  <PageHeader title="消息模板" description="编辑永久失败、重试耗尽及容量超限时发送给原发件人的退信">
+  <PageHeader title="消息模板">
     <v-btn v-if="can('settings.manage')" variant="outlined" prepend-icon="mdi-restore" :disabled="saving || loading" @click="defaultsConfirmOpen = true">恢复系统默认值</v-btn>
     <v-btn v-if="can('settings.manage')" variant="outlined" prepend-icon="mdi-undo" :disabled="!dirty || saving" @click="resetConfirmOpen = true">撤销修改</v-btn>
     <v-btn v-if="can('settings.manage')" color="primary" prepend-icon="mdi-content-save-outline" :loading="saving" :disabled="!dirty || !valid || riskyMarkup" @click="save">保存模板</v-btn>
@@ -248,7 +242,7 @@ onBeforeUnmount(() => {
 
   <template v-if="ready">
     <v-card flat class="panel sender-panel mb-4">
-      <div><h2>发件人身份</h2><p>作为退信邮件的显示名称，不改变系统退信地址。</p></div>
+      <div><h2>发件人身份</h2><p>收件人看到的发件人名称。</p></div>
       <v-text-field v-model="settings.senderDisplayName" label="发件人显示名称" counter="120" :error-messages="senderError" :readonly="saving || !can('settings.manage')" hide-details="auto" />
     </v-card>
 
@@ -288,7 +282,7 @@ onBeforeUnmount(() => {
       </v-card>
 
       <v-card flat class="panel preview-panel">
-        <div class="panel-heading"><div><h2>模板预览</h2><p>{{ previewVerified ? '已按真实退信渲染链路通过服务端验证。' : '编辑器示意；点击服务端预览核对实际退信渲染。' }}</p></div><v-btn variant="tonal" size="small" prepend-icon="mdi-server-network" :loading="previewBusy" :disabled="saving || !valid" @click="verifyPreview">服务端预览</v-btn></div>
+        <div class="panel-heading"><div><h2>模板预览</h2><p>{{ previewVerified ? '服务端预览已更新。' : '草稿预览' }}</p></div><v-btn variant="tonal" size="small" prepend-icon="mdi-server-network" :loading="previewBusy" :disabled="saving || !valid" @click="verifyPreview">服务端预览</v-btn></div>
         <div class="mail-preview">
           <div class="mail-header">
             <dl><div><dt>发件人</dt><dd>{{ settings.senderDisplayName || '—' }}</dd></div><div><dt>收件人</dt><dd>original-sender@northwind.cn</dd></div><div><dt>主题</dt><dd>{{ previewSubject || '—' }}</dd></div></dl>

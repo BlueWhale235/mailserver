@@ -201,7 +201,7 @@ function isRestorable(item: RecycleBinItem) {
 
 function restoreUnavailableReason(item: RecycleBinItem) {
   if (new Date(item.purgeAfter).getTime() <= Date.now()) return '保留期已结束，无法恢复'
-  return '内容文件没有可恢复的数据库对象'
+  return item.resourceType === 'ContentFile' ? '内容文件不能单独恢复' : '原对象已不存在'
 }
 
 function typeView(value: ResourceType) {
@@ -227,7 +227,7 @@ function formatDate(value: string) {
 
 function displayName(item: RecycleBinItem) {
   if (item.resourceType !== 'MailboxMessage' || !item.receivedAt) return item.displayName
-  return `${item.sender || '（未知发件人）'} · ${item.subject || '（无主题）'} · ${formatDate(item.receivedAt)}`
+  return `${item.sender || '（未知发件人）'}，${item.subject || '（无主题）'}，${formatDate(item.receivedAt)}`
 }
 
 function formatBytes(value: number) {
@@ -255,13 +255,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>回收站</span>
-  </div>
-
-  <PageHeader title="回收站" description="审阅软删除对象，在保留期内恢复，或确认后永久清理">
+  <PageHeader title="回收站">
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">刷新</v-btn>
   </PageHeader>
 
@@ -293,7 +287,7 @@ onMounted(load)
         <v-select v-model="status" :items="statusTypes" label="清理状态" hide-details />
       </div>
       <div class="recycle-filter-meta">
-        <span>{{ activeFilterCount ? `已应用 ${activeFilterCount} 项筛选 · 共 ${totalCount} 个对象` : `共 ${totalCount} 个对象` }}</span>
+        <span>{{ activeFilterCount ? `已应用 ${activeFilterCount} 项筛选，共 ${totalCount} 个对象` : `共 ${totalCount} 个对象` }}</span>
         <v-btn v-if="can('task.manage')" color="error" variant="tonal" size="small" :disabled="!selectedItems.length || loading || actionLoading" @click="openBulkPurge">永久清理已选 {{ selectedItems.length }} 项</v-btn>
         <v-btn variant="text" size="small" :disabled="!activeFilterCount && !filtersChanged" @click="resetFilters">重置筛选</v-btn>
         <v-btn color="primary" size="small" :disabled="!filtersChanged" @click="applyFilters">应用筛选</v-btn>
@@ -317,7 +311,7 @@ onMounted(load)
           <td v-if="can('task.manage')"><v-checkbox-btn v-model="selectedIds" :value="item.queueId" :aria-label="`选择 ${displayName(item)}`" :disabled="loading || actionLoading" /></td>
           <td class="object-cell">
             <b :title="displayName(item)">{{ displayName(item) }}</b>
-            <small>{{ item.resourceType === 'MailboxMessage' ? `${item.displayName} · ` : '' }}队列 {{ shortId(item.queueId) }}<template v-if="item.resourceId"> · 资源 {{ shortId(item.resourceId) }}</template></small>
+            <small>{{ item.resourceType === 'MailboxMessage' ? `${item.displayName}，` : '' }}队列 {{ shortId(item.queueId) }}<template v-if="item.resourceId">，资源 {{ shortId(item.resourceId) }}</template></small>
           </td>
           <td><span class="resource-type"><v-icon size="17">{{ typeView(item.resourceType).icon }}</v-icon>{{ typeView(item.resourceType).label }}</span></td>
           <td><StatusPill v-bind="statusView(item.status)" /></td>
@@ -325,6 +319,7 @@ onMounted(load)
           <td>{{ formatDate(item.deletedAt) }}</td>
           <td>
             <span class="purge-date">{{ formatDate(item.purgeAfter) }}</span>
+            <small v-if="!isRestorable(item)">{{ restoreUnavailableReason(item) }}</small>
             <small :class="{ urgent: purgeWindow(item.purgeAfter).urgent }">{{ purgeWindow(item.purgeAfter).label }}</small>
           </td>
           <td class="action-cell">
@@ -373,7 +368,7 @@ onMounted(load)
         <div v-if="target" class="dialog-object">
           <span>{{ typeView(target.resourceType).label }}</span>
           <strong>{{ displayName(target) }}</strong>
-          <small>预计占用 {{ formatBytes(target.estimatedBytes) }} · 计划于 {{ formatDate(target.purgeAfter) }} 清理</small>
+          <small>预计占用 {{ formatBytes(target.estimatedBytes) }}，计划于 {{ formatDate(target.purgeAfter) }} 清理</small>
         </div>
 
         <template v-if="!bulkPurgeOpen && action === 'restore' && target">

@@ -270,20 +270,14 @@ onMounted(loadAudit)
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>审计日志</span>
-  </div>
-
-  <PageHeader title="审计日志" description="追踪管理操作、安全事件与后台任务">
+  <PageHeader title="审计日志">
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadAudit">刷新</v-btn>
   </PageHeader>
 
 
   <v-card flat class="panel filter-panel mb-4">
     <div class="filter-title">
-      <div><h2>筛选条件</h2><p>组合条件后统一查询，避免输入过程中反复刷新列表</p></div>
+      <div><h2>筛选条件</h2></div>
       <v-chip v-if="activeFilterCount" size="small" color="primary" variant="tonal">已应用 {{ activeFilterCount }} 项</v-chip>
     </div>
     <div class="filter-grid">
@@ -303,7 +297,7 @@ onMounted(loadAudit)
     <div class="audit-toolbar">
       <div>
         <strong>{{ selectedCount ? `已选择 ${selectedCount} 条` : '审计事件' }}</strong>
-        <span>{{ selectedCount ? '仅导出当前页选中的完整脱敏记录；翻页或刷新会清空选择' : `共 ${totalCount} 条记录 · 仅可选择当前页` }}</span>
+        <span>{{ selectedCount ? '仅导出当前页选中的完整脱敏记录；翻页或刷新会清空选择' : `共 ${totalCount} 条记录，仅可选择当前页` }}</span>
       </div>
       <v-btn
         color="primary"
@@ -326,7 +320,7 @@ onMounted(loadAudit)
         <tr v-else-if="!rows.length && !error"><td colspan="7" class="empty-state"><v-icon size="32">mdi-text-box-search-outline</v-icon><b>没有符合条件的审计事件</b><span>调整筛选条件后重试</span></td></tr>
         <tr v-for="row in rows" v-else :key="row.id" :class="{ 'is-selected': selectedIds.includes(row.id) }">
           <td class="select-cell"><v-checkbox-btn :model-value="selectedIds.includes(row.id)" :aria-label="`选择审计事件 ${row.number}`" @update:model-value="value => toggleSelection(row.id, value)" /></td>
-          <td><b>{{ row.content }}</b><small><code>{{ row.number }}</code><span v-if="row.requestId"> · 请求 {{ row.requestId }}</span></small></td>
+          <td><b>{{ row.content }}</b><small><code>{{ row.number }}</code><span v-if="row.requestId">，请求 {{ row.requestId }}</span></small></td>
           <td><span class="category"><v-icon size="16">{{ categoryIcon(row.category) }}</v-icon>{{ categoryLabel(row.category) }}</span></td>
           <td><StatusPill v-bind="statusView(row.status)" /></td>
           <td>{{ row.actor }}</td>
@@ -336,7 +330,7 @@ onMounted(loadAudit)
       </tbody>
     </v-table>
     <div class="table-footer">
-      <span>第 {{ page }} / {{ totalPages }} 页 · 共 {{ totalCount }} 条</span>
+      <span>第 {{ page }} / {{ totalPages }} 页，共 {{ totalCount }} 条</span>
       <v-pagination v-model="page" :length="totalPages" density="compact" @update:model-value="loadAudit" />
     </div>
   </v-card>

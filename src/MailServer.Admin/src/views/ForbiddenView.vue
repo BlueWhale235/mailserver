@@ -16,7 +16,7 @@ const safeHome = computed(() => firstAccessiblePath(auth))
 </script>
 
 <template>
-  <PageHeader title="访问受限" description="当前账号没有访问该管理功能所需的权限" />
+  <PageHeader title="访问受限" />
   <v-card flat class="panel forbidden-panel">
     <div class="forbidden-icon"><v-icon size="42">mdi-shield-lock-outline</v-icon></div>
     <div>

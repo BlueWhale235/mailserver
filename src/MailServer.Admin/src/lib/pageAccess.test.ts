@@ -37,7 +37,7 @@ describe('admin page access catalog', () => {
     expect(canAccessPage(getPageDefinition('system')!, permissions)).toBe(true)
     expect(canAccessPage(getPageDefinition('system-audit')!, permissions)).toBe(true)
     expect(canAccessPage(getPageDefinition('system-settings')!, permissions)).toBe(false)
-    expect(firstAccessiblePath(permissions)).toBe('/system/audit')
+    expect(firstAccessiblePath(permissions)).toBe('/security')
   })
 
   it('allows mail security for quarantine-only domain access', () => {

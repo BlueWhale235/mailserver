@@ -42,10 +42,10 @@ const emit = defineEmits<{
 type SourceMode = 'upload' | 'paste' | 'path'
 type SectionKey = 'current' | 'configure' | 'outbound'
 
-const sections: Array<{ key: SectionKey; title: string; description: string; icon: string }> = [
-  { key: 'current', title: '当前证书', description: '查看已生效证书与到期时间', icon: 'mdi-certificate-outline' },
-  { key: 'configure', title: '配置或替换', description: '上传、粘贴或绑定服务器路径', icon: 'mdi-file-upload-outline' },
-  { key: 'outbound', title: '出站地址', description: 'Direct MX 可绑定网络接口', icon: 'mdi-network-outline' },
+const sections: Array<{ key: SectionKey; title: string; icon: string }> = [
+  { key: 'current', title: '当前证书', icon: 'mdi-certificate-outline' },
+  { key: 'configure', title: '配置或替换', icon: 'mdi-file-upload-outline' },
+  { key: 'outbound', title: '出站地址', icon: 'mdi-network-outline' },
 ]
 
 const route = useRoute()
@@ -168,7 +168,7 @@ function date(value?: string): string {
 }
 
 function sanNames(value: string): string {
-  return value.split(/\r?\n/).filter(Boolean).join(' · ') || '—'
+  return value.split(/\r?\n/).filter(Boolean).join('、') || '—'
 }
 
 function validityTone(value?: string): 'success' | 'warning' | 'danger' | 'neutral' {
@@ -301,11 +301,11 @@ defineExpose({ clearInputs })
     <nav class="certificate-nav" aria-label="TLS 证书分区">
       <button v-for="section in sections" :key="section.key" :class="{ active: activeSection === section.key }" @click="activeSection = section.key">
         <v-icon size="20">{{ section.icon }}</v-icon>
-        <span><b>{{ section.title }}</b><small>{{ section.description }}</small></span>
+        <span><b>{{ section.title }}</b></span>
         <v-icon v-if="section.key === 'current' && certificate" size="16" color="success">mdi-check-circle-outline</v-icon>
         <i v-else-if="section.key === 'current'" class="status-dot is-warning" title="尚未配置证书" />
       </button>
-      <div class="nav-note"><v-icon size="17">mdi-shield-lock-outline</v-icon><span>证书内容只提交到当前服务器，不会写入浏览器存储。</span></div>
+
     </nav>
 
     <v-card flat class="panel certificate-panel">
@@ -313,7 +313,6 @@ defineExpose({ clearInputs })
         <div>
           <span>TLS 证书</span>
           <h2>{{ currentSection.title }}</h2>
-          <p>{{ currentSection.description }}</p>
         </div>
         <template v-if="activeSection === 'current'">
           <StatusPill v-if="certificate" :label="validityLabel(certificate.notAfter)" :tone="validityTone(certificate.notAfter)" />
@@ -364,20 +363,19 @@ defineExpose({ clearInputs })
 
           <div v-else-if="mode === 'paste'" class="source-form">
             <v-textarea v-model="pastedCertificate" label="证书链 PEM" rows="6" auto-grow spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----" hide-details="auto" hint="按证书服务商给出的完整链依次粘贴，含中间证书" persistent-hint />
-            <v-textarea v-model="pastedPrivateKey" label="私钥 PEM" rows="5" auto-grow spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----" hide-details="auto" hint="内容只随本次请求提交，不会保存到浏览器" persistent-hint />
+            <v-textarea v-model="pastedPrivateKey" label="私钥 PEM" rows="5" auto-grow spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----" hide-details="auto" />
             <v-text-field v-model="pastedPrivateKeyPassword" label="私钥密码（如有）" type="password" autocomplete="new-password" hide-details="auto" />
           </div>
 
           <div v-else class="source-form">
-            <v-text-field v-model="certificatePath" label="证书链绝对路径" placeholder="D:\\certs\\fullchain.pem" spellcheck="false" hide-details="auto" hint="服务器本地路径，需运行账号可读" persistent-hint />
-            <v-text-field v-model="privateKeyPath" label="私钥绝对路径" placeholder="D:\\certs\\private.key" spellcheck="false" hide-details="auto" hint="服务器本地路径，不会复制文件内容" persistent-hint />
+            <v-text-field v-model="certificatePath" label="证书链绝对路径" placeholder="D:\\certs\\fullchain.pem" spellcheck="false" hide-details="auto" />
+            <v-text-field v-model="privateKeyPath" label="私钥绝对路径" placeholder="D:\\certs\\private.key" spellcheck="false" hide-details="auto" />
             <v-alert type="info" variant="tonal" density="compact">绑定路径后由外部工具负责轮换文件，更新内容无需再次操作后台。</v-alert>
           </div>
 
           <div class="source-actions">
             <v-btn variant="outlined" color="primary" prepend-icon="mdi-magnify-scan" :disabled="!canInspect" :loading="busy" @click="runInspection">解析预览</v-btn>
             <v-btn color="primary" prepend-icon="mdi-shield-check-outline" :disabled="!canApply" :loading="busy" @click="applyCertificate">{{ applyLabel }}</v-btn>
-            <span v-if="!inspectionIsCurrent" class="source-actions__hint">需先解析预览并通过全部检查后才能启用</span>
           </div>
 
           <div v-if="inspection" class="inspection" :class="{ 'is-usable': usableInspection }">
@@ -387,7 +385,7 @@ defineExpose({ clearInputs })
             </div>
             <dl class="inspection__grid">
               <div><dt>签发机构</dt><dd>{{ inspection.issuer }}</dd></div>
-              <div><dt>备用名称</dt><dd>{{ inspection.subjectAlternativeNames.join(' · ') || '—' }}</dd></div>
+              <div><dt>备用名称</dt><dd>{{ inspection.subjectAlternativeNames.join('、') || '—' }}</dd></div>
               <div><dt>生效时间</dt><dd>{{ date(inspection.notBefore) }}</dd></div>
               <div><dt>到期时间</dt><dd>{{ date(inspection.notAfter) }}</dd></div>
               <div><dt>指纹</dt><dd><code>{{ inspection.thumbprint }}</code></dd></div>
@@ -438,8 +436,6 @@ defineExpose({ clearInputs })
 .certificate-nav button span { display: flex; flex-direction: column; gap: 2px; }
 .certificate-nav button b { font-size: 13px; }
 .certificate-nav button small { color: var(--text-muted); font-size: 11px; }
-.nav-note { display: flex; gap: 8px; padding: 12px 14px; color: var(--text-muted); background: #fafbfc; font-size: 11px; line-height: 1.6; }
-.nav-note :deep(.v-icon) { flex: none; margin-top: 2px; }
 .certificate-panel { min-width: 0; overflow: hidden; }
 .section-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 18px 22px; border-bottom: 1px solid var(--border); }
 .section-header span { color: var(--text-muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
@@ -458,7 +454,6 @@ defineExpose({ clearInputs })
 .source-switch { padding: 0 0 16px; }
 .source-form { display: grid; gap: 18px; }
 .source-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 18px; }
-.source-actions__hint { color: var(--text-muted); font-size: 11px; }
 .inspection { margin-top: 18px; overflow: hidden; border: 1px solid #f0d9a8; border-radius: 8px; background: #fffdf7; }
 .inspection.is-usable { border-color: #bfe0c8; background: #f7fdf9; }
 .inspection__head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 18px; }
@@ -484,7 +479,6 @@ defineExpose({ clearInputs })
   .certificate-workspace { grid-template-columns: 1fr; }
   .certificate-nav { position: static; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .certificate-nav button { border-right: 1px solid var(--border); }
-  .nav-note { grid-column: 1 / -1; }
 }
 @media (max-width: 900px) {
   .certificate-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

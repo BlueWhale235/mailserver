@@ -12,7 +12,7 @@ import type { DeliverySummary, DeliveryWorkspace } from './delivery/types'
 
 type DeliveryTab = DeliveryWorkspace | 'diagnostic' | 'tls-reports'
 
-const tabKeys = ['queue', 'history', 'bounces', 'diagnostic', 'tls-reports'] as const
+const tabKeys = ['queue', 'history', 'bounces', 'operations', 'diagnostic', 'tls-reports'] as const
 function normalizeTab(value: unknown): DeliveryTab {
   const candidate = String(value ?? '')
   return (tabKeys as readonly string[]).includes(candidate) ? candidate as DeliveryTab : 'queue'
@@ -22,30 +22,22 @@ const route = useRoute()
 const router = useRouter()
 const tab = ref<DeliveryTab>(normalizeTab(route.query.tab))
 const summary = ref<DeliverySummary | null>(null)
-const summaryLoading = ref(false)
-const refreshKey = ref(0)
 
 const activeQueueCount = computed(() => summary.value
   ? summary.value.pending + summary.value.processing + summary.value.deferred + summary.value.failed
   : 0)
 const tabItems = computed(() => [
   { value: 'queue', label: '队列', count: activeQueueCount.value },
-  { value: 'history', label: '投递历史', count: summary.value?.deliveredLast24Hours ?? 0, hint: '24h' },
+  { value: 'history', label: '投递历史', count: summary.value?.deliveredLast24Hours ?? 0, hint: '封 / 24 小时' },
   { value: 'bounces', label: '退信', count: summary.value?.failed ?? 0 },
+  { value: 'operations', label: '运维中心' },
   { value: 'diagnostic', label: 'Direct MX 诊断' },
   { value: 'tls-reports', label: 'TLS 报告' },
 ])
 
 async function loadSummary() {
-  summaryLoading.value = true
   try { summary.value = await api<DeliverySummary>('/queues/summary') }
   catch (cause) { showNotification('error', cause instanceof Error ? cause.message : '投递摘要加载失败') }
-  finally { summaryLoading.value = false }
-}
-
-async function refreshCurrent() {
-  refreshKey.value += 1
-  await loadSummary()
 }
 
 function changed() { void loadSummary() }
@@ -66,9 +58,7 @@ onMounted(loadSummary)
 </script>
 
 <template>
-  <PageHeader title="投递中心" description="监控 Direct MX 队列、远端响应、退信和 TLS 报告">
-    <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="summaryLoading" @click="refreshCurrent">刷新当前视图</v-btn>
-  </PageHeader>
+  <PageHeader title="投递中心" />
 
 
   <section class="delivery-summary delivery-command-summary">
@@ -80,9 +70,9 @@ onMounted(loadSummary)
 
   <WorkspaceTabs :model-value="tab" :items="tabItems" label="投递中心工作区" @update:model-value="value => tab = value as DeliveryTab" />
 
-  <QueueWorkspace v-if="tab === 'queue' || tab === 'history' || tab === 'bounces'" :key="tab" :mode="tab" :refresh-key="refreshKey" @changed="changed" />
-  <DirectMxDiagnostic v-else-if="tab === 'diagnostic'" :refresh-key="refreshKey" />
-  <TlsReportsWorkspace v-else :refresh-key="refreshKey" />
+  <QueueWorkspace v-if="tab === 'queue' || tab === 'history' || tab === 'bounces' || tab === 'operations'" :key="tab" :mode="tab" @changed="changed" />
+  <DirectMxDiagnostic v-else-if="tab === 'diagnostic'" />
+  <TlsReportsWorkspace v-else />
 </template>
 
 <style scoped>

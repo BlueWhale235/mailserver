@@ -15,9 +15,9 @@ const Button = defineComponent({
   name: 'VBtn', props: ['disabled', 'loading'], emits: ['click'],
   template: '<button :disabled="disabled || loading" @click="$emit(`click`)"><slot /></button>',
 })
-const Switch = defineComponent({
-  name: 'VSwitch', props: ['modelValue'], emits: ['update:modelValue'],
-  template: '<button class="qa-switch" @click="$emit(`update:modelValue`, !modelValue)">{{ modelValue }}</button>',
+const TextField = defineComponent({
+  name: 'VTextField', props: ['modelValue'], emits: ['update:modelValue'],
+  template: '<input :value="modelValue" @input="$emit(`update:modelValue`, Number($event.target.value))">',
 })
 const SlotWrapper = defineComponent({ name: 'VAlert', template: '<div><slot /></div>' })
 const settings = {
@@ -35,24 +35,24 @@ function button(wrapper: ReturnType<typeof mount>, label: string) {
 afterEach(() => vi.restoreAllMocks())
 
 describe('connection protection settings', () => {
-  it('shows process state and saves an edited setting', async () => {
-    vi.mocked(api).mockImplementation(async (path, init) => {
-      if (path === '/security/connection-protection/status')
-        return { processes: [{ instanceName: 'mail-1', roles: 'smtp,imap', lastSeenAt: new Date().toISOString(), state: 'applying', trackedSources: 7 }] } as never
+  it('saves a zero SMTP ban duration without disabling IMAP bans', async () => {
+    vi.mocked(api).mockImplementation(async (_path, init) => {
       if (init?.method === 'PUT') return JSON.parse(String(init.body)) as never
       return settings as never
     })
     const wrapper = mount(ConnectionProtectionPanel, { global: { stubs: {
-      VBtn: Button, VSwitch: Switch, VTextField: true, VAlert: SlotWrapper,
+      VBtn: Button, VTextField: TextField, VAlert: SlotWrapper,
     } } })
     await flushPromises()
-    expect(wrapper.text()).toContain('应用中')
-    expect(wrapper.text()).toContain('mail-1')
-    await wrapper.find('.qa-switch').trigger('click')
+    expect(wrapper.find('.protection-status').exists()).toBe(false)
+    await wrapper.get('input[min="0"]').setValue('0')
+    expect(wrapper.text()).not.toContain('撤销修改')
     await button(wrapper, '保存防护设置').trigger('click')
     await flushPromises()
     const save = vi.mocked(api).mock.calls.find(x => x[1]?.method === 'PUT')!
-    expect(JSON.parse(String(save[1]!.body)).enabled).toBe(false)
+    expect(JSON.parse(String(save[1]!.body))).toMatchObject({
+      enabled: true, smtpLogin: { blockMinutes: 0 }, imapLogin: { blockMinutes: 30 },
+    })
     expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('连接防护设置已保存')
     wrapper.unmount()
   })

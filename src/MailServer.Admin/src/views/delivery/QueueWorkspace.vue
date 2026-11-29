@@ -2,6 +2,7 @@
 import { showNotification } from '../../lib/notifications'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../../lib/api'
+import PageHeader from '../../components/PageHeader.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import { usePermission } from '../../composables/usePermission'
 import DeliveryJobDetailDialog from './DeliveryJobDetailDialog.vue'
@@ -10,7 +11,7 @@ import type { DeliveryBatchResult, DeliveryJob, DeliveryStatus, DeliveryWorkspac
 
 const props = defineProps<{
   mode: DeliveryWorkspace
-  refreshKey: number
+  refreshKey?: number
   domainId?: string
 }>()
 
@@ -36,14 +37,15 @@ let searchTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 let loadVersion = 0
 
 const canManage = computed(() => can('queue.manage'))
-const scope = computed(() => props.mode === 'history' ? 'History' : props.mode === 'bounces' ? 'Failed' : 'Active')
-const showStatusFilter = computed(() => props.mode === 'queue' || Boolean(props.domainId))
+const operations = computed(() => props.mode === 'operations')
+const scope = computed(() => operations.value ? 'Any' : props.mode === 'history' ? 'History' : props.mode === 'bounces' ? 'Failed' : 'Active')
+const showStatusFilter = computed(() => operations.value || props.mode === 'queue' || Boolean(props.domainId))
 const pageCount = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSize)))
-const selectable = computed(() => canManage.value && props.mode !== 'history')
+const selectable = computed(() => canManage.value && !operations.value && props.mode !== 'history')
 const selectableRows = computed(() => rows.value.filter(row => row.status !== 'Processing'))
 const allSelected = computed(() => selectableRows.value.length > 0 && selectableRows.value.every(row => selected.value.includes(row.id)))
 const retryableSelected = computed(() => rows.value.filter(row => selected.value.includes(row.id) && (row.status === 'Failed' || row.status === 'Deferred')))
-const title = computed(() => props.mode === 'history' ? '投递历史' : props.mode === 'bounces' ? '退信与永久失败' : '实时投递队列')
+const title = computed(() => operations.value ? '邮件查询' : props.mode === 'history' ? '投递历史' : props.mode === 'bounces' ? '退信与永久失败' : '实时投递队列')
 const description = computed(() => props.mode === 'history'
   ? '保留已完成投递的远端响应和协议证据。'
   : props.mode === 'bounces'
@@ -198,54 +200,58 @@ onBeforeUnmount(() => { ++loadVersion; globalThis.clearTimeout(searchTimer) })
 </script>
 
 <template>
-  <section class="panel table-panel delivery-workspace">
-    <div class="panel-head delivery-workspace-head">
-      <div><h2>{{ title }}</h2><p>{{ description }}</p></div>
+  <section class="delivery-workspace" :class="{ 'panel table-panel': !domainId }">
+    <component
+      :is="domainId ? PageHeader : 'div'"
+      v-bind="domainId ? { title: '投递队列', description } : { class: 'panel-head delivery-workspace-head' }"
+    >
+      <div v-if="!domainId"><h2>{{ title }}</h2><p v-if="!operations">{{ description }}</p></div>
       <div class="delivery-head-actions">
         <v-btn v-if="selectable" variant="outlined" prepend-icon="mdi-refresh" :disabled="!retryableSelected.length || actionBusy" :loading="actionBusy" @click="retrySelected">重试所选</v-btn>
         <v-btn v-if="selectable" variant="outlined" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || actionBusy" @click="requestDelete(rows.filter(row => selected.includes(row.id)))">删除所选</v-btn>
         <v-btn icon="mdi-refresh" variant="text" aria-label="刷新投递列表" :loading="loading" :disabled="actionBusy" @click="load" />
       </div>
-    </div>
+    </component>
 
+    <div :class="{ 'panel domain-list-panel domain-delivery-list': domainId }">
+      <div :class="domainId ? 'domain-list-filters' : 'table-toolbar delivery-filterbar'">
+        <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" :placeholder="operations ? '雪花 ID、Message-ID、任务 ID、发件人、收件人或错误' : '搜索发件人、收件人或错误'" hide-details density="compact" clearable />
+        <v-select v-if="showStatusFilter" v-model="status" :items="operations ? [...statusItems, { title: '已投递', value: 'Delivered' }] : statusItems" hide-details density="compact" />
+        <v-spacer />
+        <span class="delivery-result-count">共 {{ totalCount }} 个任务<span v-if="selected.length">，已选择 {{ selected.length }} 个</span></span>
+      </div>
 
-    <div class="table-toolbar delivery-filterbar">
-      <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索发件人、收件人或错误" hide-details density="compact" clearable />
-      <v-select v-if="showStatusFilter" v-model="status" :items="statusItems" hide-details density="compact" />
-      <v-spacer />
-      <span class="delivery-result-count">共 {{ totalCount }} 个任务<span v-if="selected.length"> · 已选择 {{ selected.length }} 个</span></span>
+      <div class="delivery-table-scroll">
+        <v-table class="delivery-table">
+          <thead><tr>
+            <th v-if="selectable" class="select-column"><v-checkbox-btn :model-value="allSelected" :disabled="!selectableRows.length" aria-label="选择当前页可操作任务" @update:model-value="toggleAll" /></th>
+            <th>邮件流向</th><th>状态</th><th>尝试</th><th>{{ mode === 'history' ? '远端结果' : '最近错误' }}</th><th>{{ mode === 'history' ? '完成时间' : '下次动作 / 更新时间' }}</th><th class="actions-column">操作</th>
+          </tr></thead>
+          <tbody>
+            <tr v-if="loading"><td :colspan="selectable ? 7 : 6"><v-progress-linear indeterminate color="primary" /></td></tr>
+            <tr v-else-if="!rows.length"><td :colspan="selectable ? 7 : 6" class="delivery-empty-cell"><v-icon size="28">mdi-inbox-arrow-down-outline</v-icon><b>{{ emptyText }}</b><span>调整筛选条件或稍后刷新。</span></td></tr>
+            <tr v-for="job in rows" v-else :key="job.id">
+              <td v-if="selectable" class="select-column"><v-checkbox-btn :model-value="selected.includes(job.id)" :disabled="job.status === 'Processing'" :aria-label="job.status === 'Processing' ? '投递中任务暂不可删除' : `选择投递任务 ${shortId(job.id)}`" @update:model-value="value => toggleOne(job.id, value)" /></td>
+              <td class="route-cell"><b>{{ job.sender }}</b><span><v-icon size="13">mdi-arrow-right</v-icon>{{ job.recipient }}</span><template v-if="operations"><small>雪花 ID · {{ job.traceId || '—' }}</small><small>Message-ID · {{ job.internetMessageId || '—' }}</small></template><code v-else>{{ shortId(job.id) }}</code></td>
+              <td><StatusPill v-bind="deliveryStatusPresentation(job.status)" /></td>
+              <td><b>{{ job.attempts }}</b><small>{{ job.attempts ? '次已记录' : '尚未开始' }}</small></td>
+              <td class="response-cell"><span :class="{ 'text-error': job.status === 'Failed' }">{{ job.lastError || (job.status === 'Delivered' ? '投递完成' : '—') }}</span></td>
+              <td>{{ job.status === 'Pending' || job.status === 'Deferred' ? formatDate(job.nextAttemptAt) : formatDate(job.updatedAt) }}<small>{{ job.status === 'Pending' ? '计划投递' : job.status === 'Deferred' ? '计划重试' : '最近更新' }}</small></td>
+              <td class="actions-column">
+                <v-btn size="small" variant="text" prepend-icon="mdi-timeline-text-outline" @click="openDetail(job)">详情</v-btn>
+                <v-tooltip v-if="canManage && !operations && (job.status === 'Failed' || job.status === 'Deferred')" text="立即重新进入投递队列" location="top">
+                  <template #activator="{ props: tooltipProps }"><v-btn v-bind="tooltipProps" icon="mdi-refresh" size="small" variant="text" aria-label="立即重试" :loading="actionId === job.id" :disabled="actionBusy" @click="retry(job)" /></template>
+                </v-tooltip>
+                <v-tooltip v-if="selectable && job.status !== 'Processing'" text="永久删除任务" location="top">
+                  <template #activator="{ props: tooltipProps }"><v-btn v-bind="tooltipProps" icon="mdi-delete-outline" size="small" color="error" variant="text" aria-label="删除投递任务" :disabled="actionBusy" @click="requestDelete([job])" /></template>
+                </v-tooltip>
+              </td>
+            </tr>
+          </tbody>
+        </v-table>
+      </div>
+      <div class="table-footer"><span>第 {{ page }} / {{ pageCount }} 页，每页 {{ pageSize }} 条</span><v-pagination v-model="page" :length="pageCount" density="compact" /></div>
     </div>
-
-    <div class="delivery-table-scroll">
-      <v-table class="delivery-table">
-        <thead><tr>
-          <th v-if="selectable" class="select-column"><v-checkbox-btn :model-value="allSelected" :disabled="!selectableRows.length" aria-label="选择当前页可操作任务" @update:model-value="toggleAll" /></th>
-          <th>邮件流向</th><th>状态</th><th>尝试</th><th>{{ mode === 'history' ? '远端结果' : '最近错误' }}</th><th>{{ mode === 'history' ? '完成时间' : '下次动作 / 更新时间' }}</th><th class="actions-column">操作</th>
-        </tr></thead>
-        <tbody>
-          <tr v-if="loading"><td :colspan="selectable ? 7 : 6"><v-progress-linear indeterminate color="primary" /></td></tr>
-          <tr v-else-if="!rows.length"><td :colspan="selectable ? 7 : 6" class="delivery-empty-cell"><v-icon size="28">mdi-inbox-arrow-down-outline</v-icon><b>{{ emptyText }}</b><span>调整筛选条件或稍后刷新。</span></td></tr>
-          <tr v-for="job in rows" v-else :key="job.id">
-            <td v-if="selectable" class="select-column"><v-checkbox-btn :model-value="selected.includes(job.id)" :disabled="job.status === 'Processing'" :aria-label="job.status === 'Processing' ? '投递中任务暂不可删除' : `选择投递任务 ${shortId(job.id)}`" @update:model-value="value => toggleOne(job.id, value)" /></td>
-            <td class="route-cell"><b>{{ job.sender }}</b><span><v-icon size="13">mdi-arrow-right</v-icon>{{ job.recipient }}</span><code>{{ shortId(job.id) }}</code></td>
-            <td><StatusPill v-bind="deliveryStatusPresentation(job.status)" /></td>
-            <td><b>{{ job.attempts }}</b><small>{{ job.attempts ? '次已记录' : '尚未开始' }}</small></td>
-            <td class="response-cell"><span :class="{ 'text-error': job.status === 'Failed' }">{{ job.lastError || (job.status === 'Delivered' ? '投递完成 · 响应详见投递尝试' : '—') }}</span></td>
-            <td>{{ job.status === 'Pending' || job.status === 'Deferred' ? formatDate(job.nextAttemptAt) : formatDate(job.updatedAt) }}<small>{{ job.status === 'Pending' ? '计划投递' : job.status === 'Deferred' ? '计划重试' : '最近更新' }}</small></td>
-            <td class="actions-column">
-              <v-btn size="small" variant="text" prepend-icon="mdi-timeline-text-outline" @click="openDetail(job)">详情</v-btn>
-              <v-tooltip v-if="canManage && (job.status === 'Failed' || job.status === 'Deferred')" text="立即重新进入投递队列" location="top">
-                <template #activator="{ props: tooltipProps }"><v-btn v-bind="tooltipProps" icon="mdi-refresh" size="small" variant="text" aria-label="立即重试" :loading="actionId === job.id" :disabled="actionBusy" @click="retry(job)" /></template>
-              </v-tooltip>
-              <v-tooltip v-if="selectable && job.status !== 'Processing'" text="永久删除任务" location="top">
-                <template #activator="{ props: tooltipProps }"><v-btn v-bind="tooltipProps" icon="mdi-delete-outline" size="small" color="error" variant="text" aria-label="删除投递任务" :disabled="actionBusy" @click="requestDelete([job])" /></template>
-              </v-tooltip>
-            </td>
-          </tr>
-        </tbody>
-      </v-table>
-    </div>
-    <div class="table-footer"><span>第 {{ page }} / {{ pageCount }} 页 · 每页 {{ pageSize }} 条</span><v-pagination v-model="page" :length="pageCount" density="compact" /></div>
   </section>
 
   <DeliveryJobDetailDialog v-model="detailOpen" :job="detailTarget" :domain-id="domainId" />
@@ -266,16 +272,21 @@ onBeforeUnmount(() => { ++loadVersion; globalThis.clearTimeout(searchTimer) })
 <style scoped>
 .delivery-workspace { min-width: 0; }
 .delivery-workspace-head { align-items: center; padding-bottom: 18px; }
-.delivery-head-actions { display: flex; align-items: center; gap: 8px; }
+.delivery-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .delivery-filterbar { border-top: 1px solid var(--border); }
 .delivery-result-count { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .delivery-table-scroll { overflow-x: auto; }
 .delivery-table { min-width: 1120px; }
 .delivery-table :deep(th:first-child), .delivery-table :deep(td:first-child) { padding-left: 18px !important; }
+.domain-delivery-list .delivery-table { min-width: 760px; }
+.domain-delivery-list .route-cell { min-width: 155px; overflow-wrap: anywhere; }
+.domain-delivery-list .response-cell { width: auto; max-width: 220px; }
+.domain-delivery-list .select-column :deep(.v-icon) { font-size: 19.5px; }
 .select-column { width: 52px; }
 .actions-column { width: 170px; white-space: nowrap; }
 .route-cell { min-width: 240px; }
-.route-cell b, .route-cell span, .route-cell code { display: block; }
+.route-cell small { overflow-wrap: anywhere; }
+.route-cell b, .route-cell span, .route-cell small, .route-cell code { display: block; }
 .route-cell span { margin-top: 4px; color: var(--text-secondary); }
 .route-cell span .v-icon { margin-right: 5px; }
 .route-cell code { width: max-content; margin-top: 5px; padding: 2px 6px; border-radius: 4px; background: var(--bg-app); color: var(--text-muted); font-size: 10px; }

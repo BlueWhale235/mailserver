@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { showNotification, useNotificationMessage } from '../lib/notifications'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import PageHeader from './PageHeader.vue'
 import { api, jsonBody } from '../lib/api'
 import { useAuthStore } from '../stores/auth'
 
@@ -30,19 +31,13 @@ const defaults: ProtectionSettings = {
   preAuthenticationSeconds: 120,
 }
 const auth = useAuthStore()
+const canManage = computed(() => auth.can('firewall.manage'))
 const loading = ref(false)
 const saving = ref(false)
 const error = useNotificationMessage('error')
 const saved = ref<ProtectionSettings | null>(null)
 const form = ref<ProtectionSettings>(globalThis.structuredClone(defaults))
 const dirty = computed(() => saved.value !== null && JSON.stringify(saved.value) !== JSON.stringify(form.value))
-interface ProcessStatus { instanceName: string; roles: string; lastSeenAt: string; state: 'applied' | 'applying' | 'error' | 'offline'; trackedSources: number }
-const processes = ref<ProcessStatus[]>([])
-const statusUnavailable = ref(false)
-const statusLabels: Record<ProcessStatus['state'], string> = {
-  applied: '已应用', applying: '应用中', error: '暂时无法应用', offline: '上报已过期',
-}
-let statusTimer: ReturnType<typeof globalThis.setInterval> | undefined
 const loginGroups = [
   { key: 'smtpLogin' as const, label: 'SMTP 发信登录' },
   { key: 'imapLogin' as const, label: 'IMAP 登录' },
@@ -61,17 +56,7 @@ async function load() {
     form.value = globalThis.structuredClone(result)
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '连接防护设置加载失败' }
   finally { loading.value = false }
-  await loadStatus()
 }
-async function loadStatus() {
-  if (!auth.can('firewall.read')) return
-  try {
-    const result = await api<{ processes: ProcessStatus[] }>('/security/connection-protection/status')
-    processes.value = result.processes
-    statusUnavailable.value = false
-  } catch { statusUnavailable.value = true }
-}
-function undo() { if (saved.value) form.value = globalThis.structuredClone(saved.value) }
 function restoreDefaults() { form.value = globalThis.structuredClone(defaults) }
 function validate(): string | null {
   const fields: Array<[number, number, number]> = [
@@ -80,11 +65,11 @@ function validate(): string | null {
     [form.value.preAuthenticationSeconds, 1, 3600],
   ]
   for (const policy of [form.value.smtpLogin, form.value.imapLogin])
-    fields.push([policy.windowMinutes, 1, 1440], [policy.maximumFailures, 1, 1000], [policy.blockMinutes, 1, 10080])
+    fields.push([policy.windowMinutes, 1, 1440], [policy.maximumFailures, 1, 1000], [policy.blockMinutes, 0, 10080])
   for (const quota of [form.value.smtpInbound, form.value.smtpSubmission, form.value.imap])
     fields.push([quota.perMinute, 1, 100000], [quota.burst, 1, 100000], [quota.maximumConcurrent, 1, 10000])
   return fields.every(([value, min, max]) => Number.isSafeInteger(value) && value >= min && value <= max)
-    ? null : '请输入允许范围内的正整数。'
+    ? null : '请输入允许范围内的整数。'
 }
 async function save() {
   if (!auth.can('firewall.manage') || saving.value || !dirty.value) return
@@ -98,65 +83,85 @@ async function save() {
     saved.value = globalThis.structuredClone(result)
     form.value = globalThis.structuredClone(result)
     showNotification('success', '连接防护设置已保存，将在各邮件服务下次配置检查时生效。')
-    await loadStatus()
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '保存失败' }
   finally { saving.value = false }
 }
-onBeforeRouteLeave(() => !dirty.value || globalThis.confirm('连接防护设置尚未保存，确定离开？'))
-onMounted(() => {
-  void load()
-  statusTimer = globalThis.setInterval(() => void loadStatus(), 5000)
-})
-onBeforeUnmount(() => { if (statusTimer) globalThis.clearInterval(statusTimer) })
+onBeforeRouteLeave(() => !saving.value && (!dirty.value || globalThis.confirm('连接防护设置尚未保存，确定离开？')))
+onMounted(() => void load())
 </script>
 
 <template>
-  <section v-if="auth.can('firewall.read')" class="panel mt-5 pa-5">
-    <div class="d-flex align-center justify-space-between mb-3">
-      <div><h2>连接与登录保护</h2><p class="text-body-2">限制重复登录和单个 IP 占用的连接。普通收信不会因 SMTP 登录失败而封禁。</p></div>
-      <v-btn variant="text" :loading="loading" :disabled="dirty || saving" @click="load">刷新</v-btn>
-    </div>
+  <section v-if="auth.can('firewall.read')">
+    <PageHeader title="连接与登录保护">
+      <v-btn v-if="canManage && saved" variant="outlined" prepend-icon="mdi-restore" :disabled="saving || loading" @click="restoreDefaults">恢复默认值</v-btn>
+      <v-btn v-if="canManage && saved" color="primary" prepend-icon="mdi-content-save-outline" :loading="saving" :disabled="!dirty || loading" @click="save">保存防护设置</v-btn>
+    </PageHeader>
+    <v-progress-linear v-if="loading" indeterminate color="primary" />
+    <v-btn v-if="!saved && error" variant="outlined" @click="load">重试</v-btn>
     <template v-if="saved">
-      <v-switch v-model="form.enabled" label="启用连接与登录保护" :disabled="!auth.can('firewall.manage')" color="primary"/>
-      <h3 class="text-subtitle-1 mb-2">登录失败封禁</h3>
-      <div v-for="group in loginGroups" :key="group.key" class="mb-3">
-        <div class="font-weight-medium mb-2">{{ group.label }}</div>
-        <div class="d-flex ga-3 flex-wrap">
-          <v-text-field v-model.number="form[group.key].windowMinutes" type="number" min="1" max="1440" label="统计窗口（分钟）" :readonly="!auth.can('firewall.manage')"/>
-          <v-text-field v-model.number="form[group.key].maximumFailures" type="number" min="1" max="1000" label="失败次数" :readonly="!auth.can('firewall.manage')"/>
-          <v-text-field v-model.number="form[group.key].blockMinutes" type="number" min="1" max="10080" label="封禁时间（分钟）" :readonly="!auth.can('firewall.manage')"/>
+      <div class="protection-grid">
+        <section class="panel security-panel">
+          <h2>登录失败封禁</h2>
+          <p class="protection-help">连接限制始终生效。封禁时长设为 0 分钟可关闭对应服务的登录失败封禁。</p>
+          <div v-for="group in loginGroups" :key="group.key" class="login-policy">
+            <h3>{{ group.label }}</h3>
+            <div class="protection-fields">
+              <v-text-field v-model.number="form[group.key].windowMinutes" type="number" min="1" max="1440" label="统计窗口（分钟）" :readonly="!canManage || saving"/>
+              <v-text-field v-model.number="form[group.key].maximumFailures" type="number" min="1" max="1000" label="失败阈值（次）" :readonly="!canManage || saving"/>
+              <v-text-field v-model.number="form[group.key].blockMinutes" type="number" min="0" max="10080" label="封禁时长（分钟）" :readonly="!canManage || saving"/>
+            </div>
+          </div>
+        </section>
+        <section class="panel security-panel">
+          <h2>每 IP 连接限制</h2>
+          <v-table class="protection-matrix">
+            <thead><tr><th>服务</th><th>每分钟额度</th>
+              <th>突发容量
+                <v-tooltip location="top" max-width="320" open-on-focus>
+                  <template #activator="{ props: tip }">
+                    <v-btn v-bind="tip" type="button" icon variant="text" size="24" aria-label="突发容量说明">
+                      <v-icon size="16">mdi-help-circle-outline</v-icon>
+                    </v-btn>
+                  </template>
+                  同一 IP 在这项服务上的新连接额度，初始为满额。每放行一个新连接消耗 1 个额度，用完后会拒绝新连接。额度按“每分钟额度”逐步补回，最多攒到“突发容量”。例如每分钟 120 个，平均每 0.5 秒补回 1 个。达到“同时连接”上限时，还需等已有连接断开。
+                </v-tooltip>
+              </th>
+              <th>同时连接</th></tr></thead>
+            <tbody>
+              <tr v-for="group in connectionGroups" :key="group.key">
+                <th scope="row">{{ group.label }}</th>
+                <td><v-text-field v-model.number="form[group.key].perMinute" type="number" min="1" :aria-label="group.label + '每分钟额度'" :readonly="!canManage || saving" hide-details /></td>
+                <td><v-text-field v-model.number="form[group.key].burst" type="number" min="1" :aria-label="group.label + '突发容量'" :readonly="!canManage || saving" hide-details /></td>
+                <td><v-text-field v-model.number="form[group.key].maximumConcurrent" type="number" min="1" :aria-label="group.label + '同时连接'" :readonly="!canManage || saving" hide-details /></td>
+              </tr>
+            </tbody>
+          </v-table>
+        </section>
+      </div>
+      <section class="panel security-panel">
+        <h2>记录与超时</h2>
+        <div class="protection-fields">
+          <v-text-field v-model.number="form.maximumTrackedSources" type="number" min="128" max="65536" label="最多记录 IP 数" :readonly="!canManage || saving"/>
+          <v-text-field v-model.number="form.tlsHandshakeSeconds" type="number" min="1" max="120" label="TLS 握手超时（秒）" :readonly="!canManage || saving"/>
+          <v-text-field v-model.number="form.preAuthenticationSeconds" type="number" min="1" max="3600" label="登录前最长等待（秒）" :readonly="!canManage || saving"/>
         </div>
-      </div>
-      <h3 class="text-subtitle-1 mb-2">每 IP 连接限制</h3>
-      <div v-for="group in connectionGroups" :key="group.key" class="mb-3">
-        <div class="font-weight-medium mb-2">{{ group.label }}</div>
-        <div class="d-flex ga-3 flex-wrap">
-          <v-text-field v-model.number="form[group.key].perMinute" type="number" min="1" label="每分钟额度" :readonly="!auth.can('firewall.manage')"/>
-          <v-text-field v-model.number="form[group.key].burst" type="number" min="1" label="突发容量" :readonly="!auth.can('firewall.manage')"/>
-          <v-text-field v-model.number="form[group.key].maximumConcurrent" type="number" min="1" label="同时连接" :readonly="!auth.can('firewall.manage')"/>
-        </div>
-      </div>
-      <h3 class="text-subtitle-1 mb-2">记录与超时</h3>
-      <div class="d-flex ga-3 flex-wrap">
-        <v-text-field v-model.number="form.maximumTrackedSources" type="number" min="128" max="65536" label="最多记录 IP 数" :readonly="!auth.can('firewall.manage')"/>
-        <v-text-field v-model.number="form.tlsHandshakeSeconds" type="number" min="1" max="120" label="TLS 握手超时（秒）" :readonly="!auth.can('firewall.manage')"/>
-        <v-text-field v-model.number="form.preAuthenticationSeconds" type="number" min="1" max="3600" label="登录前最长等待（秒）" :readonly="!auth.can('firewall.manage')"/>
-      </div>
-      <p class="text-body-2 mb-3">共享出口 IP 的用户共用额度。各服务实例独立计数，重启会清空临时记录。</p>
-      <div class="mb-4">
-        <div class="font-weight-medium mb-2">服务应用状态</div>
-        <p v-if="statusUnavailable" class="text-body-2">暂时无法读取应用状态</p>
-        <p v-else-if="!processes.length" class="text-body-2">未收到上报</p>
-        <div v-for="process in processes" :key="`${process.instanceName}-${process.roles}`" class="text-body-2 mb-1">
-          {{ process.instanceName }} · {{ process.roles }}：{{ statusLabels[process.state] }}
-          · 记录 {{ process.trackedSources }} 个 IP · 最后上报 {{ new Date(process.lastSeenAt).toLocaleString() }}
-        </div>
-      </div>
-      <div v-if="auth.can('firewall.manage')" class="d-flex ga-2">
-        <v-btn variant="outlined" :disabled="saving" @click="restoreDefaults">恢复默认值</v-btn>
-        <v-btn variant="outlined" :disabled="!dirty || saving" @click="undo">撤销修改</v-btn>
-        <v-btn color="primary" :loading="saving" :disabled="!dirty" @click="save">保存防护设置</v-btn>
-      </div>
+      </section>
     </template>
   </section>
 </template>
+
+<style scoped>
+.protection-help { margin: 0 0 16px; color: var(--text-secondary); font-size: 13px; }
+.protection-grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(460px, 1.4fr); gap: 16px; margin-bottom: 16px; }
+.protection-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.protection-matrix :deep(table) { min-width: 420px; }
+.protection-matrix :deep(tbody th) { white-space: nowrap; }
+.protection-matrix :deep(td) { min-width: 86px; }
+h2 { margin: 0 0 14px; font-size: 17px; }
+h3 { margin: 0 0 10px; font-size: 13px; }
+.login-policy + .login-policy { margin-top: 16px; }
+@media (max-width: 1200px) { .protection-grid { grid-template-columns: 1fr; } }
+@media (max-width: 670px) {
+  .protection-fields { grid-template-columns: 1fr; }
+}
+</style>

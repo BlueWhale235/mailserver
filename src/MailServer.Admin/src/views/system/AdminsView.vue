@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { grantScopeLabel } from '../../lib/grantScope'
 import { showNotification } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
@@ -9,6 +10,9 @@ import StatusPill from '../../components/StatusPill.vue'
 import { usePermission } from '../../composables/usePermission'
 
 interface AdminUser {
+  hasSystemGrants?: boolean
+  allDomains?: boolean
+  domainCount?: number
   id: string
   userName: string
   isEnabled: boolean
@@ -338,13 +342,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>管理员与权限</span>
-  </div>
-
-  <PageHeader title="管理员与权限" description="管理后台管理员、RBAC 授权与账号启停">
+  <PageHeader title="管理员与权限">
     <v-btn v-if="can('admin.account.manage')" color="primary" prepend-icon="mdi-plus" @click="openCreate">新建管理员</v-btn>
   </PageHeader>
 
@@ -364,7 +362,7 @@ onBeforeUnmount(() => {
         <tr v-for="admin in rows" v-else :key="admin.id">
           <td><b>{{ admin.userName }}</b><small>ID {{ admin.id.slice(0, 8) }}…</small></td>
           <td><StatusPill :label="admin.isEnabled ? '已启用' : '已停用'" :tone="admin.isEnabled ? 'success' : 'neutral'" /></td>
-          <td>{{ admin.isPrimary ? '主管理员' : '管理员' }}</td>
+          <td>{{ admin.isPrimary ? '主管理员' : '管理员' }}<small>{{ admin.isPrimary ? '全部权限' : grantScopeLabel(admin) }}</small></td>
           <td>{{ new Date(admin.createdAt).toLocaleDateString('zh-CN') }}</td>
           <td class="text-no-wrap text-end">
             <v-btn v-if="can('iam.manage')" size="small" variant="text" prepend-icon="mdi-shield-key-outline"
@@ -389,7 +387,7 @@ onBeforeUnmount(() => {
       <v-card-text>
         <v-text-field v-model="createForm.userName" label="用户名" placeholder="operator" autofocus
           :rules="[value => !!String(value).trim() || '请输入用户名']" />
-        <v-text-field v-model="createForm.password" label="初始密码" type="password" placeholder="至少 12 位"
+        <v-text-field v-model="createForm.password" class="mt-4" label="初始密码" type="password" placeholder="至少 12 位"
           hint="创建后管理员可自行修改" persistent-hint :rules="[value => String(value).length >= 12 || '密码至少需要 12 个字符']" />
         <v-switch v-model="createForm.isEnabled" label="立即启用" color="primary" />
         <div class="section-label">初始授权</div>
@@ -405,9 +403,9 @@ onBeforeUnmount(() => {
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-account-edit-outline</v-icon> 编辑管理员</v-card-title>
       <v-card-text>
         <v-alert v-if="editTarget?.isPrimary" type="info" variant="tonal" density="compact" class="mb-4">主管理员的用户名和启用状态不可修改，但可以重设密码。</v-alert>
-        <v-text-field v-model="editForm.userName" label="用户名" :readonly="editTarget?.isPrimary"
+        <v-text-field v-model="editForm.userName" label="用户名" class="mb-4" :readonly="editTarget?.isPrimary"
           :rules="[value => !!String(value).trim() || '请输入用户名']" />
-        <v-text-field v-model="editForm.password" label="新密码（留空不修改）" type="password" placeholder="至少 12 位"
+        <v-text-field v-model="editForm.password" label="新密码（留空不修改）" type="password" placeholder="至少 12 位" autocomplete="new-password" class="mb-3"
           :rules="[value => !value || String(value).length >= 12 || '密码至少需要 12 个字符']" />
         <v-switch v-model="editForm.isEnabled" label="启用账号" color="primary" :disabled="editTarget?.isPrimary" />
       </v-card-text>
@@ -418,7 +416,7 @@ onBeforeUnmount(() => {
   <v-dialog :model-value="grantsOpen" max-width="880" persistent>
     <v-card>
       <v-card-title class="d-flex align-center gap-2">
-        <v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权 · {{ grantSubject?.userName }}
+        <v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权：{{ grantSubject?.userName }}
       </v-card-title>
       <v-card-text>
         <v-progress-linear v-if="grantLoading" indeterminate />

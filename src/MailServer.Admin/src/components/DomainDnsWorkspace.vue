@@ -52,14 +52,14 @@ function normalizeSection(value: unknown): SectionKey {
   return sectionKeys.includes(value as SectionKey) ? (value as SectionKey) : 'check'
 }
 
-const sections: Array<{ key: SectionKey; title: string; description: string; icon: string }> = [
-  { key: 'check', title: '发布检查', description: '核对已发布的 DNS 记录是否生效', icon: 'mdi-magnify-scan' },
-  { key: 'spf', title: 'SPF 发信来源', description: '声明哪些主机可以用本域发信', icon: 'mdi-email-outline' },
-  { key: 'dmarc', title: 'DMARC 对齐与报告', description: '处理未通过 SPF/DKIM 校验的邮件', icon: 'mdi-shield-account-outline' },
-  { key: 'mta', title: 'MTA-STS 与 TLS 报告', description: '强制入站 SMTP 使用 TLS 并接收报告', icon: 'mdi-lock-check-outline' },
-  { key: 'dane', title: 'DANE / TLSA', description: '通过 DNSSEC 绑定邮件主机证书', icon: 'mdi-certificate-outline' },
-  { key: 'dkim', title: 'DKIM 签名密钥', description: '生成 RSA 2048 密钥并发布公钥', icon: 'mdi-key-outline' },
-  { key: 'records', title: '待发布 DNS 记录', description: '汇总需要添加到 DNS 的记录', icon: 'mdi-format-list-bulleted' },
+const sections: Array<{ key: SectionKey; title: string; icon: string }> = [
+  { key: 'check', title: '发布检查', icon: 'mdi-magnify-scan' },
+  { key: 'spf', title: 'SPF 发信来源', icon: 'mdi-email-outline' },
+  { key: 'dmarc', title: 'DMARC 对齐与报告', icon: 'mdi-shield-account-outline' },
+  { key: 'mta', title: 'MTA-STS 与 TLS 报告', icon: 'mdi-lock-check-outline' },
+  { key: 'dane', title: 'DANE / TLSA', icon: 'mdi-certificate-outline' },
+  { key: 'dkim', title: 'DKIM 签名密钥', icon: 'mdi-key-outline' },
+  { key: 'records', title: '待发布 DNS 记录', icon: 'mdi-format-list-bulleted' },
 ]
 
 const activeSection = ref<SectionKey>(normalizeSection(route.params.section))
@@ -234,29 +234,30 @@ onMounted(() => {
       <nav class="dns-nav" aria-label="DNS 与安全分区">
         <button v-for="section in sections" :key="section.key" :class="{ active: activeSection === section.key }" @click="activeSection = section.key">
           <v-icon size="20">{{ section.icon }}</v-icon>
-          <span><b>{{ section.title }}</b><small>{{ section.description }}</small></span>
+          <span><b>{{ section.title }}</b></span>
           <v-icon v-if="section.key === 'check' && dnsCheck?.status === 'Healthy'" size="16" :color="checkAttention ? 'warning' : 'success'">{{ checkAttention ? 'mdi-alert-circle-outline' : 'mdi-check-circle-outline' }}</v-icon>
           <i v-else-if="section.key === 'spf' && dirty" class="status-dot is-dirty" title="有未保存修改" />
           <v-icon v-else-if="section.key === 'dkim' && (dkimPublicKey || lastGeneratedKey)" size="16" color="success">mdi-check-circle-outline</v-icon>
           <i v-else />
         </button>
-        <div class="nav-note"><v-icon size="17">mdi-shield-lock-outline</v-icon><span>保存策略后由服务器生成 SPF、DMARC、MTA-STS、TLS-RPT 与 TLSA 记录。</span></div>
+
       </nav>
 
       <v-card flat class="panel dns-panel">
-        <div class="section-header">
+        <div class="section-header" :class="{ 'check-header': activeSection === 'check' }">
           <div>
-            <span>DNS 与安全</span>
+            <span class="section-eyebrow">DNS 与安全</span>
             <h2>{{ currentSection.title }}</h2>
-            <p>{{ currentSection.description }}</p>
+            <div v-if="activeSection === 'check'" class="check-meta">
+              <StatusPill v-bind="checkStatus" />
+              <small class="last-check">最近检查 {{ formatCheckTime(dnsCheck?.checkedAt) }}</small>
+            </div>
           </div>
           <div class="head-actions">
             <StatusPill v-if="dirty" label="有未保存修改" tone="warning" />
             <StatusPill v-if="activeSection === 'dkim'" :label="dkimPublicKey || lastGeneratedKey ? '已生成' : '未生成'" :tone="dkimPublicKey || lastGeneratedKey ? 'success' : 'warning'" />
             <StatusPill v-if="activeSection === 'records'" :label="`共 ${records.length} 条`" tone="neutral" />
             <template v-if="activeSection === 'check'">
-              <StatusPill v-bind="checkStatus" />
-              <span class="last-check">最近检查 {{ formatCheckTime(dnsCheck?.checkedAt) }}</span>
               <v-btn variant="outlined" size="small" prepend-icon="mdi-magnify-scan" :loading="dnsLoading" @click="emit('validate')">校验发布</v-btn>
               <v-btn color="primary" size="small" prepend-icon="mdi-refresh" :loading="dnsLoading" @click="emit('check')">重新检查</v-btn>
             </template>
@@ -273,7 +274,7 @@ onMounted(() => {
             <div v-for="item in checkItems" :key="`${item.kind}-${item.name}`">
               <v-icon :color="item.status.toLowerCase() === 'match' ? 'success' : 'error'" size="20">{{ item.status.toLowerCase() === 'match' ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline' }}</v-icon>
               <span><b>{{ item.kind }}</b><small>{{ item.name }}</small></span>
-              <span class="check-value">{{ item.actual.join(' · ') || '未发布' }}</span>
+              <span class="check-value">{{ item.actual.join('、') || '未发布' }}</span>
             </div>
             <div v-for="warning in checkWarnings" :key="warning" class="is-warning">
               <v-icon color="warning" size="20">mdi-alert-outline</v-icon>
@@ -292,7 +293,7 @@ onMounted(() => {
                   <td><b>{{ item.kind }}</b></td>
                   <td><code>{{ item.name }}</code></td>
                   <td class="check-value">{{ item.expected }}</td>
-                  <td class="check-value">{{ item.actual.join(' · ') || '未发布' }}</td>
+                  <td class="check-value">{{ item.actual.join('、') || '未发布' }}</td>
                   <td><StatusPill :label="item.status.toLowerCase() === 'match' ? '匹配' : '需处理'" :tone="item.status.toLowerCase() === 'match' ? 'success' : 'danger'" /></td>
                 </tr>
               </tbody>
@@ -345,8 +346,10 @@ onMounted(() => {
             <v-text-field v-model="settings.mtaStsPolicyId" label="策略 ID" hide-details :disabled="!canManage" />
             <v-text-field v-model.number="settings.mtaStsMaxAgeSeconds" type="number" min="0" max="31557600" label="max_age（秒）" hide-details :disabled="!canManage" />
           </div>
-          <v-textarea v-model="settings.mtaStsMxPatterns" label="MX 模式" placeholder="mail.example.com" rows="2" spellcheck="false" hide-details="auto" hint="启用 MTA-STS 后至少一条" persistent-hint :disabled="!canManage" />
-          <v-textarea v-model="settings.tlsReportUris" label="TLS-RPT 接收地址" placeholder="mailto:tls-rpt@example.com" rows="2" spellcheck="false" hide-details="auto" :disabled="!canManage" />
+          <div class="mta-text-fields">
+            <v-textarea v-model="settings.mtaStsMxPatterns" label="MX 模式" placeholder="mail.example.com" rows="2" spellcheck="false" hide-details="auto" hint="启用 MTA-STS 后至少一条" persistent-hint :disabled="!canManage" />
+            <v-textarea v-model="settings.tlsReportUris" label="TLS-RPT 接收地址" placeholder="mailto:tls-rpt@example.com" rows="2" spellcheck="false" hide-details="auto" :disabled="!canManage" />
+          </div>
           <div v-if="mtaStsPreview" class="record-preview"><span>MTA-STS 记录</span><code>{{ mtaStsPreview }}</code></div>
           <div v-if="tlsRptPreview" class="record-preview"><span>TLS-RPT 记录</span><code>{{ tlsRptPreview }}</code></div>
         </div>
@@ -398,8 +401,6 @@ onMounted(() => {
 .dns-nav button small { color: var(--text-muted); font-size: 11px; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; }
 .status-dot.is-dirty { background: #e9a23b; box-shadow: 0 0 0 4px #fff4de; }
-.nav-note { display: flex; gap: 8px; padding: 12px 14px; color: var(--text-muted); background: #fafbfc; font-size: 11px; line-height: 1.6; }
-.nav-note :deep(.v-icon) { flex: none; margin-top: 2px; }
 .dns-panel { min-width: 0; overflow: hidden; }
 .last-check { color: var(--text-muted); font-size: 11px; }
 .check-summary { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
@@ -417,13 +418,16 @@ onMounted(() => {
 .dns-warnings h3 { margin: 0 0 8px; color: #765317; font-size: 13px; }
 .dns-warnings p { display: flex; align-items: center; gap: 8px; margin: 5px 0; color: #8a6116; font-size: 11px; }
 .section-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 18px 22px; border-bottom: 1px solid var(--border); }
-.section-header span { color: var(--text-muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.section-eyebrow { color: var(--text-muted); font-size: 11px; letter-spacing: .08em; }
 .section-header h2 { margin: 3px 0 0; color: var(--text); font-size: 17px; }
 .section-header p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; }
 .section-body { padding: 20px 22px; }
 .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.check-header .head-actions { margin-inline-start: auto; justify-content: flex-end; }
+.check-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
 .field-grid--three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mta-text-fields { display: grid; gap: 14px; }
 .record-preview { display: flex; flex-direction: column; gap: 5px; margin-top: 14px; padding: 12px 14px; background: #f5f7fa; border: 1px solid var(--border); border-radius: 8px; }
 .record-preview span { color: var(--text-muted); font-size: 10px; }
 .record-preview code { overflow-wrap: anywhere; color: var(--text-secondary); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
@@ -444,7 +448,6 @@ onMounted(() => {
   .dns-workspace { grid-template-columns: 1fr; }
   .dns-nav { position: static; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .dns-nav button { border-right: 1px solid var(--border); }
-  .nav-note { grid-column: 1 / -1; }
   .field-grid--three { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 700px) {

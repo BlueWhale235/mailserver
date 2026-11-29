@@ -167,7 +167,7 @@ async function create() {
       params: { id: domainId.value, accountId: row.id },
       query: route.query,
     });
-    showNotification('success', "账号已创建，可以继续添加别名。");
+    showNotification('success', "邮箱账号已创建。");
   } catch (cause) {
     error.value = (cause as Error).message;
   } finally {
@@ -248,26 +248,21 @@ async function remove() {
 }
 </script>
 <template>
+  <Teleport defer to="#domain-navigation-name">{{ context?.domainName }}</Teleport>
   <div class="account-page">
-    <div class="account-breadcrumb">
-      <v-btn variant="text" size="small" prepend-icon="mdi-arrow-left" :to="back">账号和别名</v-btn>
-      <span>/</span><span>{{ isNew ? "新建账号" : "账号详情" }}</span>
-    </div>
     <PageHeader
-      :title="isNew ? '新建邮箱账号' : '邮箱账号设置'"
-      :description="context ? context.domainName + ' · 管理账号状态、容量、密码和关联别名' : error ? '账号信息加载失败' : '正在加载…'"
-    >
-      <v-btn v-if="!isNew && context && !dirty" variant="outlined" prepend-icon="mdi-refresh" :disabled="busy || loading" @click="load">刷新</v-btn>
-    </PageHeader>
+      v-if="isNew"
+      title="新建邮箱账号"
+    />
     <v-btn v-if="error && !context" variant="text" @click="load">重试</v-btn>
     <v-progress-linear v-if="loading" indeterminate color="primary" />
     <template v-else-if="context && (isNew || account)">
       <v-card v-if="isNew && context.canManageAccounts" flat class="account-card create-card">
-        <div class="card-heading"><h2>账号信息</h2><p>创建成功后会进入账号详情，可继续添加别名。</p></div>
+        <div class="card-heading"><h2>账号信息</h2></div>
         <div class="card-body">
           <div class="settings-form">
             <v-text-field v-model="localPart" label="邮箱本地部分" :suffix="'@' + context.domainName" :disabled="busy" />
-            <v-text-field v-model.number="draft.quotaGiB" label="容量配额（GiB）" type="number" min="0" step="any" :disabled="busy" />
+            <v-text-field v-model.number="draft.quotaGiB" label="容量配额（GiB）" :hint="context.domainQuotaBytes != null ? `域总配额：${storageSize(context.domainQuotaBytes)}` : undefined" persistent-hint type="number" min="0" step="any" :disabled="busy" />
             <v-text-field v-model="password" label="初始密码（至少 12 个字符）" type="password" autocomplete="new-password" :disabled="busy" />
             <v-text-field v-model="confirm" label="再次输入密码" type="password" autocomplete="new-password" :disabled="busy" />
           </div>
@@ -284,7 +279,7 @@ async function remove() {
                 <strong>{{ account?.address }}</strong>
                 <v-chip v-if="context.canReadAccounts" size="small" :color="account?.isEnabled ? 'success' : 'default'" variant="tonal">{{ account?.isEnabled ? "已启用" : "已停用" }}</v-chip>
               </div>
-              <p>{{ context.domainName }} · 主邮箱账号</p>
+              
             </div>
           </div>
           <div class="overview-stats">
@@ -302,7 +297,7 @@ async function remove() {
               <i v-else-if="section.key === 'aliases' && aliasDirty" class="draft-dot" title="有未保存修改" />
               <v-icon v-else size="16">mdi-chevron-right</v-icon>
             </button>
-            <div class="nav-note"><v-icon size="17">mdi-information-outline</v-icon><span>账号设置、密码和别名分别保存。切换分区时未保存的草稿会保留。</span></div>
+            
           </nav>
           <div class="section-content">
             <div v-if="context.canReadAccounts" v-show="activeSection === 'settings'" class="settings-layout">
@@ -325,11 +320,11 @@ async function remove() {
                 </div>
               </v-card>
               <aside class="info-stack">
-                <v-card flat class="account-card info-card"><h3>账号信息</h3><div class="info-row"><span>账号类型</span><strong>邮箱账号</strong></div><div class="info-row"><span>所属域名</span><strong>{{ context.domainName }}</strong></div><div class="info-row"><span>邮箱地址</span><strong>{{ account?.address }}</strong></div><v-alert type="info" variant="tonal" density="compact" class="mt-4">如果只需增加收件地址，建议创建别名。</v-alert></v-card>
+                <v-card flat class="account-card info-card"><h3>账号信息</h3><div class="info-row"><span>账号类型</span><strong>邮箱账号</strong></div><div class="info-row"><span>所属域名</span><strong>{{ context.domainName }}</strong></div><div class="info-row"><span>邮箱地址</span><strong>{{ account?.address }}</strong></div></v-card>
                 <v-card flat class="account-card info-card"><h3>登录与投递</h3><div class="info-row"><span>账号登录</span><strong>{{ account?.isEnabled ? "允许" : "停用" }}</strong></div><div class="info-row"><span>账号收信</span><strong>{{ account?.isEnabled ? "可用" : "不可用" }}</strong></div><div v-if="context.canReadAliases" class="info-row"><span>关联别名</span><strong>{{ account?.aliasCount ?? 0 }} 个</strong></div></v-card>
               </aside>
             </div>
-            <div v-if="context.canReadAliases" v-show="activeSection === 'aliases'" class="alias-section">
+            <div v-if="context.canReadAliases" v-show="activeSection === 'aliases'">
               <DirectoryAliases
                 :key="accountId + '-' + aliasRefresh"
                 :domain-id="domainId"
@@ -361,8 +356,6 @@ async function remove() {
 </template>
 <style scoped>
 .account-page { --account-line: #e5eaf2; --account-muted: #667085; }
-.account-breadcrumb { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; color: var(--account-muted); font-size: 13px; }
-.account-breadcrumb :deep(.v-btn) { padding-left: 0; }
 .account-page :deep(.page-header) { margin-bottom: 20px; }
 .account-overview { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 23px 25px; margin-bottom: 20px; border: 1px solid var(--account-line); border-radius: 14px; background: linear-gradient(135deg, #fff, #fbfbff); box-shadow: 0 1px 3px rgba(24, 37, 61, .04); }
 .account-identity, .identity-line, .overview-stats { display: flex; align-items: center; gap: 14px; }
@@ -384,13 +377,12 @@ async function remove() {
 .account-nav b { font-size: 13px; }
 .account-nav small { color: #84909f; font-size: 11px; }
 .draft-dot { width: 8px; height: 8px; border-radius: 50%; background: #e9a23b; }
-.nav-note { display: flex; gap: 8px; padding: 12px 14px; color: #84909f; background: #fafbfc; font-size: 11px; line-height: 1.6; }
 .section-content { min-width: 0; }
-.account-card { min-width: 0; overflow: hidden; border: 1px solid var(--account-line); border-radius: 12px; background: #fff; }
-.card-heading { padding: 20px 22px 17px; border-bottom: 1px solid var(--account-line); }
-.card-heading h2 { margin: 0; color: #172033; font-size: 17px; }
-.card-heading p { margin: 5px 0 0; color: var(--account-muted); font-size: 12px; line-height: 1.55; }
-.card-body { padding: 22px; }
+:where(.account-page) :deep(.account-card) { min-width: 0; overflow: hidden; border: 1px solid var(--account-line); border-radius: 12px; background: #fff; }
+:where(.account-page) :deep(.card-heading) { padding: 20px 22px 17px; border-bottom: 1px solid var(--account-line); }
+:where(.account-page) :deep(.card-heading h2) { margin: 0; color: #172033; font-size: 17px; }
+:where(.account-page) :deep(.card-heading p) { margin: 5px 0 0; color: var(--account-muted); font-size: 12px; line-height: 1.55; }
+:where(.account-page) :deep(.card-body) { padding: 22px; }
 .card-body :deep(.v-input) { margin-bottom: 14px; }
 .card-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 22px; border-top: 1px solid var(--account-line); background: #fcfcfd; }
 .settings-layout { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 18px; align-items: start; }
@@ -411,7 +403,6 @@ async function remove() {
 .info-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; border-top: 1px solid var(--account-line); }
 .info-row span { color: var(--account-muted); font-size: 12px; }
 .info-row strong { color: #344054; font-size: 12px; text-align: right; overflow-wrap: anywhere; }
-.alias-section :deep(.alias-directory) { border: 1px solid var(--account-line); border-radius: 12px; }
 .password-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .danger-card { border-color: #f2dada; }
 .danger-card .card-heading { border-bottom-color: #f2dada; }
@@ -420,6 +411,6 @@ async function remove() {
 .create-card { max-width: 780px; }
 .settings-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
 @media (max-width: 1300px) { .settings-layout { grid-template-columns: 1fr; } .info-stack { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 1050px) { .account-workspace { grid-template-columns: 1fr; } .account-nav { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } .account-nav button:nth-child(2) { border-right: 0; } .nav-note { grid-column: 1 / -1; } }
+@media (max-width: 1050px) { .account-workspace { grid-template-columns: 1fr; } .account-nav { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } .account-nav button:nth-child(2) { border-right: 0; } }
 @media (max-width: 700px) { .account-overview { align-items: start; flex-direction: column; } .overview-stats { width: 100%; } .overview-stat { flex: 1; min-width: 0; } .info-stack, .password-fields, .settings-form { grid-template-columns: 1fr; } .quota-header { align-items: start; flex-direction: column; } .quota-header :deep(.v-input) { max-width: none; width: 100%; } .danger-row { align-items: start; flex-direction: column; } }
 </style>

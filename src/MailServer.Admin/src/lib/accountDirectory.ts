@@ -1,4 +1,5 @@
 export interface DirectoryContext {
+  domainQuotaBytes?: number | null
   domainName: string
   canReadDomain: boolean
   canReadAccounts: boolean
