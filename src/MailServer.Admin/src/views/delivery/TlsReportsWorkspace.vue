@@ -11,7 +11,10 @@ const props = defineProps<{ refreshKey?: number }>()
 const { can } = usePermission()
 const rows = ref<TlsReportDelivery[]>([])
 const search = ref<string | null>('')
+const searchText = computed(() => search.value?.trim() ?? '')
 const status = ref<TlsReportStatus | null>(null)
+const appliedFilters = ref<{ search: string; status: TlsReportStatus | null }>({ search: '', status: null })
+const filtersChanged = computed(() => searchText.value !== appliedFilters.value.search || status.value !== appliedFilters.value.status)
 const page = ref(1)
 const pageSize = 20
 const totalCount = ref(0)
@@ -22,7 +25,6 @@ const retryKey = ref('')
 const detailOpen = ref(false)
 const detailLoading = ref(false)
 const detail = ref<TlsReportDeliveryDetail | null>(null)
-let searchTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 let loadVersion = 0
 let detailVersion = 0
 
@@ -38,8 +40,8 @@ const statusItems = [
 
 function queryString() {
   const query = new globalThis.URLSearchParams({ page: String(page.value), pageSize: String(pageSize) })
-  if (search.value?.trim()) query.set('search', search.value.trim())
-  if (status.value) query.set('status', status.value)
+  if (appliedFilters.value.search) query.set('search', appliedFilters.value.search)
+  if (appliedFilters.value.status) query.set('status', appliedFilters.value.status)
   return query.toString()
 }
 
@@ -106,21 +108,28 @@ function downloadJson() {
   globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(url), 0)
 }
 
-watch(search, () => {
-  ++loadVersion
-  globalThis.clearTimeout(searchTimer)
-  searchTimer = globalThis.setTimeout(resetPageAndLoad, 350)
-})
+function applyFilters() {
+  if (!filtersChanged.value) return
+  appliedFilters.value = { search: searchText.value, status: status.value }
+  resetPageAndLoad()
+}
+
+function resetFilters() {
+  search.value = ''
+  status.value = null
+  appliedFilters.value = { search: '', status: null }
+  resetPageAndLoad()
+}
+
 function resetPageAndLoad() {
   if (page.value !== 1) page.value = 1
   else void load()
 }
-watch(status, resetPageAndLoad)
 watch(page, () => { void load() })
 watch(detailOpen, value => { if (!value) ++detailVersion })
 watch(() => props.refreshKey, () => { void load() })
 onMounted(load)
-onBeforeUnmount(() => { ++loadVersion; ++detailVersion; globalThis.clearTimeout(searchTimer) })
+onBeforeUnmount(() => { ++loadVersion; ++detailVersion })
 </script>
 
 <template>
@@ -128,9 +137,13 @@ onBeforeUnmount(() => { ++loadVersion; ++detailVersion; globalThis.clearTimeout(
     <div class="panel-head tls-report-head"><div><h2>TLS 聚合报告</h2><p>查看 RFC 8460 报告的生成周期、目标 URI 和投递结果。</p></div><v-btn icon="mdi-refresh" variant="text" aria-label="刷新 TLS 报告" :loading="loading" @click="load" /></div>
     <div class="tls-report-note"><v-icon>mdi-shield-check-outline</v-icon><p><b>报告聚合传输安全结果，不包含邮件正文</b><span>包括 TLS 会话计数、策略和失败原因；报告可能包含管理员联系地址。</span></p></div>
     <div class="table-toolbar">
-      <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索策略域、报告 URI 或错误" hide-details density="compact" clearable />
+      <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索策略域、报告 URI 或错误" hide-details density="compact" clearable @keyup.enter="applyFilters" />
       <v-select v-model="status" :items="statusItems" hide-details density="compact" />
       <v-spacer /><span class="text-caption text-medium-emphasis">共 {{ totalCount }} 份报告</span>
+      <div class="d-flex ga-2">
+        <v-btn variant="text" size="small" :disabled="!filtersChanged && !appliedFilters.search && !appliedFilters.status" @click="resetFilters">重置筛选</v-btn>
+        <v-btn color="primary" size="small" :disabled="!filtersChanged" @click="applyFilters">应用筛选</v-btn>
+      </div>
     </div>
     <div class="tls-table-scroll">
       <v-table class="tls-table">

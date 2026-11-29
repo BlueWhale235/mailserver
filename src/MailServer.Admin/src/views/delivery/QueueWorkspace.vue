@@ -23,6 +23,8 @@ const selected = ref<string[]>([])
 const search = ref<string | null>('')
 const searchText = computed(() => search.value?.trim() ?? '')
 const status = ref<DeliveryStatus | null>(null)
+const appliedFilters = ref<{ search: string; status: DeliveryStatus | null }>({ search: '', status: null })
+const filtersChanged = computed(() => searchText.value !== appliedFilters.value.search || status.value !== appliedFilters.value.status)
 const page = ref(1)
 const pageSize = 20
 const totalCount = ref(0)
@@ -51,7 +53,7 @@ const description = computed(() => props.mode === 'history'
   : props.mode === 'bounces'
     ? '永久失败任务会进入退信处理；空信封发件人不会继续生成退信。'
     : '按更新时间展示等待、处理中、延迟与失败任务。')
-const emptyText = computed(() => searchText.value || status.value
+const emptyText = computed(() => appliedFilters.value.search || appliedFilters.value.status
   ? '没有符合筛选条件的投递任务'
   : props.mode === 'history'
     ? '尚无已完成投递记录'
@@ -78,8 +80,8 @@ function queryString() {
     page: String(page.value),
     pageSize: String(pageSize),
   })
-  if (searchText.value) query.set('search', searchText.value)
-  if (showStatusFilter.value && status.value) query.set('status', status.value)
+  if (appliedFilters.value.search) query.set('search', appliedFilters.value.search)
+  if (showStatusFilter.value && appliedFilters.value.status) query.set('status', appliedFilters.value.status)
   return query.toString()
 }
 
@@ -176,23 +178,35 @@ async function confirmDelete() {
   finally { actionBusy.value = false }
 }
 
-watch(search, () => {
-  ++loadVersion
-  globalThis.clearTimeout(searchTimer)
-  searchTimer = globalThis.setTimeout(resetPageAndLoad, 350)
-})
+function applyFilters() {
+  if (!filtersChanged.value) return
+  appliedFilters.value = { search: searchText.value, status: status.value }
+  resetPageAndLoad()
+}
+
+function resetFilters() {
+  search.value = ''
+  status.value = null
+  appliedFilters.value = { search: '', status: null }
+  resetPageAndLoad()
+}
+
 function resetPageAndLoad() {
   selected.value = []
   if (page.value !== 1) page.value = 1
   else void load()
 }
-watch(status, resetPageAndLoad)
+if (props.domainId) {
+  watch(search, () => {
+    globalThis.clearTimeout(searchTimer)
+    searchTimer = globalThis.setTimeout(applyFilters, 350)
+  })
+  watch(status, applyFilters)
+}
 watch(page, () => { selected.value = []; void load() })
 watch(() => props.mode, () => {
-  search.value = ''
-  status.value = null
   detailOpen.value = false
-  resetPageAndLoad()
+  resetFilters()
 })
 watch(() => props.refreshKey, () => { void load() })
 onMounted(load)
@@ -207,18 +221,28 @@ onBeforeUnmount(() => { ++loadVersion; globalThis.clearTimeout(searchTimer) })
     >
       <div v-if="!domainId"><h2>{{ title }}</h2><p v-if="!operations">{{ description }}</p></div>
       <div class="delivery-head-actions">
-        <v-btn v-if="selectable" variant="outlined" prepend-icon="mdi-refresh" :disabled="!retryableSelected.length || actionBusy" :loading="actionBusy" @click="retrySelected">重试所选</v-btn>
-        <v-btn v-if="selectable" variant="outlined" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || actionBusy" @click="requestDelete(rows.filter(row => selected.includes(row.id)))">删除所选</v-btn>
+        <v-btn v-if="domainId && selectable" variant="outlined" prepend-icon="mdi-refresh" :disabled="!retryableSelected.length || actionBusy" :loading="actionBusy" @click="retrySelected">重试所选</v-btn>
+        <v-btn v-if="domainId && selectable" variant="outlined" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || actionBusy" @click="requestDelete(rows.filter(row => selected.includes(row.id)))">删除所选</v-btn>
         <v-btn icon="mdi-refresh" variant="text" aria-label="刷新投递列表" :loading="loading" :disabled="actionBusy" @click="load" />
       </div>
     </component>
 
     <div :class="{ 'panel domain-list-panel domain-delivery-list': domainId }">
       <div :class="domainId ? 'domain-list-filters' : 'table-toolbar delivery-filterbar'">
-        <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" :placeholder="operations ? '雪花 ID、Message-ID、任务 ID、发件人、收件人或错误' : '搜索发件人、收件人或错误'" hide-details density="compact" clearable />
+        <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" :placeholder="operations ? '雪花 ID、Message-ID、任务 ID、发件人、收件人或错误' : '搜索发件人、收件人或错误'" hide-details density="compact" clearable @keyup.enter="!domainId && applyFilters()" />
         <v-select v-if="showStatusFilter" v-model="status" :items="operations ? [...statusItems, { title: '已投递', value: 'Delivered' }] : statusItems" hide-details density="compact" />
         <v-spacer />
         <span class="delivery-result-count">共 {{ totalCount }} 个任务<span v-if="selected.length">，已选择 {{ selected.length }} 个</span></span>
+        <div v-if="!domainId" class="d-flex flex-wrap ga-2">
+          <div v-if="selectable" class="d-flex ga-2">
+            <v-btn variant="outlined" size="small" prepend-icon="mdi-refresh" :disabled="!retryableSelected.length || actionBusy" :loading="actionBusy" @click="retrySelected">重试所选</v-btn>
+            <v-btn variant="outlined" size="small" color="error" prepend-icon="mdi-delete-outline" :disabled="!selected.length || actionBusy" @click="requestDelete(rows.filter(row => selected.includes(row.id)))">删除所选</v-btn>
+          </div>
+          <div class="d-flex ga-2">
+            <v-btn variant="text" size="small" :disabled="!filtersChanged && !appliedFilters.search && !appliedFilters.status" @click="resetFilters">重置筛选</v-btn>
+            <v-btn color="primary" size="small" :disabled="!filtersChanged" @click="applyFilters">应用筛选</v-btn>
+          </div>
+        </div>
       </div>
 
       <div class="delivery-table-scroll">
@@ -273,7 +297,7 @@ onBeforeUnmount(() => { ++loadVersion; globalThis.clearTimeout(searchTimer) })
 .delivery-workspace { min-width: 0; }
 .delivery-workspace-head { align-items: center; padding-bottom: 18px; }
 .delivery-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.delivery-filterbar { border-top: 1px solid var(--border); }
+.delivery-filterbar { border-top: 1px solid var(--border); flex-wrap: wrap; }
 .delivery-result-count { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .delivery-table-scroll { overflow-x: auto; }
 .delivery-table { min-width: 1120px; }
@@ -297,7 +321,6 @@ onBeforeUnmount(() => { ++loadVersion; globalThis.clearTimeout(searchTimer) })
 .delivery-empty-cell b { color: var(--text); }
 @media (max-width: 900px) {
   .delivery-workspace-head { align-items: flex-start; flex-direction: column; }
-  .delivery-filterbar { flex-wrap: wrap; }
   .delivery-result-count { width: 100%; }
 }
 </style>
