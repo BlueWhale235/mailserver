@@ -71,12 +71,11 @@ for RID in $RUNTIMES; do
   dotnet publish "$ROOT/src/MailServer.Cli/MailServer.Cli.csproj" \
       -c Release \
       -r "$RID" \
-      --self-contained true \
+      --self-contained false \
       $PLATFORM_ARGS \
       -p:ArtifactsPath="$TEMP_ARTIFACTS" \
       -p:PublishSingleFile=true \
       -p:IncludeNativeLibrariesForSelfExtract=true \
-      -p:ValidateExecutableReferencesMatchSelfContained=false \
       -p:DebugType=None \
       -p:DebugSymbols=false \
       -o "$OUTPUT/$RID"

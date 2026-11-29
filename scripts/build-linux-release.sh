@@ -20,12 +20,11 @@ STAGING="$(mktemp -d "$ROOT/builds/releases/.build-v$VERSION.XXXXXX")"
 trap 'rm -rf -- "$STAGING"' EXIT
 
 dotnet publish "$ROOT/src/MailServer.Cli/MailServer.Cli.csproj" \
-  -c Release -r linux-x64 --self-contained true \
+  -c Release -r linux-x64 --self-contained false \
   -p:Platform=x64 \
   -p:ArtifactsPath="$STAGING/artifacts" \
   -p:PublishSingleFile=true \
   -p:IncludeNativeLibrariesForSelfExtract=true \
-  -p:ValidateExecutableReferencesMatchSelfContained=false \
   -p:DebugType=None -p:DebugSymbols=false \
   -p:Version="$VERSION" \
   -p:InformationalVersion="$VERSION" \

@@ -9,6 +9,7 @@ for PLUGIN in MailServer.MimePlugin MailServer.GreylistingPlugin; do
   TARGET="$OUTPUT/$PLUGIN"
   dotnet publish "$ROOT/plugins/$PLUGIN/$PLUGIN.csproj" \
     -c "$CONFIGURATION" \
+    --self-contained false \
     -o "$TARGET"
   test -f "$TARGET/plugin.json"
   test -f "$TARGET/$PLUGIN.dll"

@@ -125,7 +125,7 @@ $webmailMtlsSecret = & .\scripts\new-webmail-mtls-secret.ps1
 
 每个平台的产物位于 `builds/publish/webmail/<运行时>/`，可用 `-Output` 修改输出根目录。一次发布多个平台时，Vue 只编译一次。`-SkipWebmailBuild` 可复用现有的 `webmail_src/wwwroot`。重新发布会把上次的目录保留为 `<运行时>.previous-<标识>`。
 
-部署时复制整个运行时目录。配置包内 `appsettings.json`（或通过环境变量配置 HTTPS 证书和 MailServer gRPC 地址），进入目录后运行 Windows 上的 `.\Webmail.Gateway.exe` 或 Linux 上的 `./Webmail.Gateway`。从 Windows 传到 Linux 后，可用 `chmod +x Webmail.Gateway` 设置执行权限。便携包自带 .NET 运行时。MailServer 服务端通过仓库的 `scripts/publish-portable.ps1` 独立发布。
+部署时先安装对应架构的 ASP.NET Core 10.0 Runtime，再复制整个发布目录。配置包内 `appsettings.json`（或通过环境变量配置 HTTPS 证书和 MailServer gRPC 地址），进入目录后运行 Windows 上的 `.\Webmail.Gateway.exe` 或 Linux 上的 `./Webmail.Gateway`。从 Windows 传到 Linux 后，可用 `chmod +x Webmail.Gateway` 设置执行权限。MailServer 服务端通过仓库的 `scripts/publish-portable.ps1` 独立发布。
 
 Linux 目标机需要发行版提供的 ICU、OpenSSL 等系统库。[Ubuntu 系统依赖说明](https://learn.microsoft.com/dotnet/core/install/linux-ubuntu-install#dependencies)
 

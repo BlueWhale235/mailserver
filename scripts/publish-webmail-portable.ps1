@@ -38,7 +38,7 @@ foreach ($rid in ($Runtime | ForEach-Object { $_.ToLowerInvariant() } | Select-O
     try {
         $publishArgs = @(
             "publish", $project,
-            "-c", "Release", "-r", $rid, "--self-contained", "true", "--nologo",
+            "-c", "Release", "-r", $rid, "--self-contained", "false", "--nologo",
             "-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true",
             "-p:DebugType=None", "-p:DebugSymbols=false",
             "-o", $staging

@@ -35,7 +35,7 @@ docker compose up --build -d api smtp imap worker
 工作流先安装 Node.js 24 与 .NET SDK 10.0.301，运行前端 Lint、测试、构建和后端测试，再调用 `scripts/build-linux-release.sh`。构建失败不会上传文件。成功后 Actions 的 artifact 名称包含版本号，内含：
 
 ```text
-mailserver      # Linux x64 自包含单文件，含 Vue 管理后台
+mailserver      # Linux x64 依赖框架的单文件，含 Vue 管理后台
 VERSION.txt     # 版本、架构、源码提交号及工作区状态
 SHA256SUMS      # 二进制校验值
 ```
@@ -60,7 +60,15 @@ bash scripts/build-linux-release.sh v2.0.0
 
 Vue 管理后台的 HTML、JS、CSS 和字体已经嵌入二进制，不需要单独复制 `dist` 或 `wwwroot/admin`。启动时程序会在可执行文件旁释放 `wwwroot/admin`，因此目录需要写权限。上线后检查 `/admin/`、深层路由和 `/admin/assets/...`。
 
-Linux 自包含发布不需要预装 .NET，但仍使用系统的 glibc、OpenSSL 和 ICU。Ubuntu 26.04 WSL2 实测需安装 `libicu78`；其它发行版安装对应的 ICU 运行库。配置、证书、邮件内容和数据库不会嵌入二进制，需要按环境独立保存并备份。
+运行版本化单文件或便携包之前，请在目标主机安装对应架构的 ASP.NET Core 10.0 Runtime。以 Ubuntu 为例，在提供该软件包的 apt 源启用后执行：
+
+```bash
+sudo apt update
+sudo apt install aspnetcore-runtime-10.0
+dotnet --list-runtimes
+```
+
+确认输出同时列出 `Microsoft.NETCore.App 10.0.x` 和 `Microsoft.AspNetCore.App 10.0.x`。Linux 还需要系统的 glibc、OpenSSL 和 ICU。配置、证书、邮件内容和数据库需按环境独立保存并备份。
 
 ## 上线前
 
