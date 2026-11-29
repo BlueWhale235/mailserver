@@ -84,6 +84,30 @@ public sealed class ConnectionProtectionTests
         Assert.True(protection.TrackedSources <= 128);
     }
 
+    [Fact]
+    public void ZeroBanDurationClearsExistingBanAndStillEnforcesConnectionLimits()
+    {
+        var protection = Create();
+        var now = DateTimeOffset.UtcNow;
+        var settings = ConnectionProtectionSettings.Default with
+        {
+            SmtpLogin = new(MaximumFailures: 1),
+            ImapLogin = new(MaximumFailures: 1),
+            SmtpSubmission = new(60, 20, 1),
+        };
+        protection.Apply(settings);
+        Assert.True(protection.RecordAuthFailure(ProtectedLoginProtocol.Smtp, Peer, now));
+        Assert.True(protection.RecordAuthFailure(ProtectedLoginProtocol.Imap, Peer, now));
+        Assert.True(protection.TryAcquire(ProtectedConnectionGroup.SmtpSubmission, Peer, now, out var permit));
+        using var connection = permit!;
+
+        protection.Apply(settings with { SmtpLogin = settings.SmtpLogin with { BlockMinutes = 0 } });
+        Assert.False(protection.IsAuthBlocked(ProtectedLoginProtocol.Smtp, Peer, now));
+        Assert.False(protection.RecordAuthFailure(ProtectedLoginProtocol.Smtp, Peer, now));
+        Assert.True(protection.IsAuthBlocked(ProtectedLoginProtocol.Imap, Peer, now));
+        Assert.False(protection.TryAcquire(ProtectedConnectionGroup.SmtpSubmission, Peer, now, out _));
+    }
+
     [Theory]
     [InlineData(0, 4096)]
     [InlineData(60, 0)]

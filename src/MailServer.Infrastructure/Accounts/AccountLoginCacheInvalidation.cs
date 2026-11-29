@@ -58,7 +58,8 @@ internal sealed class AccountLoginCacheInvalidation(AccountLoginCache cache) : S
             .Select(entry => entry.Entity.Id).ToArray();
         var domains = db.ChangeTracker.Entries<MailDomain>()
             .Where(entry => AffectsLogin(entry, nameof(MailDomain.IsActive), nameof(MailDomain.DeletedAt), nameof(MailDomain.Name)))
-            .Select(entry => entry.Entity.Id).ToArray();
+            .SelectMany(entry => new[] { entry.OriginalValues.GetValue<string>(nameof(MailDomain.Name)), entry.Entity.Name })
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (accounts.Length == 0 && domains.Length == 0) return;
 
         if (db.LoginCacheLock is not null)

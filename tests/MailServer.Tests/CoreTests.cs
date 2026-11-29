@@ -114,7 +114,7 @@ public sealed class CoreTests
                 ReportOrganizationName = "Example Sender",
                 ReportContactInfo = "tls@example.com"
             }),
-            NullLogger<TlsReportBackgroundService>.Instance);
+            NullLogger<TlsReportBackgroundService>.Instance, new SnowflakeGenerator(0));
         var start = new DateTimeOffset(2026, 7, 8, 0, 0, 0, TimeSpan.Zero);
         var events = new[]
         {
@@ -907,6 +907,38 @@ public sealed class CoreTests
     }
 
     [Fact]
+    public void SnowflakeIdsRemainUniqueAcrossConcurrentRequestsAndRestart()
+    {
+        var root = Directory.CreateTempSubdirectory("mail-trace-");
+        try
+        {
+            var state = Path.Combine(root.FullName, "worker-1.state");
+            long[] assigned;
+            using (var generator = new SnowflakeGenerator(1, statePath: state))
+                assigned = Enumerable.Range(0, 5000).AsParallel().Select(_ => generator.NextId()).ToArray();
+            Assert.Equal(assigned.Length, assigned.Distinct().Count());
+            using var restarted = new SnowflakeGenerator(1, statePath: state);
+            Assert.True(restarted.NextId() > assigned.Max());
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [Theory]
+    [InlineData("Subject: example\r\n continuation\r\n\r\nprivate", "Subject: example\r\n continuation")]
+    [InlineData("Subject: example\n\r\nprivate", "Subject: example")]
+    [InlineData("Subject: example\nprivate mail text", "Subject: example")]
+    [InlineData("\r\nprivate", "")]
+    [InlineData("private mail text", "")]
+    public async Task DeliveryHeaderPreviewStopsBeforeBody(string input, string expected)
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(input));
+        Assert.Equal(expected, await AdminApplicationService.ReadMessageHeadersAsync(stream, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task DeliveryQueueRawMessageReturnsStoredMime()
     {
         var root = Path.Combine(Path.GetTempPath(), $"mailserver-tests-{Guid.NewGuid():N}");
@@ -927,6 +959,8 @@ public sealed class CoreTests
                 var message = new StoredMessage
                 {
                     ContentKey = descriptor.Key,
+                    TraceId = 915280138240000001L,
+                    InternetMessageId = "original@example.com",
                     Size = descriptor.Size,
                     EnvelopeFrom = "alice@example.com"
                 };
@@ -947,6 +981,14 @@ public sealed class CoreTests
             Assert.EndsWith(".eml", raw.FileName, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Subject: raw", raw.Content);
             Assert.Contains("hello raw", raw.Content);
+
+            foreach (var search in new[] { "915280138240000001", "Message-ID: <original@example.com>", "original", jobId.ToString() })
+            {
+                var results = await administration.SearchDeliveryJobsAsync(search, null, DeliveryJobScope.Any, 1, 20, CancellationToken.None);
+                var match = Assert.Single(results.Items);
+                Assert.Equal(jobId, match.Id);
+                Assert.Equal(915280138240000001L, match.TraceId);
+            }
 
             var headers = await administration.GetDeliveryMessageHeadersAsync(jobId, CancellationToken.None);
             Assert.Equal(jobId, headers.DeliveryJobId);
@@ -1146,7 +1188,14 @@ public sealed class CoreTests
             await using var verification = await factory.CreateDbContextAsync();
             var job = await verification.DeliveryJobs.SingleAsync();
             Assert.Equal(domainId, job.RouteDomainId);
-            Assert.Equal(domainId, job.RouteDomainId);
+            var stored = await verification.Messages.SingleAsync(x => x.Id == job.MessageId);
+            Assert.NotNull(stored.TraceId);
+            Assert.Equal($"{stored.TraceId}@example.com", stored.InternetMessageId);
+            job.Message = stored;
+            await using var original = await store.OpenReadAsync(stored.ContentKey, CancellationToken.None);
+            using var outbound = await OutboundMessage.LoadAndSignAsync(original, job, factory,
+                new SrsService(Options.Create(new ForwardingOptions())), CancellationToken.None);
+            Assert.Equal(stored.InternetMessageId, outbound.MessageId);
         }
         finally
         {
@@ -1432,7 +1481,8 @@ public sealed class CoreTests
             var stored = await verification.Messages.OrderBy(x => x.ReceivedAt).ToListAsync();
             Assert.Equal(3, stored.Count);
             Assert.Equal(2, stored.Count(x => x.InternetMessageId == "same@example.test"));
-            Assert.Single(stored, x => x.InternetMessageId == null);
+            Assert.Single(stored, x => x.InternetMessageId == $"{x.TraceId}@mailer.test");
+            Assert.Equal(3, stored.Select(x => x.TraceId).Distinct().Count());
             Assert.All(stored, x => Assert.Equal("bounce@mailer.test", x.EnvelopeFrom));
             Assert.Equal(6, await verification.MailboxMessages.CountAsync());
             var bobUids = await verification.MailboxMessages
@@ -2254,6 +2304,21 @@ public sealed class CoreTests
         Assert.Contains("SMTP", line);
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("Information", true)]
+    public void DefaultLoggingCanBeOverriddenForImap(string? imapLevel, bool showSync)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["MailServerLogging:File:Enabled"] = "false";
+        if (imapLevel is not null) config["Logging:LogLevel:MailServer.Imap"] = imapLevel;
+        using var factory = LoggerFactory.Create(builder => builder.AddMailServerLogging(config));
+        var imap = factory.CreateLogger("MailServer.Imap.ImapServerService");
+        Assert.Equal(showSync, imap.IsEnabled(LogLevel.Information));
+        Assert.True(imap.IsEnabled(LogLevel.Warning));
+        Assert.False(factory.CreateLogger("MailServer.Smtp").IsEnabled(LogLevel.Information));
+    }
+
     [Fact]
     public void MailServerLoggingWritesDailyFileAndKeepsFilePlainText()
     {
@@ -2604,6 +2669,12 @@ public sealed class CoreTests
 
             var search = await service.SearchAsync(domainId, "RISK SCANNER", null, 1, 20, CancellationToken.None);
             Assert.Single(search.Items);
+            var allowed = new PermittedDomainScope(false, new HashSet<Guid> { domainId });
+            var denied = new PermittedDomainScope(false, new HashSet<Guid> { Guid.NewGuid() });
+            var scoped = await service.SearchScopedAsync(null, allowed, null, null, null, 1, 20, CancellationToken.None);
+            Assert.Single(scoped.Items);
+            var hidden = await service.SearchScopedAsync(domainId, denied, null, null, null, 1, 20, CancellationToken.None);
+            Assert.Empty(hidden.Items);
 
             var preview = await service.GetRawAsync(domainId, records[0].Id, CancellationToken.None);
             Assert.True(preview.Truncated);

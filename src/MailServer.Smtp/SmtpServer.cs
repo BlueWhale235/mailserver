@@ -90,9 +90,10 @@ public sealed class SmtpServerService(
     private readonly List<Task> _acceptLoops = [];
     private AdjustableConcurrencyLimit _connectionLimit = null!;
     private readonly SmtpAuthFailureLimiter _authFailures = new(abuseOptions?.Value ?? new SmtpAbuseOptions());
+    private long _peerResets;
     private volatile bool _stopping;
 
-    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _connectionLimit = resources?.Smtp ?? new AdjustableConcurrencyLimit(_options.MaximumConnections);
         if (relay is not null) relay.InboundHandler = HandleTunneledAsync;
@@ -114,8 +115,41 @@ public sealed class SmtpServerService(
                 endpoint.RequireAuthentication);
         }
 
-        return Task.WhenAll(_acceptLoops);
+        using var reportingCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var reporting = ReportPeerResetsAsync(reportingCancellation.Token);
+        try { await Task.WhenAll(_acceptLoops); }
+        finally
+        {
+            await reportingCancellation.CancelAsync();
+            await reporting;
+        }
     }
+
+    private async Task ReportPeerResetsAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+                LogPeerResetSummary();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        finally { LogPeerResetSummary(); }
+    }
+
+    private void LogPeerResetSummary()
+    {
+        var count = Interlocked.Exchange(ref _peerResets, 0);
+        if (count > 0)
+            logger.LogInformation("SMTP connections reset by peers since the last report: {Count}.", count);
+    }
+
+    internal static bool IsPeerReset(Exception exception) => exception switch
+    {
+        SocketException socket => socket.SocketErrorCode == SocketError.ConnectionReset,
+        IOException { InnerException: { } inner } => IsPeerReset(inner),
+        _ => false,
+    };
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
@@ -238,10 +272,10 @@ public sealed class SmtpServerService(
         var endpoint = _options.Endpoints.FirstOrDefault(x => x.Port == 25 && !x.RequireAuthentication)
             ?? new SmtpEndpointOptions { Port = 25, Security = ConnectionSecurity.StartTls };
         using (permit) using (sourcePermit)
-            await HandleStreamClientAsync(null, endpoint, token, stream, $"{peer}:{request.RemotePort}");
+            await HandleStreamClientAsync(null, endpoint, token, stream, new IPEndPoint(peer, request.RemotePort).ToString());
     }
 
-    private async Task HandleClientAsync(
+    internal async Task HandleClientAsync(
         TcpClient client,
         SmtpEndpointOptions endpoint,
         CancellationToken serverCancellationToken) =>
@@ -255,16 +289,19 @@ public sealed class SmtpServerService(
         string? tunneledRemote = null)
     {
         var remote = tunneledRemote ?? client?.Client.RemoteEndPoint?.ToString() ?? "unknown";
+        var peerAddress = (client?.Client.RemoteEndPoint as IPEndPoint)?.Address
+            ?? (tunneledRemote is null ? null : IpFirewallRules.TryParseRemoteAddress(tunneledRemote));
         var endpointName = $"{endpoint.Address}:{endpoint.Port}";
         using (client)
         {
+            var state = new SmtpSessionState();
             using var preAuthentication = CancellationTokenSource.CreateLinkedTokenSource(serverCancellationToken);
             if (endpoint.RequireAuthentication)
                 preAuthentication.CancelAfter(TimeSpan.FromSeconds(protection?.Settings.PreAuthenticationSeconds ?? 120));
             try
             {
                 if (client is not null) client.NoDelay = true;
-                logger.LogInformation(
+                logger.LogDebug(
                     "SMTP connection accepted from {Remote} on {Endpoint}.",
                     remote,
                     endpointName);
@@ -272,7 +309,9 @@ public sealed class SmtpServerService(
                 var isTls = false;
                 if (endpoint.EffectiveSecurity == ConnectionSecurity.ImplicitTls)
                 {
-                    stream = await UpgradeTlsBoundedAsync(stream, preAuthentication.Token);
+                    var secured = await UpgradeTlsBoundedAsync(stream, endpoint.RequireAuthentication, preAuthentication.Token);
+                    if (secured is null) return;
+                    stream = secured;
                     isTls = true;
                 }
 
@@ -308,7 +347,6 @@ public sealed class SmtpServerService(
                     }
                 }
                 await connection.ReplyAsync($"220 {_options.HostName} ESMTP MailServer ready", serverCancellationToken);
-                var state = new SmtpSessionState();
 
                 while (!serverCancellationToken.IsCancellationRequested)
                 {
@@ -337,7 +375,7 @@ public sealed class SmtpServerService(
                             }
                             state.HeloName = ehloName;
                             state.Extended = true;
-                            logger.LogInformation(
+                            logger.LogDebug(
                                 "SMTP EHLO from {Remote}: {HeloName}.",
                                 remote,
                                 state.HeloName);
@@ -353,7 +391,7 @@ public sealed class SmtpServerService(
                             }
                             state.HeloName = heloName;
                             state.Extended = false;
-                            logger.LogInformation(
+                            logger.LogDebug(
                                 "SMTP HELO from {Remote}: {HeloName}.",
                                 remote,
                                 state.HeloName);
@@ -403,7 +441,9 @@ public sealed class SmtpServerService(
                             }
 
                             await connection.ReplyAsync("220 2.0.0 Ready to start TLS", serverCancellationToken);
-                            stream = await UpgradeTlsBoundedAsync(connection.Detach(), preAuthentication.Token);
+                            var secured = await UpgradeTlsBoundedAsync(connection.Detach(), endpoint.RequireAuthentication, preAuthentication.Token);
+                            if (secured is null) return;
+                            stream = secured;
                             connection.Attach(stream);
                             isTls = true;
                             // RFC 要求 STARTTLS 后丢弃之前的 EHLO/MAIL 状态，客户端必须重新 EHLO。
@@ -726,6 +766,16 @@ public sealed class SmtpServerService(
                                     }
                                 }
 
+
+                                if (!endpoint.RequireAuthentication && state.AuthenticatedAccountId is null
+                                    && scope.ServiceProvider.GetService<InboundAuthenticationService>() is { } authentication
+                                    && !await ApplyInboundAuthenticationAsync(authentication, scope.ServiceProvider, connection,
+                                        state, data, peerAddress, remote, serverCancellationToken))
+                                {
+                                    state.ResetTransaction();
+                                    break;
+                                }
+
                                 var inbound = scope.ServiceProvider.GetRequiredService<IInboundMessageService>();
                                 InboundAcceptance accepted;
                                 try
@@ -816,6 +866,20 @@ public sealed class SmtpServerService(
                     }
                 }
             }
+            catch (MailClientDisconnectException error)
+            {
+                if (IsPeerReset(error)) Interlocked.Increment(ref _peerResets);
+                if (endpoint.RequireAuthentication && state.AuthenticatedAccountId is null && !state.CredentialRejected
+                    && !serverCancellationToken.IsCancellationRequested && peerAddress is not null)
+                {
+                    if (protection is not null) protection.RecordAuthFailure(ProtectedLoginProtocol.Smtp, peerAddress, DateTimeOffset.UtcNow);
+                    else _authFailures.RecordFailure(remote, DateTimeOffset.UtcNow);
+                }
+                if (endpoint.RequireAuthentication)
+                    logger.LogWarning("SMTP submission client {Remote} disconnected during {Phase}.", remote, error.Message);
+                else
+                    logger.LogDebug("SMTP client {Remote} disconnected during {Phase}.", remote, error.Message);
+            }
             catch (TimeoutException)
             {
                 logger.LogInformation("SMTP client {Remote} timed out.", remote);
@@ -835,13 +899,18 @@ public sealed class SmtpServerService(
                     remote,
                     exception.Message);
             }
+            catch (Exception exception) when (IsPeerReset(exception))
+            {
+                Interlocked.Increment(ref _peerResets);
+                logger.LogDebug("SMTP connection from {Remote} was reset by the peer.", remote);
+            }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 logger.LogError(exception, "SMTP session {Remote} failed.", remote);
             }
             finally
             {
-                logger.LogInformation("SMTP connection from {Remote} closed.", remote);
+                logger.LogDebug("SMTP connection from {Remote} closed.", remote);
             }
         }
     }
@@ -984,6 +1053,44 @@ public sealed class SmtpServerService(
             remote,
             cancellationToken);
         await connection.ReplyAsync("250 2.1.0 Sender OK", cancellationToken);
+    }
+
+    private async Task<bool> ApplyInboundAuthenticationAsync(
+        InboundAuthenticationService authentication, IServiceProvider services, SmtpConnection connection,
+        SmtpSessionState state, Stream data, IPAddress? peer, string remote, CancellationToken cancellationToken)
+    {
+        string reply;
+        try
+        {
+            var result = await authentication.EvaluateAsync(state.Sender ?? string.Empty, state.HeloName, peer,
+                data, cancellationToken);
+            switch (result.Action)
+            {
+                case InboundAuthenticationAction.Record:
+                    return true;
+                case InboundAuthenticationAction.Quarantine:
+                    var quarantine = services.GetRequiredService<IQuarantineService>();
+                    await quarantine.CreateAsync(new QuarantineCreateRequest(state.Sender ?? string.Empty,
+                        state.Recipients, remote, data, null, InboundAuthenticationService.SourceName, result.Detail),
+                        cancellationToken);
+                    reply = "250 2.6.0 Message accepted";
+                    break;
+                case InboundAuthenticationAction.Reject:
+                    reply = "550 5.7.1 Message rejected by sender authentication policy";
+                    break;
+                default:
+                    reply = "451 4.7.1 Sender authentication temporarily unavailable";
+                    break;
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Could not apply inbound sender authentication for {Remote}.", remote);
+            reply = "451 4.3.0 Could not process message; retry later";
+        }
+
+        await connection.ReplyAsync(reply, cancellationToken);
+        return false;
     }
 
     internal async Task<bool> ValidateAuthenticatedMessageHeadersAsync(
@@ -1250,6 +1357,11 @@ public sealed class SmtpServerService(
         if (result.Status != AuthenticationStatus.Success || string.IsNullOrWhiteSpace(result.Identity))
         {
             state.CredentialRejected = result.Status == AuthenticationStatus.Failure;
+            if (state.CredentialRejected)
+            {
+                logger.LogWarning("SMTP bearer authentication failed from {Remote}.", remote);
+                await RecordLoginFailureAsync(scope.ServiceProvider, userName, remote, cancellationToken);
+            }
             await connection.ReplyAsync(
                 result.Status == AuthenticationStatus.NotHandled
                     ? "504 5.5.4 Authentication mechanism is not available"
@@ -1262,6 +1374,8 @@ public sealed class SmtpServerService(
         if (accountId is null)
         {
             state.CredentialRejected = true;
+            logger.LogWarning("SMTP bearer authentication failed from {Remote}.", remote);
+            await RecordLoginFailureAsync(scope.ServiceProvider, result.Identity, remote, cancellationToken);
             await connection.ReplyAsync("535 5.7.8 Authentication identity is not an active mailbox", cancellationToken);
             return false;
         }
@@ -1352,16 +1466,11 @@ public sealed class SmtpServerService(
         if (accountId is null)
         {
             state.CredentialRejected = true;
-            logger.LogInformation(
+            logger.LogWarning(
                 "SMTP authentication failed for {UserName} from {Remote}.",
                 userName,
                 remote);
-            await WriteSecurityAuditAsync(
-                "smtp.auth.failed",
-                $"account:{AddressParserForSmtp.TryNormalizeForAudit(userName)}",
-                "anonymous",
-                remote,
-                cancellationToken);
+            await RecordLoginFailureAsync(scope.ServiceProvider, userName, remote, cancellationToken);
             await connection.ReplyAsync("535 5.7.8 Authentication credentials invalid", cancellationToken);
             return false;
         }
@@ -1381,6 +1490,10 @@ public sealed class SmtpServerService(
         await connection.ReplyAsync("235 2.7.0 Authentication successful", cancellationToken);
         return true;
     }
+
+    private static Task RecordLoginFailureAsync(IServiceProvider services, string? userName, string remote, CancellationToken token) =>
+        services.GetService<AuditLogService>()?.RecordMailboxLoginFailureAsync(ProtectedLoginProtocol.Smtp, userName, remote, token)
+        ?? Task.CompletedTask;
 
     private async Task WriteSecurityAuditAsync(
         string action,
@@ -1457,21 +1570,11 @@ public sealed class SmtpServerService(
         }
     }
 
-    private async Task<Stream> UpgradeTlsBoundedAsync(Stream stream, CancellationToken cancellationToken)
+    private async Task<Stream?> UpgradeTlsBoundedAsync(Stream stream, bool submission, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(protection?.Settings.TlsHandshakeSeconds ?? 10));
-        return await UpgradeTlsAsync(stream, timeout.Token);
-    }
-
-    private async Task<Stream> UpgradeTlsAsync(Stream stream, CancellationToken cancellationToken)
-    {
-        var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
-        await ssl.AuthenticateAsServerAsync(
-            async (_, hello, _, token) => await certificateProvider.SelectOptionsAsync(hello, token),
-            state: null,
-            cancellationToken);
-        return ssl;
+        return await MailClientDisconnectException.AcceptTlsAsync(stream, certificateProvider, submission, timeout.Token);
     }
 
     internal static bool TryValidateHelo(string value, out string result)
@@ -1691,11 +1794,7 @@ internal static class AddressParserForSmtp
         return normalized[..at] + "@" + normalized[(at + 1)..].TrimEnd('.');
     }
 
-    public static string TryNormalizeForAudit(string value)
-    {
-        var trimmed = value.Trim().ToLowerInvariant();
-        return trimmed.Length <= 320 && trimmed.All(x => !char.IsControl(x)) ? trimmed : "invalid";
-    }
+
 }
 
 internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maximumMessageBytes) : IAsyncDisposable
@@ -1708,25 +1807,32 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
 
     public async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
     {
-        var bytes = new List<byte>(128);
-        while (bytes.Count <= 8192)
+        try
         {
-            var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
-            if (read == 0)
+            var bytes = new List<byte>(128);
+            while (bytes.Count <= 8192)
             {
-                return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
+                var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
+                if (read == 0)
+                {
+                    return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
+                }
+
+                if (_singleByte[0] == (byte)'\n')
+                {
+                    if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
+                    return Encoding.UTF8.GetString(bytes.ToArray());
+                }
+
+                bytes.Add(_singleByte[0]);
             }
 
-            if (_singleByte[0] == (byte)'\n')
-            {
-                if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
-                return Encoding.UTF8.GetString(bytes.ToArray());
-            }
-
-            bytes.Add(_singleByte[0]);
+            throw new InvalidDataException("SMTP line exceeds 8192 bytes.");
         }
-
-        throw new InvalidDataException("SMTP line exceeds 8192 bytes.");
+        catch (Exception error) when (MailClientDisconnectException.IsPeerDisconnect(error))
+        {
+            throw new MailClientDisconnectException("command read", error);
+        }
     }
 
     public async Task<Stream> ReadDataAsync(CancellationToken cancellationToken)
@@ -1860,8 +1966,15 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
     public async Task ReplyAsync(string response, CancellationToken cancellationToken)
     {
         var bytes = Encoding.ASCII.GetBytes(response + "\r\n");
-        await _stream.WriteAsync(bytes, cancellationToken);
-        await _stream.FlushAsync(cancellationToken);
+        try
+        {
+            await _stream.WriteAsync(bytes, cancellationToken);
+            await _stream.FlushAsync(cancellationToken);
+        }
+        catch (Exception error) when (MailClientDisconnectException.IsPeerDisconnect(error))
+        {
+            throw new MailClientDisconnectException("reply write", error);
+        }
     }
 
     public ValueTask DisposeAsync() => _stream.DisposeAsync();

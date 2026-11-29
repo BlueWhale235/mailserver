@@ -374,6 +374,7 @@ public sealed class StoredMessage
     public Guid Id { get; set; } = Guid.NewGuid();
     public required string ContentKey { get; set; }
     public required string EnvelopeFrom { get; set; }
+    public long? TraceId { get; set; }
     public string? InternetMessageId { get; set; }
     public long Size { get; set; }
     public DateTimeOffset ReceivedAt { get; set; } = DateTimeOffset.UtcNow;

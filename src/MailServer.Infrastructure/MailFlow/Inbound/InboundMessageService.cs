@@ -1,5 +1,6 @@
 using System.Data;
 using System.Text;
+using System.Text.Json;
 using MailServer.Domain;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -20,8 +21,10 @@ public sealed class InboundMessageService(
     IOptions<ForwardingOptions> forwardingOptions,
     IMimeInspectionService mimeInspection,
     IClock clock,
-    ILogger<InboundMessageService> logger) : IInboundMessageService
+    ILogger<InboundMessageService> logger,
+    SnowflakeGenerator? ids = null) : IInboundMessageService
 {
+    private static readonly SnowflakeGenerator LocalIds = new(0);
     private readonly ForwardingOptions _forwardingOptions = forwardingOptions.Value;
 
     public InboundMessageService(
@@ -92,10 +95,15 @@ public sealed class InboundMessageService(
             await AuditLocalDomainSpoofAsync(db, envelope, cancellationToken);
             AuditDuplicateSingletonHeaders(db, envelope, descriptor, mimeMessage);
             await AuditMimeInspectionAsync(db, envelope, descriptor.Key, cancellationToken);
+            var traceId = envelope.GeneratedTraceId ?? (ids ?? LocalIds).NextId();
+            var idDomain = AddressParser.TrySplit(envelope.Sender, out _, out var senderDomain)
+                && Uri.CheckHostName(senderDomain) == UriHostNameType.Dns ? senderDomain : "mailserver.invalid";
+            mimeMessage.MessageId ??= $"{traceId}@{idDomain}";
             var storedMessage = new StoredMessage
             {
                 ContentKey = descriptor.Key,
                 EnvelopeFrom = envelope.Sender,
+                TraceId = traceId,
                 InternetMessageId = mimeMessage.MessageId,
                 Size = descriptor.Size,
                 ReceivedAt = receivedAt

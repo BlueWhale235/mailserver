@@ -1,6 +1,10 @@
 using System.Text;
+using Grpc.Core;
+using MailServer.Api;
 using MailServer.Domain;
 using MailServer.Infrastructure;
+using MailServer.Webmail.V1;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -700,6 +704,62 @@ public sealed class MailRulesAndAliasesTests
         Assert.Contains(jobs, job => job.Recipient == "outside@audit.test");
         // 本地转发目标只排队一次，且不重复投递给原始收件人。
         Assert.Single(jobs, job => job.Recipient == "outside@audit.test");
+    }
+
+    [Fact]
+    public async Task WebmailSubmissionRejectsMatchingMessageBeforeQueuing()
+    {
+        await using var environment = await TestEnvironment.CreateAsync();
+        var services = environment.Services;
+        var factory = services.GetRequiredService<IDbContextFactory<MailDbContext>>();
+        var rules = services.GetRequiredService<MailRuleService>();
+        var domain = new MailDomain { Name = "example.com" };
+        var account = Account(domain, "alice");
+        await using (var db = await factory.CreateDbContextAsync())
+        {
+            db.AddRange(domain, account);
+            await db.SaveChangesAsync();
+        }
+        await rules.CreateAsync(domain.Id,
+            new MailRuleInput("Reject confidential", MailRuleDirection.Outgoing, MailRuleMatchMode.All, "Sent", true,
+                [new(MailRuleField.Subject, MailRuleOperator.ContainsAny, ["confidential"]),
+                 new(MailRuleField.Recipient, MailRuleOperator.EqualsAny, ["customer@external.test"])],
+                [new(MailRuleActionKind.Reject, ["禁止外发"])]),
+            "test", CancellationToken.None);
+
+        var submission = ActivatorUtilities.CreateInstance<WebmailSubmission>(services);
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        var error = await Assert.ThrowsAsync<RpcException>(() => submission.SubmitAsync(account.Id,
+            "alice@example.com", new WebmailSubmissionFrames("confidential update"), context, CancellationToken.None));
+        Assert.Equal(StatusCode.FailedPrecondition, error.StatusCode);
+        Assert.Equal("550 5.7.1 禁止外发", Encoding.UTF8.GetString(error.Trailers.GetValueBytes("webmail-response-bin")!));
+
+        await using (var db = await factory.CreateDbContextAsync())
+        {
+            Assert.False(await db.Messages.AnyAsync());
+            Assert.False(await db.DeliveryJobs.AnyAsync());
+        }
+
+        var allowed = await submission.SubmitAsync(account.Id, "alice@example.com",
+            new WebmailSubmissionFrames("public update"), context, CancellationToken.None);
+        Assert.Equal(1, allowed.QueuedDeliveries);
+    }
+
+    private sealed class WebmailSubmissionFrames(string subject) : IAsyncStreamReader<SubmissionFrame>
+    {
+        private bool _sent;
+        public SubmissionFrame Current { get; } = new()
+        {
+            Headers = new SubmissionHeaders { Subject = subject, To = { "customer@external.test" }, TextBody = "hello" }
+        };
+
+        public Task<bool> MoveNext(CancellationToken cancellationToken)
+        {
+            if (_sent) return Task.FromResult(false);
+            _sent = true;
+            return Task.FromResult(true);
+        }
     }
 
     [Fact]

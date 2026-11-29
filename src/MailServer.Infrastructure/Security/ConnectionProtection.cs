@@ -11,7 +11,7 @@ public sealed record LoginProtection(int WindowMinutes = 15, int MaximumFailures
 {
     public void Validate()
     {
-        if (WindowMinutes is < 1 or > 1440 || MaximumFailures is < 1 or > 1000 || BlockMinutes is < 1 or > 10080)
+        if (WindowMinutes is < 1 or > 1440 || MaximumFailures is < 1 or > 1000 || BlockMinutes is < 0 or > 10080)
             throw new ArgumentException("登录防护参数超出允许范围。");
     }
 }
@@ -26,7 +26,6 @@ public sealed record ConnectionQuota(int PerMinute, int Burst, int MaximumConcur
 }
 
 public sealed record ConnectionProtectionSettings(
-    bool Enabled,
     LoginProtection SmtpLogin,
     LoginProtection ImapLogin,
     ConnectionQuota SmtpInbound,
@@ -36,7 +35,9 @@ public sealed record ConnectionProtectionSettings(
     int TlsHandshakeSeconds,
     int PreAuthenticationSeconds)
 {
-    public static ConnectionProtectionSettings Default { get; } = new(true,
+    public bool Enabled { get; init; } = true;
+
+    public static ConnectionProtectionSettings Default { get; } = new(
         new(), new(), new(120, 30, 16), new(60, 20, 10), new(60, 20, 20), 4096, 10, 120);
 
     public void Validate()
@@ -49,6 +50,14 @@ public sealed record ConnectionProtectionSettings(
             || PreAuthenticationSeconds is < 1 or > 3600)
             throw new ArgumentException("记录容量或连接超时超出允许范围。");
     }
+
+    // Preserve the previous opt-out from login blocking while enforcing connection quotas.
+    internal ConnectionProtectionSettings AlwaysEnabled() => Enabled ? this : this with
+    {
+        Enabled = true,
+        SmtpLogin = SmtpLogin with { BlockMinutes = 0 },
+        ImapLogin = ImapLogin with { BlockMinutes = 0 },
+    };
 }
 
 public enum ProtectedConnectionGroup { SmtpInbound, SmtpSubmission, Imap }
@@ -84,7 +93,7 @@ public sealed class ConnectionProtection(IConfiguration configuration, ILogger<C
     {
         lock (_sync)
         {
-            if (!_settings.Enabled || !_sources.TryGetValue(Normalize(address), out var state)) return false;
+            if (!_sources.TryGetValue(Normalize(address), out var state)) return false;
             var blocked = state.Logins[(int)protocol].BlockedUntil > now;
             if (blocked) NoteRejection(now);
             return blocked;
@@ -95,12 +104,12 @@ public sealed class ConnectionProtection(IConfiguration configuration, ILogger<C
     {
         lock (_sync)
         {
-            if (!_settings.Enabled) return false;
+            var policy = protocol == ProtectedLoginProtocol.Smtp ? _settings.SmtpLogin : _settings.ImapLogin;
+            if (policy.BlockMinutes == 0) return false;
             var state = GetOrCreate(Normalize(address), now);
             if (state is null) { NoteRejection(now); return true; } // At capacity, fail closed.
             var login = state.Logins[(int)protocol];
             if (login.BlockedUntil > now) return true;
-            var policy = protocol == ProtectedLoginProtocol.Smtp ? _settings.SmtpLogin : _settings.ImapLogin;
             if (login.WindowUntil <= now)
             {
                 login.Failures = 0;
@@ -119,7 +128,6 @@ public sealed class ConnectionProtection(IConfiguration configuration, ILogger<C
         permit = null;
         lock (_sync)
         {
-            if (!_settings.Enabled) { permit = NoopPermit.Instance; return true; }
             var state = GetOrCreate(Normalize(address), now);
             if (state is null) { NoteRejection(now); return false; }
             var policy = group switch
@@ -149,9 +157,19 @@ public sealed class ConnectionProtection(IConfiguration configuration, ILogger<C
     public void Apply(ConnectionProtectionSettings settings)
     {
         settings.Validate();
+        settings = settings.AlwaysEnabled();
         lock (_sync)
         {
-            if (!settings.Enabled) _sources.Clear();
+            var disableSmtp = _settings.SmtpLogin.BlockMinutes > 0 && settings.SmtpLogin.BlockMinutes == 0;
+            var disableImap = _settings.ImapLogin.BlockMinutes > 0 && settings.ImapLogin.BlockMinutes == 0;
+            if (disableSmtp || disableImap)
+            {
+                foreach (var source in _sources.Values)
+                {
+                    if (disableSmtp) source.Logins[(int)ProtectedLoginProtocol.Smtp] = new();
+                    if (disableImap) source.Logins[(int)ProtectedLoginProtocol.Imap] = new();
+                }
+            }
             _settings = settings;
             Cleanup(DateTimeOffset.UtcNow, force: true, forAdmission: false);
         }
@@ -208,12 +226,6 @@ public sealed class ConnectionProtection(IConfiguration configuration, ILogger<C
             lock (owner._sync) state.Quotas[(int)group].Active--;
         }
     }
-    private sealed class NoopPermit : IDisposable
-    {
-        public static readonly NoopPermit Instance = new();
-        public void Dispose() { }
-    }
-
     internal static ConnectionProtectionSettings Initial(IConfiguration configuration)
     {
         var legacy = new LoginProtection(
@@ -237,12 +249,13 @@ public sealed class ConnectionProtectionSettingsService(IDbContextFactory<MailDb
         var result = JsonSerializer.Deserialize<ConnectionProtectionSettings>(json,
             new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new FormatException("连接防护设置无效。");
         result.Validate();
-        return result;
+        return result.AlwaysEnabled();
     }
 
     public async Task<ConnectionProtectionSettings> SaveAsync(ConnectionProtectionSettings settings, string actor, CancellationToken token)
     {
         settings.Validate();
+        settings = settings.AlwaysEnabled();
         await using var db = await factory.CreateDbContextAsync(token);
         await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(token) : null;
         var version = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Settings, token);

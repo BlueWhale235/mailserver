@@ -16,6 +16,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MimeKit;
+using MimeKit.Cryptography;
 using Xunit;
 
 namespace MailServer.Tests;
@@ -25,10 +26,14 @@ public sealed class QuotaFailureTests
     private const string Message = "From: sender@origin.test\r\nTo: alice@example.test\r\nSubject: quota\r\nMessage-ID: <quota@origin.test>\r\n\r\nhello\r\n";
     private static MemoryStream Content() => new(Encoding.UTF8.GetBytes(Message));
 
-    [Fact]
-    public async Task TunneledSmtpUsesNormalRecipientPolicyAndAcknowledgesAfterStorageCommit()
+    [Theory]
+    [InlineData(InboundAuthenticationMode.Disabled)]
+    [InlineData(InboundAuthenticationMode.Observe)]
+    [InlineData(InboundAuthenticationMode.Enforce)]
+    public async Task TunneledSmtpAppliesInboundAuthenticationPolicy(InboundAuthenticationMode mode)
     {
-        await using var env = await Environment.CreateAsync();
+        await using var env = await Environment.CreateAsync(authenticationMode: mode);
+        var authenticate = mode != InboundAuthenticationMode.Disabled;
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         using var senderSocket = new TcpClient();
@@ -53,9 +58,9 @@ public sealed class QuotaFailureTests
         using var reader = new StreamReader(session, Encoding.UTF8, false, 1024, true);
         using var writer = new StreamWriter(session, new UTF8Encoding(false), 1024, true) { NewLine = "\r\n", AutoFlush = true };
         Assert.StartsWith("220", await reader.ReadLineAsync(timeout.Token));
-        await writer.WriteLineAsync("HELO client.test");
+        await writer.WriteLineAsync(authenticate ? "HELO [203.0.113.7]" : "HELO client.test");
         Assert.StartsWith("250", await reader.ReadLineAsync(timeout.Token));
-        await writer.WriteLineAsync("MAIL FROM:<sender@origin.test>");
+        await writer.WriteLineAsync(authenticate ? "MAIL FROM:<>" : "MAIL FROM:<sender@origin.test>");
         Assert.StartsWith("250", await reader.ReadLineAsync(timeout.Token));
         await writer.WriteLineAsync("RCPT TO:<external@outside.test>");
         Assert.StartsWith("550", await reader.ReadLineAsync(timeout.Token));
@@ -63,15 +68,70 @@ public sealed class QuotaFailureTests
         Assert.StartsWith("250", await reader.ReadLineAsync(timeout.Token));
         await writer.WriteLineAsync("DATA");
         Assert.StartsWith("354", await reader.ReadLineAsync(timeout.Token));
-        await writer.WriteAsync(Message);
+        await writer.WriteAsync(authenticate
+            ? "Authentication-Results: forged.test; dmarc=pass\r\n" + Message.Replace("origin.test", "outside.test")
+            : Message);
         await writer.WriteLineAsync(".");
         Assert.StartsWith("250", await reader.ReadLineAsync(timeout.Token));
         await using (var db = await env.Factory.CreateDbContextAsync())
+        {
             Assert.Single(await db.Messages.ToListAsync());
+            if (mode == InboundAuthenticationMode.Enforce)
+            {
+                var record = await db.QuarantineRecords.SingleAsync();
+                Assert.Equal(InboundAuthenticationService.SourceName, record.PluginName);
+                Assert.Equal("203.0.113.7:2525", record.RemoteAddress);
+                Assert.Contains("DMARC=Fail", record.Reason);
+                Assert.Empty(await db.MailboxMessages.ToListAsync());
+                await env.Services.GetRequiredService<IQuarantineService>()
+                    .ReleaseAsync(record.DomainId, record.Id, "test-admin", null, timeout.Token);
+            }
+            else
+            {
+                Assert.Empty(await db.QuarantineRecords.ToListAsync());
+            }
+            Assert.Single(await db.MailboxMessages.ToListAsync());
+            if (mode == InboundAuthenticationMode.Observe)
+                Assert.Contains(await db.AuditRecords.ToListAsync(),
+                    audit => audit.Action == "smtp.inbound.authentication" && audit.Detail!.Contains("proposed=Quarantine"));
+        }
         await writer.WriteLineAsync("QUIT");
         Assert.StartsWith("221", await reader.ReadLineAsync(timeout.Token));
         timeout.Cancel();
         await Task.WhenAll(senderLoop, receiverLoop);
+    }
+
+    [Theory]
+    [InlineData(false, false, InboundAuthenticationAction.Record)]
+    [InlineData(true, false, InboundAuthenticationAction.Quarantine)]
+    [InlineData(false, true, InboundAuthenticationAction.Quarantine)]
+    public async Task InboundDkimRequiresAnIntactSignatureAndPublishedKey(
+        bool changeBody, bool omitKey, InboundAuthenticationAction expected)
+    {
+        using var rsa = RSA.Create(2048);
+        var publicKey = omitKey ? null : Convert.ToBase64String(rsa.ExportSubjectPublicKeyInfo());
+        await using var env = await Environment.CreateAsync(
+            authenticationMode: InboundAuthenticationMode.Enforce, authenticationDns: new TestAuthenticationDns(publicKey));
+        var message = new MimeMessage { Body = new TextPart("plain") { Text = "signed body" } };
+        message.From.Add(MailboxAddress.Parse("sender@outside.test"));
+        message.To.Add(MailboxAddress.Parse("alice@example.test"));
+
+        using var privateKey = new MemoryStream(Encoding.ASCII.GetBytes(rsa.ExportRSAPrivateKeyPem()));
+        var signer = new DkimSigner(privateKey, "outside.test", "test");
+        var format = FormatOptions.Default.Clone();
+        format.NewLineFormat = NewLineFormat.Dos;
+        signer.Sign(format, message, [HeaderId.From, HeaderId.To]);
+        if (changeBody) message.Body = new TextPart("plain") { Text = "changed body" };
+
+        using var raw = new MemoryStream();
+        await message.WriteToAsync(format, raw);
+        var service = env.Services.GetRequiredService<InboundAuthenticationService>();
+        var result = await service.EvaluateAsync(string.Empty, "[203.0.113.7]", IPAddress.Parse("203.0.113.7"),
+            raw, CancellationToken.None);
+
+        Assert.Equal(expected, result.Action);
+        Assert.Contains(expected == InboundAuthenticationAction.Record ? "DMARC=Pass" : "DMARC=Fail", result.Detail);
+        Assert.Equal(0, raw.Position);
     }
 
     [Theory]
@@ -338,6 +398,21 @@ public sealed class QuotaFailureTests
     private static InboundEnvelope Envelope(string[]? recipients = null) =>
         new("sender@origin.test", recipients ?? ["alice@example.test"], null, "127.0.0.1", "test");
 
+    private sealed class TestAuthenticationDns(string? publicKey = null) : IDnsResolver
+    {
+        public DnsTxtResponse QueryTxt(string domain, CancellationToken cancellationToken = default) =>
+            domain.TrimEnd('.') switch
+            {
+                "_dmarc.outside.test" => new DnsTxtResponse(["v=DMARC1; p=reject"]),
+                "test._domainkey.outside.test" when publicKey is not null =>
+                    new DnsTxtResponse([$"v=DKIM1; k=rsa; p={publicKey}"]),
+                _ => new DnsTxtResponse(Array.Empty<string>())
+            };
+
+        public Task<DnsTxtResponse> QueryTxtAsync(string domain, CancellationToken cancellationToken = default) =>
+            Task.FromResult(QueryTxt(domain, cancellationToken));
+    }
+
     private sealed class Environment(string root, ServiceProvider services) : IAsyncDisposable
     {
         public string Root => root;
@@ -346,13 +421,16 @@ public sealed class QuotaFailureTests
         public IInboundMessageService Inbound => services.GetRequiredService<IInboundMessageService>();
         public CaptureLogger<SmtpServerService> SmtpLog { get; } = new();
 
-        public static async Task<Environment> CreateAsync(bool concurrencyFailure = false)
+        public static async Task<Environment> CreateAsync(bool concurrencyFailure = false,
+            InboundAuthenticationMode authenticationMode = InboundAuthenticationMode.Disabled,
+            IDnsResolver? authenticationDns = null)
         {
             var root = Path.Combine(Path.GetTempPath(), $"mailserver-quota-{Guid.NewGuid():N}");
             Directory.CreateDirectory(root);
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Database:Provider"] = "Sqlite",
+                ["InboundAuthentication:Mode"] = authenticationMode.ToString(),
                 ["ConnectionStrings:MailDatabase"] = $"Data Source={Path.Combine(root, "mailserver.db")};Default Timeout=5",
                 ["Storage:RootPath"] = Path.Combine(root, "messages"),
                 ["SecurityAssets:RootPath"] = Path.Combine(root, "security"),
@@ -362,6 +440,7 @@ public sealed class QuotaFailureTests
             collection.AddLogging();
             collection.AddSingleton<IConfiguration>(configuration);
             collection.AddMailServerInfrastructure(configuration);
+            collection.AddSingleton(new DmarcVerifier(authenticationDns ?? new TestAuthenticationDns()));
             if (concurrencyFailure) collection.AddSingleton<IInboundMessageService>(new ConflictInboundService());
             var services = collection.BuildServiceProvider();
             var env = new Environment(root, services);

@@ -72,9 +72,10 @@ public sealed class MailboxFolderManagementService(
 
         configured.Add(normalized);
         await SaveConfiguredFoldersAsync(db, domainId, configured, cancellationToken);
-        var accounts = await db.Accounts.Where(x => x.DomainId == domainId).Select(x => x.Id).ToListAsync(cancellationToken);
+        var accountIds = db.Accounts.Where(x => x.DomainId == domainId).Select(x => x.Id);
+        var accounts = await accountIds.ToListAsync(cancellationToken);
         var existing = await db.Mailboxes.IgnoreQueryFilters()
-            .Where(x => accounts.Contains(x.AccountId) && x.Name == normalized)
+            .Where(x => accountIds.Contains(x.AccountId) && x.Name == normalized)
             .ToListAsync(cancellationToken);
         foreach (var accountId in accounts)
         {
@@ -213,16 +214,12 @@ public sealed class MailboxFolderManagementService(
             job.StartedAt ??= DateTimeOffset.UtcNow;
             job.Attempts++;
             job.UpdatedAt = DateTimeOffset.UtcNow;
-            var mailboxIds = await db.Mailboxes.Where(x => x.PendingDeletionJobId == job.Id).Select(x => x.Id).ToArrayAsync(cancellationToken);
-            var messages = await db.MailboxMessages
-                .Where(x => mailboxIds.Contains(x.MailboxId))
-                .Include(x => x.Mailbox)
-                .OrderBy(x => x.MailboxId).ThenBy(x => x.Uid)
-                .Take(batchSize)
-                .ToListAsync(cancellationToken);
-            var inboxes = await db.Mailboxes.Where(x =>
-                    messages.Select(message => message.Mailbox.AccountId).Contains(x.AccountId)
-                    && x.Name == "INBOX")
+            var mailboxIds = db.Mailboxes.Where(x => x.PendingDeletionJobId == job.Id).Select(x => x.Id);
+            var matchingMessages = db.MailboxMessages.Where(x => mailboxIds.Contains(x.MailboxId));
+            var batch = matchingMessages.OrderBy(x => x.MailboxId).ThenBy(x => x.Uid).Take(batchSize);
+            var messages = await batch.Include(x => x.Mailbox).ToListAsync(cancellationToken);
+            var accountIds = batch.Select(message => message.Mailbox.AccountId);
+            var inboxes = await db.Mailboxes.Where(x => x.Name == "INBOX" && accountIds.Any(id => id == x.AccountId))
                 .ToDictionaryAsync(x => x.AccountId, cancellationToken);
             foreach (var message in messages)
             {
@@ -236,7 +233,7 @@ public sealed class MailboxFolderManagementService(
             }
             job.ProcessedMessages += messages.Count;
 
-            var remaining = await db.MailboxMessages.CountAsync(x => mailboxIds.Contains(x.MailboxId), cancellationToken) - messages.Count;
+            var remaining = await matchingMessages.CountAsync(cancellationToken) - messages.Count;
             if (remaining == 0)
             {
                 var now = DateTimeOffset.UtcNow;
@@ -388,9 +385,10 @@ public sealed class MailboxFolderManagementService(
         CancellationToken cancellationToken)
     {
         var mailboxes = MatchingMailboxes(db, domainId, accountId, folderName);
-        var ids = await mailboxes.Select(x => x.Id).ToArrayAsync(cancellationToken);
+        var mailboxCount = await mailboxes.CountAsync(cancellationToken);
         var accounts = await mailboxes.Select(x => x.AccountId).Distinct().CountAsync(cancellationToken);
-        var messages = await db.MailboxMessages.LongCountAsync(x => ids.Contains(x.MailboxId), cancellationToken);
+        var messages = await db.MailboxMessages.LongCountAsync(
+            x => mailboxes.Any(mailbox => mailbox.Id == x.MailboxId), cancellationToken);
         var ruleCount = accountId is null
             ? (await db.MailRules.Include(x => x.Actions).Where(x => x.DomainId == domainId).ToListAsync(cancellationToken))
                 .Count(rule => FolderMatches(rule.TargetMailboxName, folderName)
@@ -398,7 +396,7 @@ public sealed class MailboxFolderManagementService(
                         .SelectMany(x => JsonSerializer.Deserialize<string[]>(x.ValuesJson) ?? [])
                         .Any(value => FolderMatches(value, folderName)))
             : 0;
-        return new MailboxFolderDeletionPreview(folderName, accounts, ids.Length, messages, ruleCount);
+        return new MailboxFolderDeletionPreview(folderName, accounts, mailboxCount, messages, ruleCount);
     }
 
     private static IQueryable<Mailbox> MatchingMailboxes(MailDbContext db, Guid domainId, Guid? accountId, string folderName)

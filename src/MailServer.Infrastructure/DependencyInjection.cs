@@ -33,6 +33,7 @@ public static class DependencyInjection
         services.Configure<ConfigurationCacheOptions>(configuration.GetSection(ConfigurationCacheOptions.SectionName));
         var runtime = new ResourceRuntime(configuration.GetValue("RunAll:Enabled", false) ? "all" : role, configuration);
         services.AddSingleton(runtime);
+        services.AddSingleton(_ => SnowflakeProcess.Acquire(configuration, role));
         if (!runtime.UsesCache) services.PostConfigure<ConfigurationCacheOptions>(value => value.Enabled = false);
         services.AddSingleton<ResourceSettingsService>();
         services.AddSingleton<ConnectionProtectionSettingsService>();
@@ -98,6 +99,15 @@ public static class DependencyInjection
         services.AddSingleton<IDeliveryQueue, DeliveryQueue>();
         services.AddSingleton<IMailboxService, MailboxService>();
         services.AddSingleton(new LookupClient(new LookupClientOptions { Timeout = TimeSpan.FromSeconds(5), Retries = 2 }));
+        services.AddOptions<InboundAuthenticationOptions>()
+            .Bind(configuration.GetSection(InboundAuthenticationOptions.SectionName))
+            .Validate(options => Enum.IsDefined(options.Mode) && Enum.IsDefined(options.LocalSpoofAction)
+                && options.TimeoutSeconds is >= 1 and <= 30, "Invalid inbound authentication settings.")
+            .ValidateOnStart();
+        services.AddSingleton<InboundAuthenticationDns>();
+        services.AddSingleton(provider => new MimeKit.Cryptography.DmarcVerifier(
+            provider.GetRequiredService<InboundAuthenticationDns>()));
+        services.AddSingleton<InboundAuthenticationService>();
         services.AddSingleton<DnsDiagnosticService>();
         services.AddSingleton<SystemSettingsService>();
         services.AddSingleton<RelayIdentity>();

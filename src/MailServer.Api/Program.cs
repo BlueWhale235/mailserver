@@ -327,6 +327,7 @@ app.MapPost("/api/v1/auth/token", async (
     var admin = await administration.AuthenticateAsync(request.UserName, request.Password, cancellationToken);
     if (admin is null)
     {
+        app.Logger.LogWarning("Admin token login failed from {Remote}.", http.Connection.RemoteIpAddress);
         return AdminApiProblems.InvalidCredentials(http);
     }
 
@@ -1895,13 +1896,16 @@ api.MapGet("/queues/summary", async (
     .RequirePermission(PermissionCodes.QueueList);
 
 api.MapGet("/queues/{id:guid}/raw", async (
+    bool? headersOnly,
     Guid id,
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
 {
     try
     {
-        return Results.Ok(await administration.GetDeliveryRawMessageAsync(id, cancellationToken));
+        return Results.Ok(headersOnly == true
+            ? await administration.GetDeliveryMessageHeadersAsync(id, cancellationToken)
+            : await administration.GetDeliveryRawMessageAsync(id, cancellationToken));
     }
     catch (KeyNotFoundException)
     {
@@ -2034,6 +2038,7 @@ api.MapGet("/domains/{domainId:guid}/queue", async (
     .RequireDomainPermission(PermissionCodes.DomainRead, "domainId");
 
 api.MapGet("/domains/{domainId:guid}/queue/{id:guid}/raw", async (
+    bool? headersOnly,
     Guid domainId,
     Guid id,
     AdminApplicationService administration,
@@ -2041,7 +2046,9 @@ api.MapGet("/domains/{domainId:guid}/queue/{id:guid}/raw", async (
 {
     try
     {
-        return Results.Ok(await administration.GetDeliveryRawMessageAsync(id, cancellationToken, domainId));
+        return Results.Ok(headersOnly == true
+            ? await administration.GetDeliveryMessageHeadersAsync(id, cancellationToken, domainId)
+            : await administration.GetDeliveryRawMessageAsync(id, cancellationToken, domainId));
     }
     catch (KeyNotFoundException)
     {

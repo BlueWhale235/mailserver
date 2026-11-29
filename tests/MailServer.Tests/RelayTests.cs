@@ -224,7 +224,8 @@ public sealed class RelayTests
         var message = new MimeMessage { Subject = "relay smoke", Body = new TextPart("plain") { Text = "hello" } };
         message.From.Add(from);
         message.To.Add(to);
-        Assert.Contains("queued", await smtp.SendAsync(message, from, [to], timeout.Token));
+        Assert.Contains("queued", (await smtp.SendAsync(
+            new MailKit.Net.Smtp.SmtpSendRequest(message, from, [to]), timeout.Token)).ResponseText);
         await smtp.DisconnectAsync(true, timeout.Token);
         await mxTask;
         timeout.Cancel();

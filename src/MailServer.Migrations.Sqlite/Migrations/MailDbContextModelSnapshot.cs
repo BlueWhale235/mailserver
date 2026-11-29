@@ -1505,9 +1505,15 @@ namespace MailServer.Migrations.Sqlite.Migrations
                     b.Property<long>("Size")
                         .HasColumnType("INTEGER");
 
+                    b.Property<long?>("TraceId")
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Id");
 
                     b.HasIndex("ContentKey");
+
+                    b.HasIndex("TraceId")
+                        .IsUnique();
 
                     b.ToTable("stored_messages", (string)null);
                 });

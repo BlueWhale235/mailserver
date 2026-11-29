@@ -857,10 +857,11 @@ public sealed class DatabaseAndCertificateTests
                 await db.SaveChangesAsync();
             }
             var inbound = new BlockingReportInbound();
+            using var ids = new SnowflakeGenerator(0);
             TlsReportBackgroundService Worker() => new(
                 factory, null!, inbound,
                 Options.Create(new TransportSecurityOptions { ReportContactInfo = "postmaster@example.net" }),
-                NullLogger<TlsReportBackgroundService>.Instance);
+                NullLogger<TlsReportBackgroundService>.Instance, ids);
             var firstWorker = Worker().DeliverReportsAsync(CancellationToken.None);
             await inbound.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await Worker().DeliverReportsAsync(CancellationToken.None);

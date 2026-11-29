@@ -17,6 +17,8 @@ public static class LoggingConfiguration
             .Get<MailServerLoggingOptions>() ?? new MailServerLoggingOptions();
 
         logging.ClearProviders();
+        logging.SetMinimumLevel(LogLevel.Warning);
+        logging.AddMailServerLogFilters();
         logging.AddConfiguration(configuration.GetSection("Logging"));
         logging.Services.AddSingleton(options);
 
@@ -30,7 +32,7 @@ public static class LoggingConfiguration
             logging.Services.AddSingleton<ILoggerProvider>(_ => new MailServerFileLoggerProvider(options));
         }
 
-        return logging.AddMailServerLogFilters();
+        return logging;
     }
 
     public static ILoggingBuilder AddMailServerLogFilters(this ILoggingBuilder logging)

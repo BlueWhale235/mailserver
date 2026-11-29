@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using MailKit.Security;
@@ -25,6 +26,51 @@ namespace MailServer.Tests;
 
 public sealed class ProtocolAndPluginTests
 {
+    [Theory]
+    [InlineData(ProtectedLoginProtocol.Imap, true)]
+    [InlineData(ProtectedLoginProtocol.Smtp, true)]
+    [InlineData(ProtectedLoginProtocol.Smtp, false)]
+    public async Task IncompleteTlsHandshakeCountsOnceOnLoginEndpoints(ProtectedLoginProtocol protocol, bool loginEndpoint)
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var protection = new ConnectionProtection(new ConfigurationBuilder().Build());
+        protection.Apply(ConnectionProtectionSettings.Default with { SmtpLogin = new(MaximumFailures: 2), ImapLogin = new(MaximumFailures: 2) });
+        var peer = System.Net.IPAddress.Loopback;
+        using var listener = new TcpListener(peer, 0);
+        listener.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = new TcpClient();
+        await client.ConnectAsync((System.Net.IPEndPoint)listener.LocalEndpoint, deadline.Token);
+        using var accepted = await listener.AcceptTcpClientAsync(deadline.Token);
+        client.Client.Shutdown(SocketShutdown.Send);
+        if (protocol == ProtectedLoginProtocol.Imap)
+        {
+            using var server = new ImapServerService(scopes, Options.Create(new ImapServerOptions()), null!,
+                NullLogger<ImapServerService>.Instance, protection: protection);
+            await server.HandleClientAsync(accepted, new ImapEndpointOptions { Security = ConnectionSecurity.ImplicitTls }, deadline.Token);
+        }
+        else
+        {
+            using var server = new SmtpServerService(scopes, Options.Create(new SmtpServerOptions()), null!,
+                NullLogger<SmtpServerService>.Instance, protection: protection);
+            await server.HandleClientAsync(accepted, new SmtpEndpointOptions { Security = ConnectionSecurity.ImplicitTls,
+                RequireAuthentication = loginEndpoint }, deadline.Token);
+        }
+        Assert.False(protection.IsAuthBlocked(protocol, peer, DateTimeOffset.UtcNow));
+        Assert.Equal(loginEndpoint, protection.RecordAuthFailure(protocol, peer, DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public void SmtpPeerResetClassificationKeepsOtherIoFailuresDistinct()
+    {
+        var reset = new SocketException((int)SocketError.ConnectionReset);
+        Assert.True(SmtpServerService.IsPeerReset(reset));
+        Assert.True(SmtpServerService.IsPeerReset(new IOException("TLS write failed", reset)));
+        Assert.False(SmtpServerService.IsPeerReset(new IOException("Mail storage write failed")));
+        Assert.False(SmtpServerService.IsPeerReset(new SocketException((int)SocketError.TimedOut)));
+    }
+
     [Fact]
     public async Task ProtocolListenersStopCleanlyWhenAcceptIsCanceled()
     {

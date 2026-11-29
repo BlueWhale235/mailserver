@@ -67,9 +67,16 @@ public sealed class AccountLoginCacheTests
         domain.IsActive = true;
         await db.SaveChangesAsync();
         Assert.Equal(scenario.AccountId, await auth.AuthenticateMailboxAsync(Address, OldPassword, default));
+
+        domain.Name = "renamed.example.test";
+        await db.SaveChangesAsync();
+        Assert.Null(scenario.Cache.Read(Key).Account);
+        Assert.Null(await auth.AuthenticateMailboxAsync(Address, OldPassword, default));
+        const string renamedAddress = "alice@renamed.example.test";
+        Assert.Equal(scenario.AccountId, await auth.AuthenticateMailboxAsync(renamedAddress, OldPassword, default));
         await scenario.Other.GetRequiredService<AdminApplicationService>()
             .DisableDomainAccountsAsync(domain.Id, [scenario.AccountId], "test", default);
-        Assert.Null(await auth.AuthenticateMailboxAsync(Address, OldPassword, default));
+        Assert.Null(await auth.AuthenticateMailboxAsync(renamedAddress, OldPassword, default));
     }
 
     [Fact]
@@ -93,9 +100,17 @@ public sealed class AccountLoginCacheTests
         {
             await db.OpenAsync();
             await using var command = db.CreateCommand();
-            command.CommandText = "SELECT expires_at FROM login_entries";
+            command.CommandText = "SELECT group_concat(name, ',') FROM pragma_table_info('login_entries')";
+            Assert.Equal("key,value", await command.ExecuteScalarAsync());
+            command.CommandText = "SELECT group_concat(key, ',') FROM json_each((SELECT value FROM login_entries WHERE key = $key))";
+            command.Parameters.AddWithValue("$key", Key);
+            Assert.Equal("AccountId,PasswordHash,ExpiresAt", await command.ExecuteScalarAsync());
+            command.CommandText = "SELECT json_extract(value, '$.ExpiresAt') FROM login_entries WHERE key = $key";
             var remaining = DateTimeOffset.FromUnixTimeMilliseconds((long)(await command.ExecuteScalarAsync())!) - DateTimeOffset.UtcNow;
             Assert.InRange(remaining.TotalSeconds, limit - 10, limit);
+            command.CommandText = "UPDATE login_entries SET value = json_set(value, '$.ExpiresAt', 0) WHERE key = $key";
+            await command.ExecuteNonQueryAsync();
+            Assert.Null(scenario.Cache.Read(Key).Account);
         }
 
         await settings.StopAsync(default);
@@ -103,6 +118,41 @@ public sealed class AccountLoginCacheTests
         Assert.Equal(new AccountLoginCacheSettingsView(limit, true), await settings.ReadAsync(default));
         Assert.Null(scenario.Cache.Read(Key).Account);
         Assert.Equal(scenario.AccountId, await auth.AuthenticateMailboxAsync(Address, OldPassword, default));
+        Assert.NotNull(scenario.Cache.Read(Key).Account);
+    }
+
+    [Fact]
+    public async Task StartupReplacesLegacyLoginCacheTables()
+    {
+        await using var scenario = await Scenario.CreateAsync();
+        await scenario.Cache.StopAsync(default);
+        await using (var db = new SqliteConnection($"Data Source={scenario.CacheFile};Pooling=False"))
+        {
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = """
+                DROP TABLE login_entries;
+                CREATE TABLE login_entries (key TEXT PRIMARY KEY, account_id TEXT NOT NULL, domain_id TEXT NOT NULL,
+                    password_hash TEXT NOT NULL, expires_at INTEGER NOT NULL);
+                INSERT INTO login_entries VALUES ('account_login:old@example.test', 'account', 'domain', 'hash', 0);
+                CREATE TABLE cache_state (id INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
+                INSERT INTO cache_state VALUES (1, 10);
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await scenario.Cache.StartAsync(default);
+
+        await using var migrated = new SqliteConnection($"Data Source={scenario.CacheFile};Pooling=False");
+        await migrated.OpenAsync();
+        await using var check = migrated.CreateCommand();
+        check.CommandText = "SELECT group_concat(name, ',') FROM sqlite_master WHERE type = 'table'";
+        Assert.Equal("login_entries", await check.ExecuteScalarAsync());
+        check.CommandText = "SELECT group_concat(name, ',') FROM pragma_table_info('login_entries')";
+        Assert.Equal("key,value", await check.ExecuteScalarAsync());
+        check.CommandText = "SELECT group_concat(key, ',') FROM login_entries";
+        Assert.Equal("generation", await check.ExecuteScalarAsync());
+        Assert.Equal(scenario.AccountId, await scenario.Authenticator.AuthenticateMailboxAsync(Address, OldPassword, default));
         Assert.NotNull(scenario.Cache.Read(Key).Account);
     }
 
@@ -153,9 +203,9 @@ public sealed class AccountLoginCacheTests
             var scenario = new Scenario(path, BuildProvider(path, true), BuildProvider(path, false), domainName);
             try
             {
-                await scenario.Cache.StartAsync(default);
                 await using var db = await scenario.Other.GetRequiredService<IDbContextFactory<MailDbContext>>().CreateDbContextAsync();
                 await db.Database.EnsureCreatedAsync();
+                await scenario.Settings.StartAsync(default);
                 var account = new MailAccount
                 {
                     Domain = new MailDomain { Name = domainName },
@@ -186,11 +236,12 @@ public sealed class AccountLoginCacheTests
                 ["Database:Provider"] = "Sqlite",
                 ["ConnectionStrings:MailDatabase"] = connection.ConnectionString,
                 ["RunAll:Enabled"] = runAll.ToString(),
-                ["AccountLoginCache:Directory"] = Path.Combine(path, "cache"),
                 ["SecurityAssets:RootPath"] = Path.Combine(path, "security"),
                 ["Storage:RootPath"] = Path.Combine(path, "messages")
             }).Build();
-            return new ServiceCollection().AddLogging().AddMailServerInfrastructure(config).BuildServiceProvider();
+            return new ServiceCollection().AddLogging().AddMailServerInfrastructure(config)
+                .AddSingleton(sp => new AccountLoginCache(config, sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<AccountLoginCache>>(), Path.Combine(path, "cache")))
+                .BuildServiceProvider();
         }
 
         public async ValueTask DisposeAsync()

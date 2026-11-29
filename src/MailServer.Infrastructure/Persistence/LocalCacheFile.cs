@@ -1,13 +1,14 @@
 using Microsoft.Data.Sqlite;
-using Microsoft.Extensions.Configuration;
 
 namespace MailServer.Infrastructure;
 
 internal static class LocalCacheFile
 {
-    public static SqliteConnectionStringBuilder Connection(IConfiguration configuration) => new()
+    internal const string DirectoryName = "cache";
+
+    public static SqliteConnectionStringBuilder Connection(string directory, string fileName = "cache.db") => new()
     {
-        DataSource = Path.GetFullPath(Path.Combine(configuration["AccountLoginCache:Directory"] ?? "cache", "cache.db")),
+        DataSource = Path.GetFullPath(Path.Combine(directory, fileName)),
         Mode = SqliteOpenMode.ReadWrite,
         DefaultTimeout = 1
     };

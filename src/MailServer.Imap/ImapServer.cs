@@ -66,7 +66,10 @@ public sealed partial class ImapServerService(
     ResourceRuntime? resources = null,
     ConnectionProtection? protection = null) : BackgroundService
 {
-    private sealed class CredentialRejectedException(string message) : InvalidOperationException(message);
+    private sealed class CredentialRejectedException(string message, string? userName) : InvalidOperationException(message)
+    {
+        public string? UserName { get; } = userName;
+    }
     private const int MaximumBodyStructureDepth = 64;
     private const int MaximumBodyStructureParts = 2048;
     internal const string BaseCapabilities = "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ENABLE UTF8=ACCEPT SPECIAL-USE";
@@ -191,14 +194,25 @@ public sealed partial class ImapServerService(
         using (permit) using (sourcePermit) await HandleClientAsync(client, endpoint, token);
     }
 
-    private async Task HandleClientAsync(
+    internal async Task HandleClientAsync(
         TcpClient client,
         ImapEndpointOptions endpoint,
         CancellationToken cancellationToken)
     {
-        var remote = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
+        var remoteEndpoint = client.Client.RemoteEndPoint as IPEndPoint;
+        var remote = remoteEndpoint?.ToString() ?? "unknown";
         using (client)
         {
+            var state = new ImapSessionState();
+            void RecordPreAuthDisconnect()
+            {
+                if (state.AccountId is null && !state.CredentialRejected && !cancellationToken.IsCancellationRequested
+                    && remoteEndpoint is not null)
+                {
+                    protection?.RecordAuthFailure(ProtectedLoginProtocol.Imap, remoteEndpoint.Address, DateTimeOffset.UtcNow);
+                }
+            }
+
             using var preAuthentication = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             preAuthentication.CancelAfter(TimeSpan.FromSeconds(protection?.Settings.PreAuthenticationSeconds ?? 120));
             try
@@ -207,7 +221,13 @@ public sealed partial class ImapServerService(
                 var isTls = false;
                 if (endpoint.Security == ConnectionSecurity.ImplicitTls)
                 {
-                    stream = await UpgradeTlsBoundedAsync(stream, preAuthentication.Token);
+                    var secured = await UpgradeTlsBoundedAsync(stream, preAuthentication.Token);
+                    if (secured is null)
+                    {
+                        RecordPreAuthDisconnect();
+                        return;
+                    }
+                    stream = secured;
                     isTls = true;
                 }
 
@@ -240,7 +260,6 @@ public sealed partial class ImapServerService(
                 await connection.WriteLineAsync(
                     $"* OK [CAPABILITY {BaseCapabilities}] MailServer ready",
                     cancellationToken);
-                var state = new ImapSessionState();
 
                 while (!cancellationToken.IsCancellationRequested)
                 {
@@ -276,7 +295,13 @@ public sealed partial class ImapServerService(
                     if (!keepRunning) return;
                     if (command == "STARTTLS" && state.TlsUpgradeRequested)
                     {
-                        stream = await UpgradeTlsBoundedAsync(connection.Detach(), commandToken);
+                        var secured = await UpgradeTlsBoundedAsync(connection.Detach(), commandToken);
+                        if (secured is null)
+                        {
+                            RecordPreAuthDisconnect();
+                            return;
+                        }
+                        stream = secured;
                         connection.Attach(stream);
                         isTls = true;
                         // STARTTLS 后必须丢弃认证和选择邮箱状态，避免明文阶段状态跨越到 TLS 会话。
@@ -289,6 +314,11 @@ public sealed partial class ImapServerService(
                                 cancellationToken);
                     }
                 }
+            }
+            catch (MailClientDisconnectException error)
+            {
+                RecordPreAuthDisconnect();
+                logger.LogDebug("IMAP client {Remote} disconnected during {Phase}.", remote, error.Message);
             }
             catch (TimeoutException)
             {
@@ -378,8 +408,13 @@ public sealed partial class ImapServerService(
         }
         catch (CredentialRejectedException exception)
         {
+            state.CredentialRejected = true;
             var blocked = protection is not null && peer is not null
                 && protection.RecordAuthFailure(ProtectedLoginProtocol.Imap, peer, DateTimeOffset.UtcNow);
+            using var scope = scopeFactory.CreateScope();
+            var audit = scope.ServiceProvider.GetService<AuditLogService>();
+            if (audit is not null)
+                await audit.RecordMailboxLoginFailureAsync(ProtectedLoginProtocol.Imap, exception.UserName, remote, cancellationToken);
             await connection.WriteLineAsync($"{tag} NO {Quote(exception.Message)}", cancellationToken);
             if (blocked)
             {
@@ -726,11 +761,11 @@ public sealed partial class ImapServerService(
         var accountId = await authenticator.AuthenticateMailboxAsync(address, password, cancellationToken);
         if (accountId is null)
         {
-            logger.LogInformation(
+            logger.LogWarning(
                 "IMAP authentication failed for {UserName} from {Remote}.",
                 address,
                 remote);
-            throw new CredentialRejectedException("Authentication failed.");
+            throw new CredentialRejectedException("Authentication failed.", address);
         }
 
         await CompleteAuthenticationAsync(scope.ServiceProvider, state, accountId.Value, address, remote, isTls, cancellationToken);
@@ -752,15 +787,22 @@ public sealed partial class ImapServerService(
             new AuthenticationContext(MailProtocol.Imap, mechanism, userName, token, remote, isTls),
             cancellationToken);
         if (result.Status != AuthenticationStatus.Success || string.IsNullOrWhiteSpace(result.Identity))
+        {
+            if (result.Status == AuthenticationStatus.Failure) logger.LogWarning("IMAP bearer authentication failed from {Remote}.", remote);
             throw (result.Status == AuthenticationStatus.Failure
-                ? new CredentialRejectedException(result.Message ?? "Authentication failed.")
+                ? new CredentialRejectedException(result.Message ?? "Authentication failed.", userName)
                 : new InvalidOperationException(
                 result.Status == AuthenticationStatus.NotHandled
                     ? "Authentication mechanism is not available."
                     : result.Message ?? "Authentication failed."));
+        }
         var authenticator = scope.ServiceProvider.GetRequiredService<IAccountAuthenticator>();
         var accountId = await authenticator.ResolveMailboxIdentityAsync(result.Identity, cancellationToken);
-        if (accountId is null) throw new CredentialRejectedException("Authentication identity is not an active mailbox.");
+        if (accountId is null)
+        {
+            logger.LogWarning("IMAP bearer authentication failed from {Remote}.", remote);
+            throw new CredentialRejectedException("Authentication identity is not an active mailbox.", result.Identity);
+        }
         await CompleteAuthenticationAsync(
             scope.ServiceProvider,
             state,
@@ -1755,21 +1797,11 @@ public sealed partial class ImapServerService(
         await action(scope.ServiceProvider.GetRequiredService<IMailboxService>());
     }
 
-    private async Task<Stream> UpgradeTlsBoundedAsync(Stream stream, CancellationToken cancellationToken)
+    private async Task<Stream?> UpgradeTlsBoundedAsync(Stream stream, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(protection?.Settings.TlsHandshakeSeconds ?? 10));
-        return await UpgradeTlsAsync(stream, timeout.Token);
-    }
-
-    private async Task<Stream> UpgradeTlsAsync(Stream stream, CancellationToken cancellationToken)
-    {
-        var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
-        await ssl.AuthenticateAsServerAsync(
-            async (_, hello, _, token) => await certificateProvider.SelectOptionsAsync(hello, token),
-            state: null,
-            cancellationToken);
-        return ssl;
+        return await MailClientDisconnectException.AcceptTlsAsync(stream, certificateProvider, throwOnDisconnect: false, timeout.Token);
     }
 
     private static IReadOnlyCollection<string> ParseFlags(string value) =>
@@ -2270,6 +2302,7 @@ internal sealed class ImapAppendArgumentReader(string input)
 
 internal sealed class ImapSessionState
 {
+    public bool CredentialRejected { get; set; }
     public Guid? AccountId { get; set; }
     public string? UserName { get; set; }
     public Guid? MailboxId { get; set; }
@@ -2377,19 +2410,26 @@ internal sealed class ImapConnection(Stream stream, TimeSpan timeout, long maxim
 
     public async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
     {
-        var bytes = new List<byte>(128);
-        while (bytes.Count <= 65_536)
+        try
         {
-            var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
-            if (read == 0) return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
-            if (_singleByte[0] == (byte)'\n')
+            var bytes = new List<byte>(128);
+            while (bytes.Count <= 65_536)
             {
-                if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
-                return Encoding.UTF8.GetString(bytes.ToArray());
+                var read = await _stream.ReadAsync(_singleByte, cancellationToken).AsTask().WaitAsync(timeout, cancellationToken);
+                if (read == 0) return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
+                if (_singleByte[0] == (byte)'\n')
+                {
+                    if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
+                    return Encoding.UTF8.GetString(bytes.ToArray());
+                }
+                bytes.Add(_singleByte[0]);
             }
-            bytes.Add(_singleByte[0]);
+            throw new InvalidDataException("IMAP command line is too long.");
         }
-        throw new InvalidDataException("IMAP command line is too long.");
+        catch (Exception error) when (MailClientDisconnectException.IsPeerDisconnect(error))
+        {
+            throw new MailClientDisconnectException("command read", error);
+        }
     }
 
     public async Task<Stream> ReadLiteralAsync(long length, CancellationToken cancellationToken)
@@ -2437,8 +2477,15 @@ internal sealed class ImapConnection(Stream stream, TimeSpan timeout, long maxim
     public async Task WriteAsync(string value, CancellationToken cancellationToken)
     {
         var bytes = Encoding.UTF8.GetBytes(value);
-        await _stream.WriteAsync(bytes, cancellationToken);
-        await _stream.FlushAsync(cancellationToken);
+        try
+        {
+            await _stream.WriteAsync(bytes, cancellationToken);
+            await _stream.FlushAsync(cancellationToken);
+        }
+        catch (Exception error) when (MailClientDisconnectException.IsPeerDisconnect(error))
+        {
+            throw new MailClientDisconnectException("reply write", error);
+        }
     }
 
     public async Task WriteBytesAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)

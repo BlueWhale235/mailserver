@@ -27,7 +27,7 @@ public sealed class AccountAuthenticator(
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var lookup = db.Accounts.AsNoTracking()
             .Where(x => x.LocalPart == localPart && x.Domain.Name == domain && x.IsEnabled && x.Domain.IsActive)
-            .Select(x => new AccountLoginRecord(x.Id, x.DomainId, x.PasswordHash));
+            .Select(x => new { x.Id, x.DomainId, x.PasswordHash });
         var account = await lookup.SingleOrDefaultAsync(cancellationToken);
         if (account is null || !credentials.VerifyPassword(account.PasswordHash, password, out var upgradedHash))
         {
@@ -36,30 +36,31 @@ public sealed class AccountAuthenticator(
 
         if (upgradedHash is not null)
         {
-            if (!await UpgradeHashAsync(db, account, upgradedHash, cancellationToken))
+            if (!await UpgradeHashAsync(db, account.Id, account.DomainId, account.PasswordHash, upgradedHash, cancellationToken))
             {
                 var current = await lookup.SingleOrDefaultAsync(cancellationToken);
-                if (current?.AccountId != account.AccountId || !credentials.VerifyPassword(current.PasswordHash, password, out _))
+                if (current?.Id != account.Id || !credentials.VerifyPassword(current.PasswordHash, password, out _))
                     return null;
             }
         }
         else if (cached?.Generation is { } generation)
         {
-            loginCache!.Store(key, generation, account);
+            loginCache!.Store(key, generation, new(account.Id, account.PasswordHash));
         }
 
-        return account.AccountId;
+        return account.Id;
     }
 
-    private async Task<bool> UpgradeHashAsync(MailDbContext db, AccountLoginRecord account, string hash, CancellationToken token)
+    private async Task<bool> UpgradeHashAsync(MailDbContext db, Guid accountId, Guid domainId,
+        string previousHash, string hash, CancellationToken token)
     {
-        var query = db.Accounts.Where(x => x.Id == account.AccountId && x.DomainId == account.DomainId
-            && x.IsEnabled && x.PasswordHash == account.PasswordHash
-            && db.Domains.Any(domain => domain.Id == account.DomainId && domain.IsActive));
+        var query = db.Accounts.Where(x => x.Id == accountId && x.DomainId == domainId
+            && x.IsEnabled && x.PasswordHash == previousHash
+            && db.Domains.Any(domain => domain.Id == domainId && domain.IsActive));
         if (db.Database.IsRelational())
         {
             using var gate = loginCache is null ? null : await loginCache.LockForInvalidationAsync(token);
-            if (gate is not null) loginCache!.Invalidate([account.AccountId], []);
+            if (gate is not null) loginCache!.Invalidate([accountId], []);
             // A concurrent reset may already have replaced the hash verified above.
             return await query.ExecuteUpdateAsync(set => set.SetProperty(x => x.PasswordHash, hash), token) == 1;
         }

@@ -1,10 +1,11 @@
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace MailServer.Infrastructure;
 
-internal sealed record AccountLoginRecord(Guid AccountId, Guid DomainId, string PasswordHash);
+internal sealed record AccountLoginRecord(Guid AccountId, string PasswordHash);
 
 /// <summary>
 /// A disposable SQLite credential cache for a single host. Administrative CLI
@@ -13,8 +14,8 @@ internal sealed record AccountLoginRecord(Guid AccountId, Guid DomainId, string 
 public sealed class AccountLoginCache
 {
     private const int MaximumEntries = 4096;
+    private sealed record CachedLogin(Guid AccountId, string PasswordHash, long ExpiresAt);
     private readonly string _directory;
-    private readonly string _databasePath;
     private readonly SqliteConnectionStringBuilder _connection;
     private readonly ILogger<AccountLoginCache> _logger;
     private readonly bool _combinedHost;
@@ -22,11 +23,13 @@ public sealed class AccountLoginCache
     private volatile bool _ready;
 
     public AccountLoginCache(IConfiguration configuration, ILogger<AccountLoginCache> logger)
+        : this(configuration, logger, LocalCacheFile.DirectoryName) { }
+
+    internal AccountLoginCache(IConfiguration configuration, ILogger<AccountLoginCache> logger, string directory)
     {
         _logger = logger;
-        _connection = LocalCacheFile.Connection(configuration);
-        _databasePath = _connection.DataSource;
-        _directory = Path.GetDirectoryName(_databasePath)!;
+        _directory = Path.GetFullPath(directory);
+        _connection = LocalCacheFile.Connection(_directory);
         _combinedHost = configuration.GetValue("RunAll:Enabled", false);
         _settings = AccountLoginCacheSettings.FromConfiguration(configuration);
     }
@@ -54,22 +57,8 @@ public sealed class AccountLoginCache
             using var transaction = db.BeginTransaction();
             using var command = db.CreateCommand();
             command.Transaction = transaction;
-            command.CommandText = """
-                CREATE TABLE IF NOT EXISTS cache_state (
-                    id INTEGER PRIMARY KEY, generation INTEGER NOT NULL
-                );
-                INSERT OR IGNORE INTO cache_state VALUES (1, 0);
-                CREATE TABLE IF NOT EXISTS login_entries (
-                    key TEXT PRIMARY KEY, account_id TEXT NOT NULL, domain_id TEXT NOT NULL,
-                    password_hash TEXT NOT NULL, expires_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS login_entries_account ON login_entries(account_id);
-                CREATE INDEX IF NOT EXISTS login_entries_domain ON login_entries(domain_id);
-                CREATE INDEX IF NOT EXISTS login_entries_expiry ON login_entries(expires_at);
-                UPDATE cache_state SET generation = generation + 1 WHERE id = 1;
-                DELETE FROM login_entries;
-                """;
-            command.ExecuteNonQuery();
+            EnsureSchema(command);
+            ClearEntries(command);
             transaction.Commit();
             _ready = true;
         }
@@ -95,18 +84,19 @@ public sealed class AccountLoginCache
             using var db = LocalCacheFile.Open(_connection.ConnectionString);
             using var command = db.CreateCommand();
             command.CommandText = """
-                SELECT generation, account_id, domain_id, password_hash
-                FROM cache_state
-                LEFT JOIN login_entries ON key = $key AND expires_at > $now
-                WHERE id = 1
+                SELECT CAST(state.value AS INTEGER), entry.value
+                FROM login_entries AS state
+                LEFT JOIN login_entries AS entry ON entry.key = $key
+                WHERE state.key = 'generation'
                 """;
             command.Parameters.AddWithValue("$key", key);
-            command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             using var reader = command.ExecuteReader();
             if (!reader.Read()) return default;
             var generation = reader.GetInt64(0);
-            if (!reader.IsDBNull(1))
-                return (generation, new AccountLoginRecord(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3)));
+            if (!reader.IsDBNull(1)
+                && JsonSerializer.Deserialize<CachedLogin>(reader.GetString(1)) is { } entry
+                && entry.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                return (generation, new AccountLoginRecord(entry.AccountId, entry.PasswordHash));
 
             // A miss during a pending mutation may read the old business record.
             // Grant a refill generation only when the caller can start its DB read
@@ -114,7 +104,7 @@ public sealed class AccountLoginCache
             using var gate = TryAcquireGate();
             return gate is null ? default : (generation, null);
         }
-        catch (Exception error) when (LocalCacheFile.IsUnavailable(error))
+        catch (Exception error) when (LocalCacheFile.IsUnavailable(error) || error is JsonException)
         {
             _logger.LogDebug(error, "Account login cache read failed.");
             return default;
@@ -134,26 +124,25 @@ public sealed class AccountLoginCache
             using var command = db.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT INTO login_entries (key, account_id, domain_id, password_hash, expires_at)
-                SELECT $key, $account, $domain, $hash, $expires
-                FROM cache_state WHERE id = 1 AND generation = $generation
-                ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id,
-                    domain_id = excluded.domain_id, password_hash = excluded.password_hash,
-                    expires_at = excluded.expires_at
+                INSERT INTO login_entries (key, value)
+                SELECT $key, $value
+                FROM login_entries WHERE key = 'generation' AND CAST(value AS INTEGER) = $generation
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """;
             var now = DateTimeOffset.UtcNow;
             command.Parameters.AddWithValue("$key", key);
-            command.Parameters.AddWithValue("$account", account.AccountId);
-            command.Parameters.AddWithValue("$domain", account.DomainId);
-            command.Parameters.AddWithValue("$hash", account.PasswordHash);
-            command.Parameters.AddWithValue("$expires", now.AddSeconds(_settings.TtlSeconds).ToUnixTimeMilliseconds());
+            var entry = new CachedLogin(account.AccountId, account.PasswordHash,
+                now.AddSeconds(_settings.TtlSeconds).ToUnixTimeMilliseconds());
+            command.Parameters.AddWithValue("$value", JsonSerializer.Serialize(entry));
             command.Parameters.AddWithValue("$generation", generation);
             if (command.ExecuteNonQuery() == 0) return;
             command.Parameters.Clear();
             command.CommandText = """
-                DELETE FROM login_entries WHERE expires_at <= $now;
+                DELETE FROM login_entries
+                WHERE key <> 'generation' AND json_extract(value, '$.ExpiresAt') <= $now;
                 DELETE FROM login_entries WHERE rowid IN (
-                    SELECT rowid FROM login_entries ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET $limit
+                    SELECT rowid FROM login_entries WHERE key <> 'generation'
+                    ORDER BY json_extract(value, '$.ExpiresAt') DESC, rowid DESC LIMIT -1 OFFSET $limit
                 );
                 """;
             command.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
@@ -172,7 +161,7 @@ public sealed class AccountLoginCache
 
     internal async Task<FileStream?> LockForInvalidationAsync(CancellationToken cancellationToken)
     {
-        if (!_combinedHost && !File.Exists(_databasePath)) return null;
+        if (!_combinedHost && !File.Exists(_connection.DataSource)) return null;
         return await LockAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -183,42 +172,55 @@ public sealed class AccountLoginCache
         using var transaction = db.BeginTransaction();
         using var command = db.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "UPDATE cache_state SET generation = generation + 1 WHERE id = 1; DELETE FROM login_entries";
-        command.ExecuteNonQuery();
+        ClearEntries(command);
         transaction.Commit();
+    }
+
+    private static void ClearEntries(SqliteCommand command)
+    {
+        command.CommandText = """
+            UPDATE login_entries SET value = CAST(value AS INTEGER) + 1 WHERE key = 'generation';
+            DELETE FROM login_entries WHERE key <> 'generation';
+            """;
+        command.ExecuteNonQuery();
     }
 
     // Call with the gate held. Commit the invalidation before changing the business
     // database, so a process crash after that commit cannot leave old credentials cached.
-    internal void Invalidate(IReadOnlyList<Guid> accounts, IReadOnlyList<Guid> domains)
+    internal void Invalidate(IReadOnlyList<Guid> accounts, IReadOnlyList<string> domains)
     {
-        SqliteConnection db;
-        try { db = LocalCacheFile.Open(_connection.ConnectionString); }
-        catch (SqliteException error) when (error.SqliteErrorCode == 14 && Directory.Exists(_directory)
-            && !File.Exists(_databasePath))
-        {
-            // The combined host has not created its cache yet.
-            return;
-        }
-        using (db)
-        using (var transaction = db.BeginTransaction())
-        using (var command = db.CreateCommand())
-        {
-            command.Transaction = transaction;
-            // Split mail hosts may have created the shared file before any combined host.
-            command.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'login_entries'";
-            if (command.ExecuteScalar() is null) return;
-            command.CommandText = "UPDATE cache_state SET generation = generation + 1 WHERE id = 1";
-            command.ExecuteNonQuery();
-            DeleteEntries(command, "DELETE FROM login_entries WHERE account_id = $id", accounts);
-            DeleteEntries(command, "DELETE FROM login_entries WHERE domain_id = $id", domains);
-            transaction.Commit();
-        }
+        if (!File.Exists(_connection.DataSource)) return;
+        using var db = LocalCacheFile.Open(_connection.ConnectionString);
+        using var transaction = db.BeginTransaction();
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        EnsureSchema(command);
+        command.CommandText = "UPDATE login_entries SET value = CAST(value AS INTEGER) + 1 WHERE key = 'generation'";
+        command.ExecuteNonQuery();
+        DeleteEntries(command, "DELETE FROM login_entries WHERE key <> 'generation' AND json_extract(value, '$.AccountId') = $id",
+            accounts.Select(id => id.ToString("D")));
+        DeleteEntries(command, "DELETE FROM login_entries WHERE substr(key, -length($id)) = $id",
+            domains.Select(domain => "@" + domain.TrimEnd('.').ToLowerInvariant()));
+        transaction.Commit();
     }
 
-    private static void DeleteEntries(SqliteCommand command, string sql, IReadOnlyList<Guid> ids)
+    private static void EnsureSchema(SqliteCommand command)
     {
-        if (ids.Count == 0) return;
+        command.CommandText = "SELECT 1 FROM pragma_table_info('login_entries') WHERE name = 'value'";
+        if (command.ExecuteScalar() is not null) return;
+
+        // Login entries are disposable. Replace the legacy cache tables while holding the write lock.
+        command.CommandText = """
+            DROP TABLE IF EXISTS login_entries;
+            DROP TABLE IF EXISTS cache_state;
+            CREATE TABLE login_entries (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+            INSERT INTO login_entries (key, value) VALUES ('generation', '0');
+            """;
+        command.ExecuteNonQuery();
+    }
+
+    private static void DeleteEntries(SqliteCommand command, string sql, IEnumerable<string> ids)
+    {
         command.Parameters.Clear();
         command.CommandText = sql;
         var parameter = command.Parameters.Add("$id", SqliteType.Text);

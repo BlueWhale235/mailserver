@@ -13,6 +13,7 @@ public sealed class DeliveryNotificationService(
     IInboundMessageService inbound,
     SystemSettingsService settings,
     IConfiguration configuration,
+    SnowflakeGenerator ids,
     ILogger<DeliveryNotificationService> logger)
 {
     public static DeliveryNotificationKind SelectKind(bool permanentFailure, string? enhancedStatusCode) =>
@@ -40,20 +41,21 @@ public sealed class DeliveryNotificationService(
                 _ => (templates.RetryExhaustedSubject, templates.RetryExhaustedBody)
             };
             var html = SystemSettingsService.RenderHtmlTemplate(body, variables);
+            var traceId = ids.NextId();
             var message = new MimeMessage
             {
                 Sender = new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}"),
                 From = { new MailboxAddress(templates.SenderDisplayName, $"postmaster@{hostName}") },
                 To = { MailboxAddress.Parse(sender) },
                 Subject = SystemSettingsService.RenderTemplate(subject, variables),
-                MessageId = MimeUtils.GenerateMessageId(hostName), Date = DateTimeOffset.UtcNow,
+                MessageId = $"{traceId}@{hostName}", Date = DateTimeOffset.UtcNow,
                 Body = new BodyBuilder { TextBody = SystemSettingsService.HtmlToPlainText(html), HtmlBody = html }.ToMessageBody()
             };
             message.Headers.Add("Auto-Submitted", "auto-replied");
             await using var memory = new MemoryStream();
             await message.WriteToAsync(memory, cancellationToken);
             memory.Position = 0;
-            await inbound.AcceptAsync(new InboundEnvelope(string.Empty, [sender], "system", "local", hostName),
+            await inbound.AcceptAsync(new InboundEnvelope(string.Empty, [sender], "system", "local", hostName, GeneratedTraceId: traceId),
                 memory, cancellationToken);
         }
         catch (Exception exception) when (exception is MailboxQuotaExceededException or DomainQuotaExceededException)

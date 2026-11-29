@@ -1,6 +1,7 @@
 using MailServer.Domain;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using MySql.EntityFrameworkCore.Extensions;
 
 namespace MailServer.Infrastructure;
 
@@ -176,6 +177,19 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
             entity.Property(x => x.MtaStsMxPatterns).HasMaxLength(4096);
             entity.Property(x => x.TlsReportUris).HasMaxLength(4096);
             entity.Property(x => x.DaneTlsaRecords).HasMaxLength(8192);
+            if (Database.IsMySql())
+            {
+                // utf8mb4 下多个长 VARCHAR 的声明长度之和会超过 MySQL 的单行上限。
+                entity.Property(x => x.SpfIpv4).HasColumnType("text");
+                entity.Property(x => x.SpfIpv6).HasColumnType("text");
+                entity.Property(x => x.SpfIncludes).HasColumnType("text");
+                entity.Property(x => x.SpfCustomMechanisms).HasColumnType("text");
+                entity.Property(x => x.DmarcAggregateReportUris).HasColumnType("text");
+                entity.Property(x => x.DmarcForensicReportUris).HasColumnType("text");
+                entity.Property(x => x.MtaStsMxPatterns).HasColumnType("text");
+                entity.Property(x => x.TlsReportUris).HasColumnType("text");
+                entity.Property(x => x.DaneTlsaRecords).HasColumnType("text");
+            }
             entity.HasOne(x => x.Domain)
                 .WithOne(x => x.DnsSettings)
                 .HasForeignKey<DomainDnsSettings>(x => x.DomainId)
@@ -292,6 +306,7 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options) : DbC
             entity.ToTable("stored_messages");
             entity.HasKey(x => x.Id);
             entity.HasIndex(x => x.ContentKey);
+            entity.HasIndex(x => x.TraceId).IsUnique();
             entity.Property(x => x.ContentKey).HasMaxLength(64);
             entity.Property(x => x.EnvelopeFrom).HasMaxLength(320);
             entity.Property(x => x.InternetMessageId).HasMaxLength(998);

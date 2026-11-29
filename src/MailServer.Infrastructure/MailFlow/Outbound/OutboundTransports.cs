@@ -184,11 +184,10 @@ public sealed class DirectMxTransport(
                         client, host, DeliveryPort, deliverySecurity,
                         profile.SourceAddresses, cancellationToken)).ToString();
                 }
-                var response = await client.SendAsync(
-                    message,
-                    MailboxAddress.Parse(job.Sender),
-                    [MailboxAddress.Parse(job.Recipient)],
+                var sendResult = await client.SendAsync(
+                    new SmtpSendRequest(message, MailboxAddress.Parse(job.Sender), [MailboxAddress.Parse(job.Recipient)]),
                     cancellationToken);
+                var response = sendResult.ResponseText;
                 var tlsProtocol = client.IsSecure ? client.SslProtocol.ToString() : null;
                 var tlsCipherSuite = client.IsSecure ? client.SslCipherSuite.ToString() : null;
                 await client.DisconnectAsync(true, cancellationToken);
@@ -373,6 +372,8 @@ internal static class OutboundMessage
         CancellationToken cancellationToken)
     {
         var message = await MimeMessage.LoadAsync(content, cancellationToken);
+        if (message.MessageId is null && job?.Message?.InternetMessageId is { } storedId)
+            message.MessageId = storedId;
         var hasSenderDomain = AddressParser.TrySplit(sender, out _, out var domainName);
         var hasForwardingTrace = job?.OriginRuleId is not null && job.ForwardDepth > 0 && srs is not null;
         if (!hasSenderDomain && !hasForwardingTrace)

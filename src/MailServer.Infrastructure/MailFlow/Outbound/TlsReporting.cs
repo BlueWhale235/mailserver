@@ -15,7 +15,8 @@ public sealed class TlsReportBackgroundService(
     TransportSecurityPolicyService policies,
     IInboundMessageService inbound,
     IOptions<TransportSecurityOptions> options,
-    ILogger<TlsReportBackgroundService> logger) : BackgroundService
+    ILogger<TlsReportBackgroundService> logger,
+    SnowflakeGenerator ids) : BackgroundService
 {
     private readonly TransportSecurityOptions _options = options.Value;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
@@ -141,8 +142,10 @@ public sealed class TlsReportBackgroundService(
         var submitter = _options.ReportContactInfo.Contains('@')
             ? _options.ReportContactInfo
             : "postmaster@localhost";
+        var traceId = ids.NextId();
         var message = new MimeMessage
         {
+            MessageId = $"{traceId}@{submitter[(submitter.LastIndexOf('@') + 1)..]}",
             From = { MailboxAddress.Parse(submitter) },
             To = { MailboxAddress.Parse(address) },
             Subject = $"Report Domain: {report.PolicyDomain} Submitter: {_options.ReportOrganizationName}"
@@ -166,7 +169,7 @@ public sealed class TlsReportBackgroundService(
         await message.WriteToAsync(memory, cancellationToken);
         memory.Position = 0;
         await inbound.AcceptAsync(
-            new InboundEnvelope(submitter, [address], "tls-report", "local", "localhost"),
+            new InboundEnvelope(submitter, [address], "tls-report", "local", "localhost", GeneratedTraceId: traceId),
             memory,
             cancellationToken);
     }

@@ -125,7 +125,9 @@ public sealed record DeliveryJobView(
     DateTimeOffset NextAttemptAt,
     string? LastError,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    [property: System.Text.Json.Serialization.JsonNumberHandling(System.Text.Json.Serialization.JsonNumberHandling.WriteAsString)] long? TraceId = null,
+    string? InternetMessageId = null);
 public sealed record DeliveryQueueSummary(
     int Pending,
     int Processing,
