@@ -5,6 +5,9 @@ import AccountDirectoryView from './AccountDirectoryView.vue'
 import AccountSettingsView from './AccountSettingsView.vue'
 import DirectoryAliases from '../components/DirectoryAliases.vue'
 import { api } from '../lib/api'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 const navigation = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), leave: vi.fn(), update: vi.fn() }))
 let route = reactive({ name: 'account-directory', params: { id: 'domain', accountId: 'account' }, query: {} as Record<string, string>, fullPath: '/domains/domain/accounts' })
@@ -78,7 +81,7 @@ describe('account and alias directory', () => {
     vi.mocked(api).mockRejectedValueOnce(new Error('保存失败'))
     await button(wrapper, '保存账号设置').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('保存失败')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('保存失败')
     expect((wrapper.find('input[aria-label="总配额（GiB）"]').element as HTMLInputElement).value).toBe('3')
     expect(button(wrapper, '保存账号设置').attributes('disabled')).toBeUndefined()
   })
@@ -160,7 +163,7 @@ describe('account and alias directory', () => {
     await wrapper.find('input[aria-label="别名本地部分"]').setValue('sales')
     vi.mocked(api).mockRejectedValueOnce(new Error('地址已存在'))
     await button(wrapper, '保存别名').trigger('click'); await flushPromises()
-    expect(wrapper.text()).toContain('地址已存在')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('地址已存在')
     expect((wrapper.find('input[aria-label="别名本地部分"]').element as HTMLInputElement).value).toBe('sales')
     await button(wrapper, '取消').trigger('click')
     expect(wrapper.find('aside').exists()).toBe(true)

@@ -124,6 +124,13 @@ public sealed class InboundMessageService(
                         Size = descriptor.Size,
                         ReceivedAt = receivedAt
                     };
+                    if (storedMessage.InternetMessageId is null
+                        && AddressParser.TrySplit(envelope.Sender, out _, out var messageIdDomain)
+                        && Uri.CheckHostName(messageIdDomain) == UriHostNameType.Dns)
+                    {
+                        storedMessage.InternetMessageId = $"{storedMessage.Id}@{messageIdDomain}";
+                        storedMessage.InternetMessageIdHash = MessageIdLookup.Hash(storedMessage.InternetMessageId);
+                    }
                     db.Messages.Add(storedMessage);
                     PerformanceTelemetry.Resource(messageId: storedMessage.Id);
                     foreach (var address in envelope.Recipients.Distinct(StringComparer.OrdinalIgnoreCase))

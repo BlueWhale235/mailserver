@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import PageHeader from '../../components/PageHeader.vue'
 import StatusPill from '../../components/StatusPill.vue'
@@ -40,8 +41,7 @@ const { can } = usePermission()
 const items = ref<RecycleBinItem[]>([])
 const loading = ref(false)
 const actionLoading = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 const search = ref<string | null>('')
 const resourceType = ref<'' | ResourceType>('')
 const status = ref<'' | QueueStatus>('')
@@ -50,7 +50,6 @@ const selectedIds = ref<string[]>([])
 const bulkPurgeOpen = ref(false)
 const action = ref<'restore' | 'purge'>('restore')
 const confirmation = ref('')
-const dialogError = ref('')
 const page = ref(1)
 const pageSize = 20
 const totalCount = ref(0)
@@ -132,14 +131,12 @@ function openAction(item: RecycleBinItem, operation: 'restore' | 'purge') {
   target.value = item
   action.value = operation
   confirmation.value = ''
-  dialogError.value = ''
 }
 
 function openBulkPurge() {
   if (!selectedItems.value.length) return
   bulkPurgeOpen.value = true
   confirmation.value = ''
-  dialogError.value = ''
 }
 
 function toggleAllPage() {
@@ -151,14 +148,12 @@ function closeDialog() {
   target.value = null
   bulkPurgeOpen.value = false
   confirmation.value = ''
-  dialogError.value = ''
 }
 
 async function execute() {
   if (!canExecute.value) return
   if (bulkPurgeOpen.value) {
     actionLoading.value = true
-    dialogError.value = ''
     try {
       const result = await api<{ results: Array<{ id: string; status: string; error: string | null }> }>('/recycle-bin/batch/purge', {
         method: 'POST', body: JSON.stringify({ ids: selectedItems.value.map(item => item.queueId) }),
@@ -167,12 +162,12 @@ async function execute() {
       const failed = result.results.filter(item => item.status !== 'deleted')
       bulkPurgeOpen.value = false
       confirmation.value = ''
-      notice.value = removed ? `已永久清理 ${removed} 个对象。` : ''
+      showNotification('success', removed ? `已永久清理 ${removed} 个对象。` : '')
       await load()
       selectedIds.value = failed.map(item => item.id).filter(id => items.value.some(item => item.queueId === id))
       if (failed.length) error.value = `${failed.length} 个对象未清理：${failed.map(item => item.error ?? item.status).join('；')}`
     } catch (cause) {
-      dialogError.value = cause instanceof Error ? cause.message : '批量清理失败，请稍后重试'
+      showNotification('error', cause instanceof Error ? cause.message : '批量清理失败，请稍后重试')
     } finally {
       actionLoading.value = false
     }
@@ -180,21 +175,20 @@ async function execute() {
   }
   if (!target.value) return
   actionLoading.value = true
-  dialogError.value = ''
   const currentTarget = target.value
   try {
     await api(`/recycle-bin/${currentTarget.queueId}${action.value === 'restore' ? '/restore' : ''}`, {
       method: action.value === 'restore' ? 'POST' : 'DELETE',
     })
-    notice.value = action.value === 'restore'
+    showNotification('success', action.value === 'restore'
       ? `“${displayName(currentTarget)}”已恢复。`
-      : `“${displayName(currentTarget)}”已永久清理。`
+      : `“${displayName(currentTarget)}”已永久清理。`)
     target.value = null
     await load()
   } catch (cause) {
-    dialogError.value = cause instanceof ApiError && cause.status === 409
+    showNotification('error', cause instanceof ApiError && cause.status === 409
       ? `${cause.message} 请刷新列表核对状态后再操作。`
-      : cause instanceof Error ? cause.message : '操作失败，请稍后重试'
+      : cause instanceof Error ? cause.message : '操作失败，请稍后重试')
   } finally {
     actionLoading.value = false
   }
@@ -207,7 +201,7 @@ function isRestorable(item: RecycleBinItem) {
 
 function restoreUnavailableReason(item: RecycleBinItem) {
   if (new Date(item.purgeAfter).getTime() <= Date.now()) return '保留期已结束，无法恢复'
-  return '内容文件没有可恢复的数据库对象'
+  return item.resourceType === 'ContentFile' ? '内容文件不能单独恢复' : '原对象已不存在'
 }
 
 function typeView(value: ResourceType) {
@@ -233,7 +227,7 @@ function formatDate(value: string) {
 
 function displayName(item: RecycleBinItem) {
   if (item.resourceType !== 'MailboxMessage' || !item.receivedAt) return item.displayName
-  return `${item.sender || '（未知发件人）'} · ${item.subject || '（无主题）'} · ${formatDate(item.receivedAt)}`
+  return `${item.sender || '（未知发件人）'}，${item.subject || '（无主题）'}，${formatDate(item.receivedAt)}`
 }
 
 function formatBytes(value: number) {
@@ -261,18 +255,10 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>回收站</span>
-  </div>
-
-  <PageHeader title="回收站" description="审阅软删除对象，在保留期内恢复，或确认后永久清理">
+  <PageHeader title="回收站">
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">刷新</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
 
   <section v-if="!error" class="recycle-summary" aria-label="回收站摘要">
     <div><span>符合条件的对象</span><strong>{{ totalCount }}</strong><small>服务端筛选结果</small></div>
@@ -301,7 +287,7 @@ onMounted(load)
         <v-select v-model="status" :items="statusTypes" label="清理状态" hide-details />
       </div>
       <div class="recycle-filter-meta">
-        <span>{{ activeFilterCount ? `已应用 ${activeFilterCount} 项筛选 · 共 ${totalCount} 个对象` : `共 ${totalCount} 个对象` }}</span>
+        <span>{{ activeFilterCount ? `已应用 ${activeFilterCount} 项筛选，共 ${totalCount} 个对象` : `共 ${totalCount} 个对象` }}</span>
         <v-btn v-if="can('task.manage')" color="error" variant="tonal" size="small" :disabled="!selectedItems.length || loading || actionLoading" @click="openBulkPurge">永久清理已选 {{ selectedItems.length }} 项</v-btn>
         <v-btn variant="text" size="small" :disabled="!activeFilterCount && !filtersChanged" @click="resetFilters">重置筛选</v-btn>
         <v-btn color="primary" size="small" :disabled="!filtersChanged" @click="applyFilters">应用筛选</v-btn>
@@ -325,7 +311,7 @@ onMounted(load)
           <td v-if="can('task.manage')"><v-checkbox-btn v-model="selectedIds" :value="item.queueId" :aria-label="`选择 ${displayName(item)}`" :disabled="loading || actionLoading" /></td>
           <td class="object-cell">
             <b :title="displayName(item)">{{ displayName(item) }}</b>
-            <small>{{ item.resourceType === 'MailboxMessage' ? `${item.displayName} · ` : '' }}队列 {{ shortId(item.queueId) }}<template v-if="item.resourceId"> · 资源 {{ shortId(item.resourceId) }}</template></small>
+            <small>{{ item.resourceType === 'MailboxMessage' ? `${item.displayName}，` : '' }}队列 {{ shortId(item.queueId) }}<template v-if="item.resourceId">，资源 {{ shortId(item.resourceId) }}</template></small>
           </td>
           <td><span class="resource-type"><v-icon size="17">{{ typeView(item.resourceType).icon }}</v-icon>{{ typeView(item.resourceType).label }}</span></td>
           <td><StatusPill v-bind="statusView(item.status)" /></td>
@@ -333,6 +319,7 @@ onMounted(load)
           <td>{{ formatDate(item.deletedAt) }}</td>
           <td>
             <span class="purge-date">{{ formatDate(item.purgeAfter) }}</span>
+            <small v-if="!isRestorable(item)">{{ restoreUnavailableReason(item) }}</small>
             <small :class="{ urgent: purgeWindow(item.purgeAfter).urgent }">{{ purgeWindow(item.purgeAfter).label }}</small>
           </td>
           <td class="action-cell">
@@ -377,12 +364,11 @@ onMounted(load)
         <span>{{ bulkPurgeOpen ? `永久清理已选 ${selectedItems.length} 项` : action === 'restore' ? '恢复回收站对象' : '永久清理对象' }}</span>
       </v-card-title>
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" density="compact" class="mb-4">{{ dialogError }}</v-alert>
 
         <div v-if="target" class="dialog-object">
           <span>{{ typeView(target.resourceType).label }}</span>
           <strong>{{ displayName(target) }}</strong>
-          <small>预计占用 {{ formatBytes(target.estimatedBytes) }} · 计划于 {{ formatDate(target.purgeAfter) }} 清理</small>
+          <small>预计占用 {{ formatBytes(target.estimatedBytes) }}，计划于 {{ formatDate(target.purgeAfter) }} 清理</small>
         </div>
 
         <template v-if="!bulkPurgeOpen && action === 'restore' && target">

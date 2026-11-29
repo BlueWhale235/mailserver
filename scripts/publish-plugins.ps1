@@ -19,7 +19,7 @@ $plugins = @(
 foreach ($plugin in $plugins) {
     $project = Join-Path $root "plugins\$plugin\$plugin.csproj"
     $target = Join-Path $Output $plugin
-    dotnet publish $project -c $Configuration -o $target
+    dotnet publish $project -c $Configuration --self-contained false -o $target
     if ($LASTEXITCODE -ne 0) {
         throw "Plugin publish failed: $plugin"
     }

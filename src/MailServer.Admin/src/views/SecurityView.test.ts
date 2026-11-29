@@ -3,6 +3,9 @@ import { defineComponent } from 'vue'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import SecurityView from './SecurityView.vue'
 import { api } from '../lib/api'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 vi.mock('../stores/auth', () => ({
@@ -75,7 +78,7 @@ describe('firewall server-side list', () => {
     await confirm.trigger('click')
     await flushPromises()
     expect(vi.mocked(api).mock.calls.some(call => call[0] === '/firewall/rules/rule-1' && call[1]?.method === 'DELETE')).toBe(true)
-    expect(wrapper.text()).toContain('规则已删除')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('规则已删除')
     wrapper.unmount()
   })
 

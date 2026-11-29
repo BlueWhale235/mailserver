@@ -45,6 +45,9 @@
     "RuleFallbackBatchSize": 64,
     "ProcessStaleSeconds": 90
   },
+  "AccountLoginCache": {
+    "TtlSeconds": 30
+  },
   "Forwarding": {
     "SrsSecret": "replace-with-an-independent-32-byte-secret",
     "MaxHops": 5,
@@ -64,6 +67,7 @@
     }
   },
   "AdminServer": {
+    "PathBase": "",
     "BindAddress": "127.0.0.1",
     "Http": {
       "Enabled": true,
@@ -157,6 +161,7 @@
       }
     ]
   },
+  "Maintenance": { "TaskHistoryRetentionDays": 7 },
   "Delivery": {
     "BatchSize": 20,
     "LeaseSeconds": 120,
@@ -185,7 +190,13 @@
   },
   "Logging": {
     "LogLevel": {
-      "Default": "Information",
+      "Default": "Warning",
+      "MailServer.Api": "Warning",
+      "MailServer.Smtp": "Warning",
+      "MailServer.Imap": "Warning",
+      "MailServer.Worker": "Warning",
+      "MailServer.Infrastructure": "Warning",
+      "Microsoft.Hosting.Lifetime": "Warning",
       "Microsoft.AspNetCore": "Warning",
       "Microsoft.EntityFrameworkCore": "Warning",
       "Microsoft.EntityFrameworkCore.Database.Command": "Warning"

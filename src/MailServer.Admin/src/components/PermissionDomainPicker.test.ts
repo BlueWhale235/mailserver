@@ -1,8 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import PermissionDomainPicker from './PermissionDomainPicker.vue'
 import { api } from '../lib/api'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn() }))
 
@@ -83,7 +86,7 @@ describe('permission domain picker', () => {
     vi.mocked(api).mockRejectedValue(new Error('网络连接失败'))
     const wrapper = mountPicker()
     await flushPromises()
-    expect(wrapper.text()).toContain('网络连接失败')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('网络连接失败')
     expect(wrapper.text()).not.toContain('没有可选择的域')
     wrapper.unmount()
   })

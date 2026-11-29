@@ -45,7 +45,7 @@ docker compose up --build -d api smtp imap worker
 工作流先安装 Node.js 24 与 .NET SDK 10.0.301，运行前端 Lint、测试、构建和后端测试，再调用 `scripts/build-linux-release.sh`。构建失败不会上传文件。成功后 Actions 的 artifact 名称包含版本号，内含：
 
 ```text
-mailserver      # Linux x64 自包含单文件，含 Vue 管理后台
+mailserver      # Linux x64 依赖框架的单文件，含 Vue 管理后台
 VERSION.txt     # 版本、架构、源码提交号及工作区状态
 SHA256SUMS      # 二进制校验值
 ```

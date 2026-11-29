@@ -14,6 +14,7 @@ const Input = defineComponent({
   name: 'SearchInput',
   props: ['modelValue'], emits: ['update:modelValue'], template: '<div />',
 })
+const Button = defineComponent({ props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' })
 const Table = defineComponent({ template: '<table><slot /></table>' })
 const Checkbox = defineComponent({
   name: 'TestCheckbox',
@@ -27,9 +28,9 @@ function create(component: typeof QueueWorkspace | typeof TlsReportsWorkspace) {
   const wrapper = shallowMount(component, {
     props: component === QueueWorkspace ? { mode: 'queue', refreshKey: 0 } : { refreshKey: 0 },
     global: { stubs: {
-      VTextField: Input, VSelect: true, VTable: Table,
-      VBtn: true, VAlert: true, VSpacer: true, VCheckboxBtn: Checkbox,
-      VProgressLinear: true, VIcon: true, VTooltip: true, VPagination: true,
+      VTextField: Input, VSelect: Input, VTable: Table,
+      VBtn: Button, VAlert: true, VSpacer: true, VCheckboxBtn: Checkbox,
+      VProgressLinear: true, VIcon: true, VTooltip: true, VPagination: Input,
       VCardTitle: true, VCardText: true, VCardActions: true, VCard: true, VDialog: true,
     } },
   })
@@ -44,18 +45,51 @@ describe.each([
   ['queue', QueueWorkspace, '/queues'],
   ['TLS reports', TlsReportsWorkspace, '/delivery/tls-reports'],
 ] as const)('%s list safeguards', (_, component, endpoint) => {
-  it('accepts null from the clearable input and removes the search parameter', async () => {
+  it('applies search and status together, and waits for confirmation after clearing the input', async () => {
     const wrapper = create(component)
     await flushPromises()
-    const input = wrapper.findAllComponents(Input)[0]!
-    input.vm.$emit('update:modelValue', 'gmail.com')
-    await wrapper.vm.$nextTick()
-    await vi.advanceTimersByTimeAsync(350)
-    expect(vi.mocked(api).mock.lastCall?.[0]).toContain('search=gmail.com')
-    input.vm.$emit('update:modelValue', null)
-    await wrapper.vm.$nextTick()
-    await vi.advanceTimersByTimeAsync(350)
+    const [input, status] = wrapper.findAllComponents(Input)
+    const apply = wrapper.findAll('button').find(button => button.text() === '应用筛选')!
+    expect(apply.attributes('disabled')).toBeDefined()
+    input!.vm.$emit('update:modelValue', 'gmail.com')
+    status!.vm.$emit('update:modelValue', 'Failed')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(apply.attributes('disabled')).toBeUndefined()
+    await apply.trigger('click')
+    expect(vi.mocked(api).mock.lastCall?.[0]).toContain('search=gmail.com&status=Failed')
+    await flushPromises()
+    input!.vm.$emit('update:modelValue', null)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(api).toHaveBeenCalledTimes(2)
+    await apply.trigger('click')
     expect(vi.mocked(api).mock.lastCall?.[0]).toContain(endpoint)
+    expect(vi.mocked(api).mock.lastCall?.[0]).toContain('status=Failed')
+    expect(vi.mocked(api).mock.lastCall?.[0]).not.toContain('search=')
+  })
+
+  it('refreshes and paginates with applied filters, then returns to page one on apply or reset', async () => {
+    vi.mocked(api).mockResolvedValue(result(60))
+    const wrapper = create(component)
+    await flushPromises()
+    const [input, , pagination] = wrapper.findAllComponents(Input)
+    const apply = wrapper.findAll('button').find(button => button.text() === '应用筛选')!
+    const reset = wrapper.findAll('button').find(button => button.text() === '重置筛选')!
+    input!.vm.$emit('update:modelValue', 'gmail.com')
+    await wrapper.vm.$nextTick()
+    await apply.trigger('click')
+    input!.vm.$emit('update:modelValue', 'draft.example')
+    pagination!.vm.$emit('update:modelValue', 2)
+    await wrapper.vm.$nextTick()
+    expect(vi.mocked(api).mock.lastCall?.[0]).toMatch(/page=2.*search=gmail\.com/)
+    await wrapper.setProps({ refreshKey: 1 })
+    expect(vi.mocked(api).mock.lastCall?.[0]).toMatch(/page=2.*search=gmail\.com/)
+    await apply.trigger('click')
+    expect(vi.mocked(api).mock.lastCall?.[0]).toMatch(/page=1.*search=draft\.example/)
+    pagination!.vm.$emit('update:modelValue', 2)
+    await wrapper.vm.$nextTick()
+    await reset.trigger('click')
+    expect(vi.mocked(api).mock.lastCall?.[0]).toContain('page=1')
     expect(vi.mocked(api).mock.lastCall?.[0]).not.toContain('search=')
   })
 
@@ -73,7 +107,7 @@ describe.each([
     expect(wrapper.text()).not.toContain('共 99')
   })
 
-  it('cancels a pending search when leaving the workspace', async () => {
+  it('discards unapplied search when leaving the workspace', async () => {
     const wrapper = create(component)
     await flushPromises()
     wrapper.findAllComponents(Input)[0]!.vm.$emit('update:modelValue', 'pending')
@@ -90,9 +124,9 @@ it('clears queue-specific filters when switching to history', async () => {
   await flushPromises()
   wrapper.findAllComponents(Input)[0]!.vm.$emit('update:modelValue', 'blocked.invalid')
   await wrapper.vm.$nextTick()
-  await vi.advanceTimersByTimeAsync(350)
+  await wrapper.findAll('button').find(button => button.text() === '应用筛选')!.trigger('click')
+  expect(vi.mocked(api).mock.lastCall?.[0]).toContain('search=blocked.invalid')
   await wrapper.setProps({ mode: 'history' })
-  await vi.advanceTimersByTimeAsync(350)
   expect(vi.mocked(api).mock.lastCall?.[0]).toContain('scope=History')
   expect(vi.mocked(api).mock.lastCall?.[0]).not.toContain('search=')
 })
@@ -162,6 +196,6 @@ it('labels a sanitized and truncated delivery session summary', async () => {
   mounted.push(wrapper)
   await flushPromises()
   expect(wrapper.text()).toContain('查看会话摘要')
-  expect(wrapper.text()).toContain('· 已脱敏')
-  expect(wrapper.text()).toContain('· 已截断')
+  expect(wrapper.text()).toContain('（已脱敏）')
+  expect(wrapper.text()).toContain('（已截断）')
 })

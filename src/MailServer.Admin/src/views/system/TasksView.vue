@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError, api, jsonBody } from '../../lib/api'
 import PageHeader from '../../components/PageHeader.vue'
@@ -45,15 +46,13 @@ const { can } = usePermission()
 const tasks = ref<ScheduledTask[]>([])
 const executions = ref<TaskExecution[]>([])
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 
 const editOpen = ref(false)
 const editTarget = ref<ScheduledTask | null>(null)
 const editForm = ref<EditForm>({ enabled: true, intervalMinutes: 60, timeoutSeconds: 600, batchSize: 100 })
 const editOriginal = ref<EditForm | null>(null)
 const editLoading = ref(false)
-const editError = ref('')
 const discardEditOpen = ref(false)
 
 const runTarget = ref<ScheduledTask | null>(null)
@@ -66,13 +65,10 @@ const executionPage = ref(1)
 const executionPageSize = 20
 const executionTotalCount = ref(0)
 const executionLoading = ref(false)
-const executionError = ref('')
+const executionError = useNotificationMessage('error')
 const executionPageCount = computed(() => Math.max(1, Math.ceil(executionTotalCount.value / executionPageSize)))
 let executionRequest = 0
 
-const enabledCount = computed(() => tasks.value.filter(task => task.isEnabled).length)
-const runningCount = computed(() => tasks.value.filter(task => task.status === 'Running').length)
-const attentionCount = computed(() => tasks.value.filter(task => task.status === 'Failed' || !task.isEnabled).length)
 const editDirty = computed(() => Boolean(editOriginal.value) && JSON.stringify(editOriginal.value) !== JSON.stringify(editForm.value))
 const editValid = computed(() =>
   Number.isInteger(editForm.value.intervalMinutes) && editForm.value.intervalMinutes >= 1 && editForm.value.intervalMinutes <= 525600
@@ -83,6 +79,11 @@ const executionTaskItems = computed(() => [
   { title: '全部任务', value: 'All' },
   ...tasks.value.map(task => ({ title: task.name, value: task.id })),
 ])
+
+const prioritizedTasks = computed(() => {
+  const rank = (status: string) => status === 'Failed' ? 0 : status === 'Running' ? 1 : 2
+  return [...tasks.value].sort((a, b) => rank(a.status) - rank(b.status))
+})
 
 function taskStatus(task: ScheduledTask) {
   if (task.status === 'Running') return { label: '运行中', tone: 'warning' as const }
@@ -165,7 +166,6 @@ function openEdit(task: ScheduledTask) {
   editTarget.value = task
   editForm.value = { ...form }
   editOriginal.value = { ...form }
-  editError.value = ''
   editOpen.value = true
 }
 
@@ -188,7 +188,6 @@ function discardEdit() {
 async function saveEdit() {
   if (!editTarget.value || !editValid.value || !editDirty.value) return
   editLoading.value = true
-  editError.value = ''
   try {
     const targetName = editTarget.value.name
     await api(`/tasks/${editTarget.value.id}`, {
@@ -197,10 +196,10 @@ async function saveEdit() {
     })
     editOpen.value = false
     editOriginal.value = null
-    notice.value = `${targetName} 的调度配置已保存`
+    showNotification('success', `${targetName} 的调度配置已保存`)
     await loadTasks()
   } catch (cause) {
-    editError.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '更新任务失败'
+    showNotification('error', cause instanceof ApiError || cause instanceof Error ? cause.message : '更新任务失败')
   } finally {
     editLoading.value = false
   }
@@ -218,7 +217,7 @@ async function confirmRun() {
     const targetName = runTarget.value.name
     const result = await api<{ executionId: string }>(`/tasks/${runTarget.value.id}/run`, { method: 'POST' })
     runTarget.value = null
-    notice.value = `${targetName} 已执行，记录 ${result.executionId.slice(0, 8)}`
+    showNotification('success', `${targetName} 已执行，记录 ${result.executionId.slice(0, 8)}`)
     await loadTasks()
     await openExecutionDetail(result.executionId)
   } catch (cause) {
@@ -257,37 +256,22 @@ onMounted(loadTasks)
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>计划任务</span>
-  </div>
-
-  <PageHeader title="计划任务" description="统一管理维护、清理与配额校验任务">
+  <PageHeader title="计划任务">
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="loadTasks">刷新</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
-
-  <div v-if="!error" class="task-summary" aria-label="计划任务状态摘要">
-    <span><b>{{ tasks.length }}</b>任务总数</span>
-    <span><b>{{ enabledCount }}</b>已启用</span>
-    <span :class="{ 'is-active': runningCount > 0 }"><b>{{ runningCount }}</b>运行中</span>
-    <span :class="{ 'is-danger': attentionCount > 0 }"><b>{{ attentionCount }}</b>需要关注</span>
-  </div>
 
   <v-card v-if="!error" flat class="panel table-panel">
     <div class="panel-head px-5 pt-5">
-      <div><h2>任务配置</h2><p>手动执行前会再次确认；运行中的任务不能修改或重复触发</p></div>
+      <div><h2>任务配置</h2></div>
     </div>
     <v-table>
       <thead><tr><th>任务</th><th>状态</th><th>执行周期</th><th>限制</th><th>下次运行</th><th>上次运行</th><th></th></tr></thead>
       <tbody>
         <tr v-if="loading"><td colspan="7"><v-progress-linear indeterminate color="primary" /></td></tr>
         <tr v-else-if="!tasks.length"><td colspan="7" class="text-center py-10 text-medium-emphasis">没有可用的计划任务</td></tr>
-        <tr v-for="task in tasks" v-else :key="task.id">
-          <td><b>{{ task.name }}</b><small><code>{{ task.type }}</code> · {{ task.isSystem ? '系统任务' : '自定义任务' }}</small></td>
+        <tr v-for="task in prioritizedTasks" v-else :key="task.id">
+          <td><b>{{ task.name }}</b><small><code>{{ task.type }}</code>，{{ task.isSystem ? '系统任务' : '自定义任务' }}</small></td>
           <td><StatusPill v-bind="taskStatus(task)" /></td>
           <td>{{ formatInterval(task.intervalMinutes) }}</td>
           <td><span class="limit-main">{{ task.batchSize }} 项/批</span><small>超时 {{ formatInterval(Math.ceil(task.timeoutSeconds / 60)) }}</small></td>
@@ -320,7 +304,7 @@ onMounted(loadTasks)
 
   <v-card flat class="panel table-panel mt-4">
     <div class="history-head">
-      <div><h2>执行历史</h2><p>按任务和状态在服务器筛选，共 {{ executionTotalCount }} 条记录</p></div>
+      <div><h2>执行历史</h2></div>
       <div class="history-filters">
         <v-select v-model="executionTaskFilter" :items="executionTaskItems" label="任务" hide-details density="compact" />
         <v-select
@@ -332,7 +316,7 @@ onMounted(loadTasks)
         />
       </div>
     </div>
-    <v-alert v-if="executionError" type="error" variant="tonal" class="mx-5 mb-3">{{ executionError }} <v-btn size="small" variant="text" @click="loadExecutions">重试</v-btn></v-alert>
+    <v-btn v-if="executionError" size="small" variant="text" @click="loadExecutions">重试</v-btn>
     <v-table>
       <thead><tr><th>任务</th><th>状态</th><th>处理结果</th><th>开始时间</th><th>耗时</th><th></th></tr></thead>
       <tbody>
@@ -357,13 +341,12 @@ onMounted(loadTasks)
 
   <v-dialog v-model="editOpen" max-width="560" persistent>
     <v-card>
-      <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-cog-outline</v-icon> 编辑任务 · {{ editTarget?.name }}</v-card-title>
-      <v-card-text>
-        <v-alert v-if="editError" type="error" variant="tonal" density="compact" class="mb-4">{{ editError }}</v-alert>
-        <v-switch v-model="editForm.enabled" label="启用自动调度" color="primary" :disabled="editLoading" />
-        <v-text-field v-model.number="editForm.intervalMinutes" label="执行间隔（分钟）" type="number" min="1" max="525600" hint="允许 1 分钟至 1 年" persistent-hint :disabled="editLoading" />
-        <v-text-field v-model.number="editForm.timeoutSeconds" label="单次超时（秒）" type="number" min="10" max="86400" hint="允许 10 秒至 24 小时" persistent-hint :disabled="editLoading" />
-        <v-text-field v-model.number="editForm.batchSize" label="每批处理数量" type="number" min="1" max="1000" hint="允许 1 至 1000 项" persistent-hint :disabled="editLoading" />
+      <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-cog-outline</v-icon> 编辑任务：{{ editTarget?.name }}</v-card-title>
+      <v-card-text class="task-edit-fields">
+        <v-switch hide-details v-model="editForm.enabled" label="启用自动调度" color="primary" :disabled="editLoading" />
+        <v-text-field v-model.number="editForm.intervalMinutes" label="执行间隔（分钟）" type="number" min="1" max="525600" hide-details :disabled="editLoading" />
+        <v-text-field v-model.number="editForm.timeoutSeconds" label="单次超时（秒）" type="number" min="10" max="86400" hide-details :disabled="editLoading" />
+        <v-text-field v-model.number="editForm.batchSize" label="每批处理数量" type="number" min="1" max="1000" hide-details :disabled="editLoading" />
         <v-alert v-if="!editValid" type="warning" variant="tonal" density="compact">请将所有数值调整到允许范围内。</v-alert>
       </v-card-text>
       <v-card-actions><v-spacer /><v-btn variant="text" :disabled="editLoading" @click="requestCloseEdit">取消</v-btn><v-btn color="primary" :loading="editLoading" :disabled="!editValid || !editDirty" @click="saveEdit">保存配置</v-btn></v-card-actions>
@@ -384,7 +367,7 @@ onMounted(loadTasks)
       <v-card-text>
         <v-alert type="warning" variant="tonal" class="mb-4">任务会立即开始，可能占用数据库、存储或网络资源。</v-alert>
         <p class="confirm-copy">确认立即执行 <strong>{{ runTarget?.name }}</strong>？</p>
-        <dl class="run-summary"><div><dt>执行范围</dt><dd>{{ runTarget?.isSystem ? '系统任务' : '自定义任务' }}</dd></div><div><dt>单次上限</dt><dd>{{ runTarget?.batchSize }} 项</dd></div><div><dt>超时</dt><dd>{{ runTarget ? formatInterval(Math.ceil(runTarget.timeoutSeconds / 60)) : '—' }}</dd></div></dl>
+        <dl class="run-summary"><div><dt>执行范围</dt><dd>{{ runTarget?.isSystem ? '系统任务' : '自定义任务' }}</dd></div><div><dt>{{ runTarget?.type === 'task-history.cleanup' ? '每批数量' : '单次上限' }}</dt><dd>{{ runTarget?.batchSize }} 项</dd></div><div><dt>超时</dt><dd>{{ runTarget ? formatInterval(Math.ceil(runTarget.timeoutSeconds / 60)) : '—' }}</dd></div></dl>
       </v-card-text>
       <v-card-actions><v-spacer /><v-btn variant="text" :disabled="runLoading" @click="runTarget = null">取消</v-btn><v-btn color="warning" :loading="runLoading" @click="confirmRun">确认立即执行</v-btn></v-card-actions>
     </v-card>
@@ -410,12 +393,7 @@ onMounted(loadTasks)
 </template>
 
 <style scoped>
-.task-summary { display: flex; align-items: center; gap: 0; margin-bottom: 16px; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
-.task-summary span { display: flex; align-items: baseline; gap: 7px; min-width: 140px; padding: 13px 18px; border-right: 1px solid var(--border); color: var(--text-muted); font-size: 12px; }
-.task-summary span:last-child { border-right: 0; }
-.task-summary b { color: var(--text); font-size: 19px; }
-.task-summary .is-active b { color: #b76400; }
-.task-summary .is-danger b { color: #c92a3a; }
+.task-edit-fields { display: grid; gap: 18px; }
 .limit-main { display: block; }
 .history-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; padding: 20px; }
 .history-head h2 { margin: 0 0 3px; font-size: 16px; }
@@ -432,8 +410,6 @@ onMounted(loadTasks)
 .detail-grid > span { color: var(--text-muted); font-size: 12px; }
 .detail-grid code { overflow-wrap: anywhere; }
 @media (max-width: 760px) {
-  .task-summary { align-items: stretch; flex-wrap: wrap; }
-  .task-summary span { flex: 1 1 50%; border-bottom: 1px solid var(--border); }
   .history-head { align-items: stretch; flex-direction: column; }
   .history-filters { grid-template-columns: 1fr; }
   .run-summary { grid-template-columns: 1fr; }

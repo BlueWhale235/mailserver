@@ -87,7 +87,7 @@ async function logout() {
       </v-list>
 
       <template #append>
-        <a class="nav-info" href="/swagger/" target="_blank" rel="noopener noreferrer">
+        <a class="nav-info" href="../swagger/" target="_blank" rel="noopener noreferrer">
           <v-icon size="18">mdi-api</v-icon>
           <div><b>API 文档</b><small>在新标签页打开</small></div>
         </a>

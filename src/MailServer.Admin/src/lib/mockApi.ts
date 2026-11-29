@@ -124,6 +124,8 @@ interface MockDnsCheck {
 }
 
 interface MockDeliveryJob {
+  traceId: string
+  internetMessageId: string
   id: string
   sender: string
   recipient: string
@@ -177,6 +179,10 @@ interface MockPermissionGrant {
   resourceKey: string
 }
 
+function grantScope(grants: MockPermissionGrant[]) {
+  return { hasSystemGrants: grants.some(g => !g.resourceType), allDomains: grants.some(g => g.resourceKey === '*'),
+    domainCount: new Set(grants.filter(g => g.resourceType === 'domain' && g.resourceKey !== '*').map(g => g.resourceKey)).size }
+}
 interface MockAdmin {
   id: string
   userName: string
@@ -401,6 +407,11 @@ const previewApiKeyGrants: Record<string, MockPermissionGrant[]> = {
   ],
 }
 const previewTasks: MockScheduledTask[] = [
+  {
+    id: 'f0e1d2c3-b4a5-4678-9012-000000000007', type: 'task-history.cleanup', name: '执行历史清理',
+    isSystem: true, isEnabled: true, intervalMinutes: 10080, timeoutSeconds: 600,
+    batchSize: 500, maximumAttempts: 3, status: 'Idle', nextRunAt: new Date(Date.now() + 7 * 86400000).toISOString(),
+  },
   {
     id: 'f0e1d2c3-b4a5-4678-9012-000000000001', type: 'cache.cleanup', name: '缓存清理',
     isSystem: true, isEnabled: true, intervalMinutes: 60, timeoutSeconds: 600,
@@ -710,7 +721,7 @@ const domainQuarantine: Record<string, MockQuarantineItem[]> = {
       messageId: 'qmsg-20260918-0001', sender: 'promo@shady.example', recipients: ['billing@northwind.cn'],
       remoteAddress: '203.0.113.77', pluginId: 'mailserver-antivirus', pluginName: '病毒防护',
       reason: '附件命中高风险特征：Win32.Trojan.Generic', status: 'PendingReview',
-      quarantinedAt: iso(-128), reviewedBy: null, reviewedAt: null, reviewNote: null,
+      quarantinedAt: new Date(Date.now() + (-128) * 60_000).toISOString(), reviewedBy: null, reviewedAt: null, reviewNote: null,
       size: 7_340_032, internetMessageId: '<invoice-8812@shady.example>',
     },
     {
@@ -718,7 +729,7 @@ const domainQuarantine: Record<string, MockQuarantineItem[]> = {
       messageId: 'qmsg-20260918-0002', sender: 'noreply@spoofed-partner.test', recipients: ['support@northwind.cn'],
       remoteAddress: '198.51.100.203', pluginId: 'mailserver-spf', pluginName: 'SPF/DMARC 校验',
       reason: 'DMARC 对齐失败且发件域策略为 quarantine', status: 'PendingReview',
-      quarantinedAt: iso(-64), reviewedBy: null, reviewedAt: null, reviewNote: null,
+      quarantinedAt: new Date(Date.now() + (-64) * 60_000).toISOString(), reviewedBy: null, reviewedAt: null, reviewNote: null,
       size: 184_320, internetMessageId: '<billing-update@spoofed-partner.test>',
     },
     {
@@ -726,7 +737,7 @@ const domainQuarantine: Record<string, MockQuarantineItem[]> = {
       messageId: 'qmsg-20260917-0007', sender: 'macro-doc@unknown-sender.example', recipients: ['security@northwind.cn'],
       remoteAddress: '192.0.2.145', pluginId: 'mailserver-mime', pluginName: 'MIME 结构校验',
       reason: '宏文档附件，等待人工判定', status: 'PendingReview',
-      quarantinedAt: iso(-540), reviewedBy: null, reviewedAt: null, reviewNote: null,
+      quarantinedAt: new Date(Date.now() + (-540) * 60_000).toISOString(), reviewedBy: null, reviewedAt: null, reviewNote: null,
       size: 2_621_440, internetMessageId: '<quarterly-plan@unknown-sender.example>',
     },
     {
@@ -734,7 +745,7 @@ const domainQuarantine: Record<string, MockQuarantineItem[]> = {
       messageId: 'qmsg-20260916-0011', sender: 'newsletter@marketing.example', recipients: ['billing@northwind.cn'],
       remoteAddress: '203.0.113.19', pluginId: null, pluginName: null,
       reason: '命中内容过滤规则：批量营销内容', status: 'Released',
-      quarantinedAt: iso(-1980), reviewedBy: 'preview-admin', reviewedAt: iso(-1900),
+      quarantinedAt: new Date(Date.now() + (-1980) * 60_000).toISOString(), reviewedBy: 'preview-admin', reviewedAt: new Date(Date.now() + (-1900) * 60_000).toISOString(),
       reviewNote: '已确认业务伙伴正常订阅，放行。', size: 96_256, internetMessageId: '<weekly-42@marketing.example>',
     },
     {
@@ -742,7 +753,7 @@ const domainQuarantine: Record<string, MockQuarantineItem[]> = {
       messageId: 'qmsg-20260915-0003', sender: 'phish@credential-harvest.example', recipients: ['support@northwind.cn'],
       remoteAddress: '192.0.2.88', pluginId: 'mailserver-phishing', pluginName: '钓鱼检测',
       reason: '仿冒登录页面链接', status: 'Deleted',
-      quarantinedAt: iso(-3600), reviewedBy: 'preview-admin', reviewedAt: iso(-3500),
+      quarantinedAt: new Date(Date.now() + (-3600) * 60_000).toISOString(), reviewedBy: 'preview-admin', reviewedAt: new Date(Date.now() + (-3500) * 60_000).toISOString(),
       reviewNote: '确认为钓鱼邮件，直接删除。', size: 51_200, internetMessageId: '<verify-account@credential-harvest.example>',
     },
   ],
@@ -999,7 +1010,7 @@ function savePreviewCertificate(domain: MockDomain, source: MockDomainCertificat
   return record
 }
 
-let deliveryJobs: MockDeliveryJob[] = [
+let deliveryJobs: MockDeliveryJob[] = ([
   { id: '43ddc824-8c8c-40ab-a85b-06f44643ea11', sender: 'billing@northwind.cn', recipient: 'customer@outlook.com', status: 'Deferred', attempts: 2, nextAttemptAt: iso(2), lastError: '421 4.7.0 Remote server temporarily rate limited this sender', createdAt: iso(-38), updatedAt: iso(-6) },
   { id: 'c52f8b8d-27c5-40c1-8558-809190325a22', sender: 'notice@acme-mail.com', recipient: 'team@gmail.com', status: 'Failed', attempts: 5, nextAttemptAt: iso(-1), lastError: 'TLS policy validation failed: certificate name mismatch', createdAt: iso(-96), updatedAt: iso(-24) },
   { id: 'f319915b-e843-44bf-9f42-d248cbbb7b33', sender: 'support@northwind.cn', recipient: 'hello@studio.dev', status: 'Pending', attempts: 0, nextAttemptAt: iso(4), createdAt: iso(-3), updatedAt: iso(-3) },
@@ -1008,7 +1019,10 @@ let deliveryJobs: MockDeliveryJob[] = [
   { id: '5c223841-ec9e-420f-9160-c2714e8792fb', sender: 'alerts@northwind.cn', recipient: 'noc@legacy-a.example', status: 'Delivered', attempts: 2, nextAttemptAt: iso(-13), createdAt: iso(-19), updatedAt: iso(-13) },
   { id: '02eec0d4-f2a8-4198-a684-39b548d71c35', sender: 'reports@acme-mail.com', recipient: 'closed@example.org', status: 'Failed', attempts: 1, nextAttemptAt: iso(-16), lastError: '550 5.1.1 Recipient address rejected: user unknown', createdAt: iso(-18), updatedAt: iso(-16) },
   { id: '2ad54802-5574-4c31-a5d7-a8f61a2ff809', sender: 'newsletter@northwind.cn', recipient: 'blocked.invalid', status: 'Failed', attempts: 1, nextAttemptAt: iso(-35), lastError: '556 5.1.10 Recipient domain publishes Null MX', createdAt: iso(-36), updatedAt: iso(-35) },
-]
+] satisfies Omit<MockDeliveryJob, 'traceId' | 'internetMessageId'>[]).map((job, index) => {
+  const traceId = '91528013824000000' + index
+  return { ...job, traceId, internetMessageId: traceId + '@' + job.sender.split('@')[1] }
+})
 
 const deliveryAttempts: Record<string, MockDeliveryAttempt[]> = {
   '43ddc824-8c8c-40ab-a85b-06f44643ea11': [
@@ -1098,11 +1112,30 @@ function normalizePreviewRuleInput(
   return { conditions: normalizedConditions, actions: normalizedActions }
 }
 
+function byCreatedAt(left: { createdAt: string; id: string }, right: { createdAt: string; id: string }) {
+  return Date.parse(left.createdAt) - Date.parse(right.createdAt) || left.id.localeCompare(right.id)
+}
+
 function page<T>(items: T[], pageNumber: number, pageSize: number) {
   return { items: items.slice((pageNumber - 1) * pageSize, pageNumber * pageSize), page: pageNumber, pageSize, totalCount: items.length }
 }
 
+const previewSecuritySamples: MockAuditEntry[] = Array.from({ length: 32 }, (_, index) => {
+  const action = ['smtp.auth.failed', 'plugin.runtime.quarantine', 'firewall.create', 'smtp.sender.rejected'][index % 4]!
+  const content = ['SMTP 登录失败', '插件隔离邮件', '创建防火墙规则', 'SMTP 发件人被拒绝'][index % 4]!
+  const status = (['Failed', 'Warning', 'Succeeded', 'Failed'] as const)[index % 4]!
+  return {
+    id: `5ec00000-0000-4000-8000-${String(index).padStart(12, '0')}`, number: `SEC-${index + 1}`,
+    content, action, status, category: 'Security', actor: index % 2 ? 'preview-admin' : 'anonymous',
+    resource: index % 2 ? 'domain:northwind.cn' : 'account:billing@northwind.cn',
+    remoteAddress: index % 2 ? '198.51.100.17' : '192.0.2.24',
+    createdAt: new Date(Date.now() - (index * 37 + 3) * 60_000).toISOString(),
+    detail: content, changes: [], rawJson: '{}',
+  }
+})
+
 export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<T> {
+  if (path === '/quarantine/pending-count') return Object.values(domainQuarantine).flat().filter(q => q.status === 'PendingReview').length as T
   if (path.split('?')[0] === '/quarantine/domains') return domains.map(domain => ({ id: domain.id, name: domain.name })) as T
   const url = new globalThis.URL(path, 'http://preview.local')
   const method = (init.method || 'GET').toUpperCase()
@@ -1236,8 +1269,14 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     if (task.status === 'Running') throw new Error('任务正在运行，不能重复触发')
     const startedAt = new Date()
     const executionId = globalThis.crypto.randomUUID()
-    const processedCount = task.type === 'cleanup.recycle' ? 6 : 128
-    const releasedBytes = task.type.includes('cleanup') ? 48 * 1024 * 1024 : 0
+    let processedCount = task.type === 'cleanup.recycle' ? 6 : 128
+    if (task.type === 'task-history.cleanup') {
+      const before = previewTaskExecutions.length
+      const cutoff = startedAt.getTime() - 7 * 86400000
+      previewTaskExecutions = previewTaskExecutions.filter(row => row.status === 'Running' || !row.completedAt || Date.parse(row.completedAt) >= cutoff)
+      processedCount = before - previewTaskExecutions.length
+    }
+    const releasedBytes = task.type !== 'task-history.cleanup' && task.type.includes('cleanup') ? 48 * 1024 * 1024 : 0
     previewTaskExecutions = [{
       id: executionId, scheduledTaskId: task.id, status: 'Succeeded',
       startedAt: startedAt.toISOString(), completedAt: new Date(startedAt.getTime() + 2400).toISOString(),
@@ -1252,6 +1291,45 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
       requestId: `req-task-${Date.now()}`, relatedId: executionId, durationMilliseconds: 2400, createdAt: startedAt.toISOString(), changes: [],
     })
     return { executionId } as T
+  }
+  if (url.pathname === '/security/events' && method === 'GET') {
+    const kind = url.searchParams.get('kind')
+    const status = url.searchParams.get('status')
+    const search = url.searchParams.get('search')?.trim().toLowerCase()
+    const from = url.searchParams.get('from')
+    const kinds: Record<string, string[]> = {
+      login: ['smtp.auth.failed'], quarantine: ['plugin.runtime.quarantine', 'quarantine.release', 'quarantine.delete'],
+      firewall: ['firewall.create', 'firewall.update', 'firewall.delete'],
+      rejection: ['smtp.sender.rejected', 'plugin.runtime.reject'],
+    }
+    const rows = [...previewSecuritySamples, ...previewAuditEntries]
+      .filter(entry => Object.values(kinds).some(actions => actions.includes(entry.action))
+        && (!kind || kinds[kind]?.includes(entry.action))
+        && (!status || entry.status === status)
+        && (!search || [entry.remoteAddress, entry.resource, entry.actor].some(value => value?.toLowerCase().includes(search)))
+        && (!from || Date.parse(entry.createdAt) >= Date.parse(from)))
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+      .map(entry => ({ id: entry.id, content: entry.content, action: entry.action, status: entry.status, source: entry.remoteAddress ?? entry.actor, createdAt: entry.createdAt }))
+    return page(rows, Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
+  }
+  if (url.pathname === '/security/events/trend' && method === 'GET') {
+    const weekly = url.searchParams.get('days') === '7'
+    const step = weekly ? 86_400_000 : 3_600_000
+    const count = weekly ? 7 : 24
+    const latest = Math.floor(Date.now() / step) * step
+    const points = Array.from({ length: count }, (_, index) => {
+      const time = latest - (count - 1 - index) * step
+      const entries = previewSecuritySamples.filter(entry => {
+        const date = Date.parse(entry.createdAt)
+        return date >= time && date < time + step
+      })
+      return {
+        time: new Date(time).toISOString(),
+        loginFailures: entries.filter(entry => entry.action === 'smtp.auth.failed').length,
+        mailQuarantined: entries.filter(entry => entry.action === 'plugin.runtime.quarantine').length,
+      }
+    })
+    return points as T
   }
   if (url.pathname === '/audit' && method === 'GET') {
     const search = url.searchParams.get('search')?.trim().toLowerCase()
@@ -1276,7 +1354,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   }
   const auditDetailMatch = url.pathname.match(/^\/audit\/([^/]+)$/)
   if (auditDetailMatch && method === 'GET') {
-    const entry = previewAuditEntries.find(item => item.id === auditDetailMatch[1])
+    const entry = [...previewAuditEntries, ...previewSecuritySamples].find(item => item.id === auditDetailMatch[1])
     if (!entry) throw new Error('审计记录不存在')
     return structuredClone(entry) as T
   }
@@ -1287,7 +1365,8 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
       const filtered = previewAdmins.filter(admin =>
         (!search || admin.userName.toLowerCase().includes(search))
         && (!status || status === 'any' || (status === 'enabled' ? admin.isEnabled : !admin.isEnabled)))
-      return page(filtered, Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
+      filtered.sort(byCreatedAt)
+      return page(filtered.map(item => ({ ...item, ...grantScope(previewAdminGrants[item.id] ?? []) })), Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
     }
     if (method === 'POST') {
       const input = JSON.parse(String(init.body)) as { userName?: string; password?: string; isEnabled?: boolean; grants?: MockPermissionGrant[] }
@@ -1355,8 +1434,8 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
         if (status === 'expired') return !key.revokedAt && expired
         if (status === 'revoked') return Boolean(key.revokedAt)
         return true
-      }).sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id))
-      return page(structuredClone(filtered), Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
+      }).sort(byCreatedAt)
+      return page(filtered.map(item => ({ ...item, ...grantScope(previewApiKeyGrants[item.id] ?? []) })), Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
     }
     if (method === 'POST') {
       const input = JSON.parse(String(init.body)) as { name?: string; expiresAt?: string | null; grants?: MockPermissionGrant[] }
@@ -1402,6 +1481,20 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     key.prefix = secret.slice(0, 16)
     key.lastUsedAt = undefined
     return { id: key.id, apiKey: secret, expiresAt: key.expiresAt ?? null } as T
+  }
+  const apiKeyExpiryMatch = url.pathname.match(/^\/api-keys\/([^/]+)\/expiry$/)
+  if (apiKeyExpiryMatch && method === 'PUT') {
+    const key = previewApiKeys.find(item => item.id === apiKeyExpiryMatch[1])
+    if (!key) throw new Error('API Key 不存在')
+    if (key.revokedAt) throw new Error('已吊销的 API Key 无法修改到期时间。')
+    const { expiresAt } = JSON.parse(String(init.body)) as { expiresAt: string | null }
+    if (expiresAt === null) delete key.expiresAt
+    else {
+      const timestamp = Date.parse(expiresAt)
+      if (!Number.isFinite(timestamp) || timestamp <= Date.now()) throw new Error('到期时间必须晚于当前时间。')
+      key.expiresAt = new Date(timestamp).toISOString()
+    }
+    return undefined as T
   }
   const apiKeyMatch = url.pathname.match(/^\/api-keys\/([^/]+)$/)
   if (apiKeyMatch && method === 'DELETE') {
@@ -1692,24 +1785,36 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
       generatedAt: new Date().toISOString(),
     } as T
   }
+  if (url.pathname === '/system/info') {
+    return { hostName: 'mail-demo', operatingSystem: 'Linux', architecture: 'X64', processorCount: 4,
+      runtime: '.NET 10', version: '2.0.0', mode: 'all', databaseProvider: 'Sqlite',
+      startedAt: new Date(Date.now() - 86400000).toISOString() } as T
+  }
+  if (url.pathname === '/monitor') {
+    const minutes = Math.max(1, Math.min(24, Number(url.searchParams.get('hours')) || 24)) * 60
+    const end = Math.floor(Date.now() / 60000)
+    return Array.from({ length: minutes }, (_, i) => {
+      const t = end - minutes + i + 1
+      const wave = (Math.sin(t / 17) + 1) / 2
+      const burst = Math.pow(Math.max(0, Math.cos(t / 23)), 28)
+      return { at: new Date(t * 60000).toISOString(), cpu: Math.round(3 + 7 * wave + 32 * burst),
+        memory: Math.round(58 + 3 * wave), read: Math.trunc(18 + 460 * burst), write: Math.trunc(12 + 65 * wave),
+        receive: Math.trunc(30 + 285 * burst), send: Math.trunc(18 + 48 * wave) }
+    }) as T
+  }
   if (url.pathname === '/overview/traffic') {
     const days = Number(url.searchParams.get('days')) === 7 ? 7 : 1
     const now = Date.now()
-    const bucketCount = days === 1 ? 6 : 7
-    const duration = (days === 1 ? 4 : 24) * 60 * 60 * 1000
-    const attempts = Object.values(deliveryAttempts).flat()
+    const bucketCount = days === 1 ? 96 : 168
+    const duration = days * 86400000 / bucketCount
     const buckets = Array.from({ length: bucketCount }, (_, index) => {
-      const from = new Date(now - (bucketCount - index) * duration)
-      const to = new Date(now - (bucketCount - index - 1) * duration)
-      const inRange = (value: string) => new Date(value) >= from && new Date(value) < to
-      const matching = attempts.filter(attempt => inRange(attempt.createdAt))
-      return {
-        from: from.toISOString(), to: to.toISOString(),
-        storedMessages: deliveryJobs.filter(job => inRange(job.createdAt)).length,
-        delivered: matching.filter(attempt => attempt.succeeded).length,
-        temporaryFailures: matching.filter(attempt => !attempt.succeeded && !attempt.permanentFailure).length,
-        permanentFailures: matching.filter(attempt => !attempt.succeeded && attempt.permanentFailure).length,
-      }
+      const from = now - (bucketCount - index) * duration
+      const daily = (1 + Math.sin(from / 86400000 * 2 * Math.PI)) / 2
+      const spike = Math.pow(Math.max(0, Math.cos(index * 0.19)), 20)
+      const incoming = Math.round(12 + 40 * daily + 95 * spike)
+      return { from: new Date(from).toISOString(), to: new Date(from + duration).toISOString(),
+        storedMessages: incoming, delivered: Math.round(incoming * 0.83),
+        temporaryFailures: Math.round(7 * spike), permanentFailures: Math.round(2 * spike) }
     })
     return { days, generatedAt: new Date(now).toISOString(), p95DeliveryMilliseconds: 1842, buckets } as T
   }
@@ -1733,7 +1838,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
       (!search || domain.name.includes(search) || domain.mailHostName.includes(search))
       && (active === null || domain.isActive === (active === 'true'))
       && (!dnsStatus || domain.dnsStatus === dnsStatus))
-    return page(filtered, Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
+    return page(filtered.sort(byCreatedAt), Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
   }
 
   if (url.pathname === '/domains' && method === 'POST') {
@@ -1834,7 +1939,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     const query = (url.searchParams.get('query') ?? '').trim().toLowerCase()
     const currentPage = Number(url.searchParams.get('page') || 1), size = Number(url.searchParams.get('pageSize') || 20)
     const resource = directoryMatch[2] ?? ''
-    if (!resource) return { domainName: domain.name, canReadDomain: true, canReadAccounts: true, canReadAliases: true, canManageAccounts: true, canManageAliases: true } as T
+    if (!resource) return { domainName: domain.name, domainQuotaBytes: domain.quotaBytes, canReadDomain: true, canReadAccounts: true, canReadAliases: true, canManageAccounts: true, canManageAliases: true } as T
     if (resource === 'targets') return page(accounts.filter(row => row.isEnabled && row.address.toLowerCase().includes(query)).map(({ id, address }) => ({ id, address })), currentPage, 20) as T
     if (resource === 'aliases') {
       const accountId = url.searchParams.get('accountId'), pending = url.searchParams.get('pending') === 'true'
@@ -2398,26 +2503,33 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   const domainAuditMatch = url.pathname.match(/^\/domains\/([^/]+)\/audit$/)
   if (domainAuditMatch && method === 'GET') {
     if (!domains.some(candidate => candidate.id === domainAuditMatch[1])) throw new Error('邮件域不存在')
-    return structuredClone(domainAuditEntries[domainAuditMatch[1]!] ?? []) as T
+    const labels: Record<string, string> = {
+      'domain.certificate.upload': '上传域证书', 'domain.dns.update': '更新 DNS 策略',
+      'domain.create': '创建邮件域', 'alias.create': '创建别名', 'account.create': '创建邮箱',
+      'domain.update': '编辑邮件域', 'domain.quota.update': '更新域配额'
+    }
+    return (domainAuditEntries[domainAuditMatch[1]!] ?? []).map(row => ({
+      ...row, actionLabel: labels[row.action] ?? previewAuditEntries.find(event => event.action === row.action)?.content ?? row.action
+    })) as T
   }
 
   const quarantineListMatch = url.pathname.match(/^\/domains\/([^/]+)\/quarantine$/)
-  if (quarantineListMatch && method === 'GET') {
-    if (!domains.some(candidate => candidate.id === quarantineListMatch[1])) throw new Error('邮件域不存在')
+  if ((url.pathname === '/quarantine' || quarantineListMatch) && method === 'GET') {
+    const domainId = quarantineListMatch?.[1] ?? url.searchParams.get('domainId')
+    if (domainId && !domains.some(candidate => candidate.id === domainId)) throw new Error('邮件域不存在')
     const search = url.searchParams.get('search')?.trim().toLowerCase()
     const status = url.searchParams.get('status')
-    const rows = (domainQuarantine[quarantineListMatch[1]!] ?? []).filter(entry =>
-      (!search || entry.sender.toLowerCase().includes(search) || entry.recipients.join(' ').toLowerCase().includes(search) || entry.reason.toLowerCase().includes(search))
-      && (!status || entry.status === status))
-    // 契约与后端 PagedQuarantineResult 对齐：分页字段名是 total，不是 totalCount。
+    const from = url.searchParams.get('from')
+    const rows = (domainId ? domainQuarantine[domainId] ?? [] : Object.values(domainQuarantine).flat())
+      .filter(entry =>
+        (!search || [entry.sender, ...entry.recipients, entry.reason, entry.pluginName, entry.pluginId]
+          .some(value => value?.toLowerCase().includes(search)))
+        && (!status || entry.status === status)
+        && (!from || Date.parse(entry.quarantinedAt) >= Date.parse(from)))
+      .sort((left, right) => Date.parse(right.quarantinedAt) - Date.parse(left.quarantinedAt))
     const pageNumber = Number(url.searchParams.get('page') || 1)
     const pageSize = Number(url.searchParams.get('pageSize') || 20)
-    return {
-      items: rows.slice((pageNumber - 1) * pageSize, pageNumber * pageSize),
-      page: pageNumber,
-      pageSize,
-      total: rows.length,
-    } as T
+    return { items: rows.slice((pageNumber - 1) * pageSize, pageNumber * pageSize), page: pageNumber, pageSize, total: rows.length } as T
   }
 
   const quarantineRawMatch = url.pathname.match(/^\/domains\/([^/]+)\/quarantine\/([^/]+)\/raw$/)
@@ -2470,7 +2582,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     const scope = url.searchParams.get('scope')
     const suffix = '@' + domain.name
     const filtered = deliveryJobs.filter(job => (job.sender.endsWith(suffix) || job.recipient.endsWith(suffix)))
-      .filter(job => (!search || job.sender.toLowerCase().includes(search) || job.recipient.toLowerCase().includes(search) || job.lastError?.toLowerCase().includes(search))
+      .filter(job => (!search || job.traceId === search || job.id === search || job.internetMessageId === search.replace(/^message-id:\s*/i, '').replace(/^<|>$/g, '') || job.sender.toLowerCase().includes(search) || job.recipient.toLowerCase().includes(search) || job.lastError?.toLowerCase().includes(search))
         && (!status || job.status === status)
         && (scope !== 'Active' || job.status !== 'Delivered')
         && (scope !== 'History' || job.status === 'Delivered')
@@ -2483,19 +2595,20 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   if (domainQueueRawMatch && method === 'GET') {
     const job = deliveryJobs.find(item => item.id === domainQueueRawMatch[2])
     if (!job) throw new Error('投递任务不存在')
+    const headersOnly = url.searchParams.get('headersOnly') === 'true'
     return {
       deliveryJobId: job.id,
-      fileName: 'delivery-' + job.id.replaceAll('-', '') + '.eml',
+      fileName: 'delivery-' + job.id.replaceAll('-', '') + (headersOnly ? '-headers.txt' : '.eml'),
       content: [
         'From: ' + job.sender,
         'To: ' + job.recipient,
         'Date: ' + new Date(job.createdAt).toUTCString(),
-        'Message-ID: <' + job.id + '@mailserver.preview>',
+        'Message-ID: <' + job.internetMessageId + '>',
         'Subject: MailServer preview delivery message',
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=utf-8',
         '',
-        'This is a redacted preview message body. Production content is read from the configured message store.',
+        ...(headersOnly ? [] : ['This is a redacted preview message body.']),
       ].join('\r\n'),
     } as T
   }
@@ -2570,7 +2683,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     const status = url.searchParams.get('status')
     const scope = url.searchParams.get('scope')
     const filtered = deliveryJobs.filter(job =>
-      (!search || job.sender.toLowerCase().includes(search) || job.recipient.toLowerCase().includes(search) || job.lastError?.toLowerCase().includes(search))
+      (!search || job.traceId === search || job.id === search || job.internetMessageId === search.replace(/^message-id:\s*/i, '').replace(/^<|>$/g, '') || job.sender.toLowerCase().includes(search) || job.recipient.toLowerCase().includes(search) || job.lastError?.toLowerCase().includes(search))
       && (!status || job.status === status)
       && (scope !== 'Active' || job.status !== 'Delivered')
       && (scope !== 'History' || job.status === 'Delivered')
@@ -2595,19 +2708,20 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   if (rawMatch && method === 'GET') {
     const job = deliveryJobs.find(item => item.id === rawMatch[1])
     if (!job) throw new Error('投递任务不存在')
+    const headersOnly = url.searchParams.get('headersOnly') === 'true'
     return {
       deliveryJobId: job.id,
-      fileName: `delivery-${job.id.replaceAll('-', '')}.eml`,
+      fileName: `delivery-${job.id.replaceAll('-', '')}${headersOnly ? '-headers.txt' : '.eml'}`,
       content: [
         `From: ${job.sender}`,
         `To: ${job.recipient}`,
         `Date: ${new Date(job.createdAt).toUTCString()}`,
-        `Message-ID: <${job.id}@mailserver.preview>`,
+        `Message-ID: <${job.internetMessageId}>`,
         'Subject: MailServer preview delivery message',
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=utf-8',
         '',
-        'This is a redacted preview message body. Production content is read from the configured message store.',
+        ...(headersOnly ? [] : ['This is a redacted preview message body.']),
       ].join('\r\n'),
     } as T
   }

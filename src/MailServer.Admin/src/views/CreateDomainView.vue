@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ApiError, api, jsonBody } from '../lib/api'
@@ -11,7 +12,6 @@ const { can } = usePermission()
 
 const form = ref({ name: '', dkimSelector: '' })
 const saving = ref(false)
-const error = ref('')
 const fieldErrors = ref<Record<string, string>>({})
 const touched = ref({ name: false, dkimSelector: false })
 const submitted = ref(false)
@@ -37,8 +37,8 @@ watch(() => dirty.value || saving.value, enabled => {
   if (enabled) globalThis.addEventListener('beforeunload', beforeUnload)
   else globalThis.removeEventListener('beforeunload', beforeUnload)
 }, { immediate: true })
-watch(() => form.value.name, () => { delete fieldErrors.value.name; error.value = '' })
-watch(() => form.value.dkimSelector, () => { delete fieldErrors.value.dkimSelector; error.value = '' })
+watch(() => form.value.name, () => { delete fieldErrors.value.name; })
+watch(() => form.value.dkimSelector, () => { delete fieldErrors.value.dkimSelector; })
 
 onBeforeRouteLeave(() => submitted.value || (!saving.value && (!dirty.value || globalThis.confirm('尚未创建邮件域，离开后已填写的内容将丢失。确定离开吗？'))))
 onBeforeUnmount(() => globalThis.removeEventListener('beforeunload', beforeUnload))
@@ -54,7 +54,6 @@ function validate() {
 async function submit() {
   if (!validate()) return
   saving.value = true
-  error.value = ''
   try {
     const created = await api<{ id: string }>('/domains', {
       method: 'POST',
@@ -73,7 +72,7 @@ async function submit() {
         if (messages[0]) fieldErrors.value[field] = messages[0]
       }
     }
-    error.value = cause instanceof Error ? cause.message : '创建域失败'
+    showNotification('error', cause instanceof Error ? cause.message : '创建域失败')
   } finally {
     saving.value = false
   }
@@ -81,21 +80,14 @@ async function submit() {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/domains">域与邮箱</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>添加邮件域</span>
-  </div>
-
-  <PageHeader title="添加邮件域" description="创建新的邮件域并配置基础的 Direct MX 投递参数">
+  <PageHeader title="添加邮件域">
     <v-btn variant="outlined" prepend-icon="mdi-arrow-left" to="/domains" :disabled="saving">返回列表</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
 
   <v-card flat class="panel create-form-card">
     <div class="panel-head">
-      <div><h2>基础信息</h2><p>域名创建后即可进行 DNS 检查与邮箱管理</p></div>
+      <div><h2>基础信息</h2></div>
     </div>
     <div class="create-form-body">
       <v-form @submit.prevent="submit">
@@ -123,7 +115,7 @@ async function submit() {
 
         <v-alert type="info" variant="tonal" class="mb-5">域创建后，请前往“DNS 与安全”生成 DKIM 密钥并发布 MX、SPF、DKIM、DMARC 记录。检查失败只会持续告警，不会阻止 Direct MX 外发。</v-alert>
 
-        <dl v-if="!nameError" class="create-preview mb-5"><div><dt>邮件域</dt><dd>{{ normalizedName }}</dd></div><div><dt>默认邮件主机</dt><dd>mail.{{ normalizedName }}</dd></div><div><dt>初始状态</dt><dd>启用 · Direct MX 待检查</dd></div></dl>
+        <dl v-if="!nameError" class="create-preview mb-5"><div><dt>邮件域</dt><dd>{{ normalizedName }}</dd></div><div><dt>默认邮件主机</dt><dd>mail.{{ normalizedName }}</dd></div><div><dt>初始状态</dt><dd>启用，Direct MX 待检查</dd></div></dl>
 
         <div class="create-form-actions">
           <v-spacer />

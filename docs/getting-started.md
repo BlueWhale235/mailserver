@@ -80,6 +80,8 @@ mailserver db update
 
 ## 数据库
 
+在终端运行 `mailserver init --provider MySql`，按提示依次填写主机、端口、数据库名、用户名和密码。前四项可按回车使用默认值 `localhost`、`3306`、`mailserver`、`mailserver`。密码输入时隐藏，直接回车表示空密码。使用自定义 TLS 参数或自动化部署时，可通过 `--connection` 提供完整连接字符串。
+
 配置格式：
 
 ```json

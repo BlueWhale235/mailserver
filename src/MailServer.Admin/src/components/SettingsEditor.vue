@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api, jsonBody } from '../lib/api'
@@ -11,8 +12,7 @@ const values = ref<Record<string, string | number | boolean>>({})
 const baseline = ref('')
 const ready = ref(false)
 const busy = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 const dirty = computed(() => ready.value && JSON.stringify(values.value) !== baseline.value)
 function accept(data: Record<string, unknown>) {
   values.value = Object.fromEntries(props.fields.map(f => {
@@ -28,7 +28,7 @@ async function load() {
   catch (e) { error.value = e instanceof Error ? e.message : '加载失败' }
   finally { busy.value = false }
 }
-function reset() { values.value = JSON.parse(baseline.value); notice.value = ''; error.value = '' }
+function reset() { values.value = JSON.parse(baseline.value); error.value = '' }
 async function save() {
   if (busy.value) return
   const payload: Record<string, unknown> = {}
@@ -39,8 +39,8 @@ async function save() {
     }
     payload[field.key] = field.type === 'number' ? Number(value) : field.type === 'list' ? String(value).split('\n').map(v => v.trim()).filter(Boolean) : value
   }
-  busy.value = true; error.value = ''; notice.value = ''
-  try { accept(await api<Record<string, unknown>>(props.endpoint, { method: 'PUT', body: jsonBody(payload) })); notice.value = '设置已保存' }
+  busy.value = true; error.value = ''
+  try { accept(await api<Record<string, unknown>>(props.endpoint, { method: 'PUT', body: jsonBody(payload) })); showNotification('success', '设置已保存') }
   catch (e) { error.value = e instanceof Error ? e.message : '保存失败' }
   finally { busy.value = false }
 }
@@ -50,8 +50,7 @@ onMounted(load)
 <template>
   <section class="panel pa-6 mb-5">
     <h2 class="text-h6 mb-5">{{ title }}</h2>
-    <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}<v-btn v-if="!ready" variant="text" @click="load">重试</v-btn></v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mb-4">{{ notice }}</v-alert>
+    <v-btn v-if="error && !ready" variant="text" @click="load">重试</v-btn>
     <v-progress-linear v-if="busy" indeterminate class="mb-4"/>
     <v-form v-if="ready" @submit.prevent="save">
       <div style="max-width: 880px">

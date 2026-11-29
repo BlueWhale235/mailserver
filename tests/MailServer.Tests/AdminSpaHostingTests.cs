@@ -28,12 +28,12 @@ public sealed class AdminSpaHostingTests
         Assert.NotNull(stream);
         using var reader = new StreamReader(stream);
         var html = reader.ReadToEnd();
-        var assets = Regex.Matches(html, "(?:src|href)=[\"'](?<path>/admin/assets/[^\"']+)[\"']")
+        var assets = Regex.Matches(html, "(?:src|href)=[\"'](?<path>\\./assets/[^\"']+)[\"']")
             .Select(match => match.Groups["path"].Value)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         Assert.NotEmpty(assets);
-        Assert.All(assets, path => Assert.Contains(prefix + path.TrimStart('/'), resources));
+        Assert.All(assets, path => Assert.Contains(prefix + "admin/" + path[2..], resources));
     }
 
     [Fact]
@@ -52,12 +52,14 @@ public sealed class AdminSpaHostingTests
         var exception = Assert.Throws<InvalidOperationException>(() =>
             StaticWebAssetExtraction.ValidateAdminBundle(bundle.WebRoot));
 
-        Assert.Contains("/admin/assets/app.js", exception.Message, StringComparison.Ordinal);
-        Assert.Contains("/admin/assets/app.css", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("./assets/app.js", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("./assets/app.css", exception.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task AdminSpaFallback_Returns404ForMissingFilesAndHtmlForClientRoutes()
+    [Theory]
+    [InlineData("")]
+    [InlineData("/ops/test")]
+    public async Task AdminSpaFallback_Returns404ForMissingFilesAndHtmlForClientRoutes(string prefix)
     {
         using var bundle = AdminBundle.Create(includeAssets: true);
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -65,9 +67,11 @@ public sealed class AdminSpaHostingTests
             EnvironmentName = Environments.Development
         });
         builder.WebHost.UseKestrel().UseUrls("http://127.0.0.1:0");
+        builder.Configuration["AdminServer:PathBase"] = prefix;
         await using var app = builder.Build();
         app.Environment.WebRootPath = bundle.WebRoot;
         app.Environment.WebRootFileProvider = new PhysicalFileProvider(bundle.WebRoot);
+        app.UseAdminPathBase();
         app.UseStaticFiles(new StaticFileOptions
         {
             FileProvider = app.Environment.WebRootFileProvider
@@ -81,9 +85,15 @@ public sealed class AdminSpaHostingTests
         var address = Assert.Single(addresses!);
         using var client = new HttpClient { BaseAddress = new Uri(address) };
 
-        var script = await client.GetAsync("/admin/assets/app.js");
-        var missingScript = await client.GetAsync("/admin/assets/missing.js");
-        var clientRoute = await client.GetAsync("/admin/domains/example.test");
+        var script = await client.GetAsync(prefix + "/admin/assets/app.js");
+        var missingScript = await client.GetAsync(prefix + "/admin/assets/missing.js");
+        var clientRoute = await client.GetAsync(prefix + "/admin/domains/example.test");
+        Assert.Contains($"<base href=\"{prefix}/admin/\"", await clientRoute.Content.ReadAsStringAsync());
+        if (prefix.Length > 0)
+        {
+            foreach (var path in new[] { "/admin/assets/app.js", "/admin/login", prefix + "x/admin/login" })
+                Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(path)).StatusCode);
+        }
 
         Assert.Equal(System.Net.HttpStatusCode.OK, script.StatusCode);
         Assert.Equal("text/javascript", script.Content.Headers.ContentType?.MediaType);
@@ -108,8 +118,9 @@ public sealed class AdminSpaHostingTests
                 Path.Combine(adminRoot, "index.html"),
                 """
                 <!doctype html>
-                <script type="module" src="/admin/assets/app.js"></script>
-                <link rel="stylesheet" href="/admin/assets/app.css">
+                <base href="/admin/" />
+                <script type="module" src="./assets/app.js"></script>
+                <link rel="stylesheet" href="./assets/app.css">
                 """);
 
             if (includeAssets)

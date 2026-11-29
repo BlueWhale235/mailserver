@@ -22,7 +22,9 @@ TestResults/
 
 # Runtime data and local configuration
 data/
+/cache/
 mailserver.json
+relay.json
 .env
 .env.*
 !.env.example
@@ -70,8 +72,6 @@ login-redesign-check.png
 .qa-vite.log
 
 # other files
-frontend_design.md
-下拉菜单.txt
 logs/
 todolist/
 .todolist

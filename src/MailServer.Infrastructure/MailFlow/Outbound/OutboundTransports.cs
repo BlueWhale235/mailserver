@@ -496,6 +496,8 @@ internal static class OutboundMessage
     {
         using var performance = PerformanceTelemetry.Stage("mime.parse-and-sign");
         var message = await MimeMessage.LoadAsync(content, persistent, cancellationToken);
+        if (message.MessageId is null && job?.Message?.InternetMessageId is { } storedMessageId)
+            message.MessageId = storedMessageId;
         var hasSenderDomain = AddressParser.TrySplit(sender, out _, out var domainName);
         var hasForwardingTrace = job?.OriginRuleId is not null && job.ForwardDepth > 0 && srs is not null;
         if (!hasSenderDomain && !hasForwardingTrace)

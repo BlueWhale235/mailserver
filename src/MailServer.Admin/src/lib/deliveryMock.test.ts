@@ -4,6 +4,18 @@ import type { DeliveryAttempt, DeliveryBatchResult, DeliveryJob, DeliverySummary
 beforeEach(() => vi.resetModules())
 
 describe('delivery preview contract', () => {
+  it('finds delivered mail by both trace and copied header IDs and previews only headers', async () => {
+    const { mockApi } = await import('./mockApi')
+    const { items: [job] } = await mockApi<PagedResult<DeliveryJob>>('/queues?scope=History')
+    for (const search of [job!.traceId!, `Message-ID: <${job!.internetMessageId}>`]) {
+      const result = await mockApi<PagedResult<DeliveryJob>>('/queues?scope=Any&search=' + encodeURIComponent(search))
+      expect(result.items.map(row => row.id)).toEqual([job!.id])
+    }
+    const raw = await mockApi<{ content: string }>(`/queues/${job!.id}/raw?headersOnly=true`)
+    expect(raw.content).toContain(`Message-ID: <${job!.internetMessageId}>`)
+    expect(raw.content).not.toContain('redacted preview message body')
+  })
+
   it('returns per-item outcomes and blocks duplicate retry and processing deletion', async () => {
     const { mockApi } = await import('./mockApi')
     const jobs = (await mockApi<PagedResult<DeliveryJob>>('/queues')).items

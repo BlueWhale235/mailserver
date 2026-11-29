@@ -125,7 +125,7 @@ describe('domain list search clearing', () => {
     expect(dialog.text()).toContain('two.example')
     expect(dialog.text()).toContain('即将删除 2 个邮件域')
     expect(dialog.text()).toContain('1 个仍在运行')
-    expect(dialog.text()).toContain('运行中，不能删除')
+    expect(dialog.text()).toContain('已启用，请先停用')
     expect(dialog.find('input:not([type="checkbox"])').exists()).toBe(false)
     expect(dialog.findAll('button').find(button => button.text().trim() === '确认删除')!.attributes('disabled')).toBeDefined()
   })

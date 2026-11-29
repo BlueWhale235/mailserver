@@ -19,11 +19,11 @@ public sealed class SwaggerAuthorizationOperationFilter : IOperationFilter
         [
             new OpenApiSecurityRequirement
             {
-                [new OpenApiSecuritySchemeReference("Bearer", null, null)] = []
+                [new OpenApiSecuritySchemeReference("Bearer", context.Document)] = []
             },
             new OpenApiSecurityRequirement
             {
-                [new OpenApiSecuritySchemeReference("ApiKey", null, null)] = []
+                [new OpenApiSecuritySchemeReference("ApiKey", context.Document)] = []
             }
         ];
     }

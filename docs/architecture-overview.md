@@ -78,3 +78,16 @@ flowchart TB
 
 - **拆分部署**：分别运行 API、SMTP、IMAP 和 Worker 服务，适合生产环境与独立扩缩容。
 - **便携单进程**：通过 CLI 的 `run all` 统一加载协议服务、管理端、投递和维护后台任务，适合单机或轻量部署。
+
+## 按功能查找代码
+
+| 要修改的行为 | 从这里开始 |
+| --- | --- |
+| SMTP 命令、会话和 DATA 响应 | [SmtpServer](../src/MailServer.Smtp/SmtpServer.cs) |
+| 收信后分发给本地邮箱或加入外发队列 | [InboundMessageService](../src/MailServer.Infrastructure/MailFlow/Inbound/InboundMessageService.cs) |
+| 外发任务的重试和状态转换 | [DeliveryQueue](../src/MailServer.Infrastructure/MailFlow/Outbound/DeliveryQueue.cs) 管理队列，[DeliveryWorker](../src/MailServer.Worker/DeliveryWorker.cs) 执行任务 |
+| 账号认证、登录缓存与失效 | [Accounts](../src/MailServer.Infrastructure/Accounts/)，从 [AccountLoginCache](../src/MailServer.Infrastructure/Accounts/AccountLoginCache.cs) 查看缓存读写 |
+| 邮箱文件夹与邮件正文存储 | [Mailboxes](../src/MailServer.Infrastructure/Mailboxes/) |
+| 管理后台的域名操作 | [AdminApplicationService.Domains](../src/MailServer.Infrastructure/Administration/AdminApplicationService.Domains.cs) 处理管理请求，[Domains](../src/MailServer.Infrastructure/Domains/) 实现 DNS 与证书功能 |
+| 管理后台的仪表盘、防火墙或账号操作 | [Administration](../src/MailServer.Infrastructure/Administration/) 下对应的 Dashboard、Firewall、Accounts 分文件 |
+| 数据库实体映射、服务接口对应的实现 | [MailDbContext](../src/MailServer.Infrastructure/Persistence/MailDbContext.cs) 定义映射，[DependencyInjection](../src/MailServer.Infrastructure/DependencyInjection.cs) 注册服务 |

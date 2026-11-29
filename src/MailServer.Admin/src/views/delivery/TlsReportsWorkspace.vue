@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification } from '../../lib/notifications'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../../lib/api'
 import StatusPill from '../../components/StatusPill.vue'
@@ -6,11 +7,14 @@ import { usePermission } from '../../composables/usePermission'
 import { formatDate, shortId, tlsReportStatusPresentation } from './deliveryPresentation'
 import type { PagedResult, TlsReportDelivery, TlsReportDeliveryDetail, TlsReportStatus } from './types'
 
-const props = defineProps<{ refreshKey: number }>()
+const props = defineProps<{ refreshKey?: number }>()
 const { can } = usePermission()
 const rows = ref<TlsReportDelivery[]>([])
 const search = ref<string | null>('')
+const searchText = computed(() => search.value?.trim() ?? '')
 const status = ref<TlsReportStatus | null>(null)
+const appliedFilters = ref<{ search: string; status: TlsReportStatus | null }>({ search: '', status: null })
+const filtersChanged = computed(() => searchText.value !== appliedFilters.value.search || status.value !== appliedFilters.value.status)
 const page = ref(1)
 const pageSize = 20
 const totalCount = ref(0)
@@ -18,12 +22,9 @@ const loading = ref(false)
 const actionId = ref('')
 const retryTarget = ref<TlsReportDelivery | null>(null)
 const retryKey = ref('')
-const error = ref('')
-const notice = ref('')
 const detailOpen = ref(false)
 const detailLoading = ref(false)
 const detail = ref<TlsReportDeliveryDetail | null>(null)
-let searchTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 let loadVersion = 0
 let detailVersion = 0
 
@@ -39,15 +40,14 @@ const statusItems = [
 
 function queryString() {
   const query = new globalThis.URLSearchParams({ page: String(page.value), pageSize: String(pageSize) })
-  if (search.value?.trim()) query.set('search', search.value.trim())
-  if (status.value) query.set('status', status.value)
+  if (appliedFilters.value.search) query.set('search', appliedFilters.value.search)
+  if (appliedFilters.value.status) query.set('status', appliedFilters.value.status)
   return query.toString()
 }
 
 async function load() {
   const version = ++loadVersion
   loading.value = true
-  error.value = ''
   try {
     const result = await api<PagedResult<TlsReportDelivery>>(`/delivery/tls-reports?${queryString()}`)
     if (version !== loadVersion) return
@@ -58,7 +58,7 @@ async function load() {
     if (version !== loadVersion) return
     rows.value = []
     totalCount.value = 0
-    error.value = cause instanceof Error ? cause.message : 'TLS 报告加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : 'TLS 报告加载失败')
   } finally { if (version === loadVersion) loading.value = false }
 }
 
@@ -67,19 +67,16 @@ async function openDetail(report: TlsReportDelivery) {
   detailOpen.value = true
   detailLoading.value = true
   detail.value = null
-  error.value = ''
   try {
     const result = await api<TlsReportDeliveryDetail>(`/delivery/tls-reports/${report.id}`)
     if (version === detailVersion) detail.value = result
   }
-  catch (cause) { if (version === detailVersion) { error.value = cause instanceof Error ? cause.message : 'TLS 报告详情加载失败'; detailOpen.value = false } }
+  catch (cause) { if (version === detailVersion) { showNotification('error', cause instanceof Error ? cause.message : 'TLS 报告详情加载失败'); detailOpen.value = false } }
   finally { if (version === detailVersion) detailLoading.value = false }
 }
 
 function retry(report: TlsReportDelivery) {
   if (!canManage.value || !['Failed', 'Retrying'].includes(report.status) || actionId.value) return
-  error.value = ''
-  notice.value = ''
   retryTarget.value = report
   retryKey.value = globalThis.crypto.randomUUID()
 }
@@ -88,18 +85,16 @@ async function confirmRetry() {
   const report = retryTarget.value
   if (!report || actionId.value) return
   actionId.value = report.id
-  error.value = ''
-  notice.value = ''
   try {
     const result = await api<{ scheduled: boolean; replayed: boolean }>(`/delivery/tls-reports/${report.id}/retry`, {
       method: 'POST', headers: { 'Idempotency-Key': retryKey.value },
     })
-    notice.value = result.scheduled
+    showNotification('success', result.scheduled
       ? `已安排重新发送 ${report.policyDomain} 的 TLS 报告`
-      : result.replayed ? '这次重试请求已处理，无需重复提交' : '该报告已经安排投递'
+      : result.replayed ? '这次重试请求已处理，无需重复提交' : '该报告已经安排投递')
     retryTarget.value = null
     await load()
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'TLS 报告重试失败' }
+  } catch (cause) { showNotification('error', cause instanceof Error ? cause.message : 'TLS 报告重试失败') }
   finally { actionId.value = '' }
 }
 
@@ -113,33 +108,42 @@ function downloadJson() {
   globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(url), 0)
 }
 
-watch(search, () => {
-  ++loadVersion
-  globalThis.clearTimeout(searchTimer)
-  searchTimer = globalThis.setTimeout(resetPageAndLoad, 350)
-})
+function applyFilters() {
+  if (!filtersChanged.value) return
+  appliedFilters.value = { search: searchText.value, status: status.value }
+  resetPageAndLoad()
+}
+
+function resetFilters() {
+  search.value = ''
+  status.value = null
+  appliedFilters.value = { search: '', status: null }
+  resetPageAndLoad()
+}
+
 function resetPageAndLoad() {
   if (page.value !== 1) page.value = 1
   else void load()
 }
-watch(status, resetPageAndLoad)
 watch(page, () => { void load() })
 watch(detailOpen, value => { if (!value) ++detailVersion })
 watch(() => props.refreshKey, () => { void load() })
 onMounted(load)
-onBeforeUnmount(() => { ++loadVersion; ++detailVersion; globalThis.clearTimeout(searchTimer) })
+onBeforeUnmount(() => { ++loadVersion; ++detailVersion })
 </script>
 
 <template>
   <section class="panel table-panel tls-report-workspace">
     <div class="panel-head tls-report-head"><div><h2>TLS 聚合报告</h2><p>查看 RFC 8460 报告的生成周期、目标 URI 和投递结果。</p></div><v-btn icon="mdi-refresh" variant="text" aria-label="刷新 TLS 报告" :loading="loading" @click="load" /></div>
-    <v-alert v-if="error" type="error" variant="tonal" class="mx-4 mb-3" closable @click:close="error = ''">{{ error }}</v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mx-4 mb-3" closable @click:close="notice = ''">{{ notice }}</v-alert>
     <div class="tls-report-note"><v-icon>mdi-shield-check-outline</v-icon><p><b>报告聚合传输安全结果，不包含邮件正文</b><span>包括 TLS 会话计数、策略和失败原因；报告可能包含管理员联系地址。</span></p></div>
     <div class="table-toolbar">
-      <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索策略域、报告 URI 或错误" hide-details density="compact" clearable />
+      <v-text-field v-model="search" prepend-inner-icon="mdi-magnify" placeholder="搜索策略域、报告 URI 或错误" hide-details density="compact" clearable @keyup.enter="applyFilters" />
       <v-select v-model="status" :items="statusItems" hide-details density="compact" />
       <v-spacer /><span class="text-caption text-medium-emphasis">共 {{ totalCount }} 份报告</span>
+      <div class="d-flex ga-2">
+        <v-btn variant="text" size="small" :disabled="!filtersChanged && !appliedFilters.search && !appliedFilters.status" @click="resetFilters">重置筛选</v-btn>
+        <v-btn color="primary" size="small" :disabled="!filtersChanged" @click="applyFilters">应用筛选</v-btn>
+      </div>
     </div>
     <div class="tls-table-scroll">
       <v-table class="tls-table">
@@ -166,7 +170,6 @@ onBeforeUnmount(() => { ++loadVersion; ++detailVersion; globalThis.clearTimeout(
     <v-card>
       <v-card-title>确认重试 TLS 报告</v-card-title>
       <v-card-text>将重新安排向 {{ retryTarget?.reportUri }} 发送 {{ retryTarget?.policyDomain }} 的 TLS 聚合报告。</v-card-text>
-      <v-alert v-if="error" type="error" variant="tonal" class="mx-4 mb-2">{{ error }}</v-alert>
       <v-card-actions><v-spacer /><v-btn variant="text" :disabled="!!actionId" @click="retryTarget = null">取消</v-btn><v-btn color="primary" :loading="!!actionId" @click="confirmRetry">确认重试</v-btn></v-card-actions>
     </v-card>
   </v-dialog>

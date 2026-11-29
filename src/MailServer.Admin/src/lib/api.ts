@@ -38,7 +38,8 @@ let csrfToken: string | null = null
 /** 网络层失败与后端返回的错误统一成 ApiError，调用方无需区分异常类型。 */
 async function request(input: string, init?: RequestInit): Promise<Response> {
   try {
-    return await fetch(input, init)
+    const url = new URL('..' + input, document.baseURI)
+    return await fetch(url.pathname + url.search, init)
   } catch {
     const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes((init?.method || 'GET').toUpperCase())
     throw new ApiError(0, {

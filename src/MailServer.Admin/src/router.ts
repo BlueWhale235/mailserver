@@ -5,27 +5,37 @@ import AppShell from './layouts/AppShell.vue'
 import { enablePreviewMode, isPreviewMode } from './lib/mockApi'
 import { canAccessPage, firstAccessiblePath, getPageDefinition } from './lib/pageAccess'
 
+const domainWorkspace = () => import('./views/DomainWorkspaceView.vue')
+
 const router = createRouter({
-  history: createWebHistory('/admin/'),
+  history: createWebHistory(),
   routes: [
     { path: '/login', name: 'login', component: () => import('./views/LoginView.vue'), meta: { public: true } },
     {
       path: '/', component: AppShell, children: [
         { path: '', name: 'overview', component: () => import('./views/OverviewView.vue') },
-        { path: 'domains', name: 'domains', component: () => import('./views/DomainsView.vue') },
+        { path: 'monitor', name: 'monitor', component: () => import('./views/MonitorView.vue') },
+        { path: 'domains', name: 'domains', props: to => ({ readiness: to.query.readiness }), component: () => import('./views/DomainsView.vue') },
         { path: 'account-domains', name: 'account-domains', component: () => import('./views/AccountDomainsView.vue') },
         { path: 'domains/new', name: 'domain-create', component: () => import('./views/CreateDomainView.vue') },
-        { path: 'domains/:id/accounts', name: 'account-directory', component: () => import('./views/AccountDirectoryPageView.vue') },
+        { path: 'domains/:id/accounts', name: 'account-directory', component: domainWorkspace },
         { path: 'domains/:id/accounts/new', name: 'account-create', component: () => import('./views/AccountSettingsView.vue') },
         { path: 'domains/:id/accounts/:accountId', name: 'account-settings', component: () => import('./views/AccountSettingsView.vue') },
         { path: 'domains/:id/aliases', redirect: to => ({ name: 'account-directory', params: { id: to.params.id }, query: to.query }) },
-        { path: 'domains/:id/:tab?/:section?', name: 'domain-detail', component: () => import('./views/DomainDetailView.vue'), beforeEnter: to => ['accounts', 'aliases'].includes(String(to.params.tab)) ? { name: 'account-directory', params: { id: to.params.id }, query: to.query } : true },
+        { path: 'domains/:id/:tab(rules)/:section(incoming|outgoing)/create', name: 'domain-rule-create', component: domainWorkspace },
+        { path: 'domains/:id/:tab?/:section?', name: 'domain-detail', component: domainWorkspace, beforeEnter: to => ['accounts', 'aliases'].includes(String(to.params.tab)) ? { name: 'account-directory', params: { id: to.params.id }, query: to.query } : true },
         { path: 'delivery', name: 'delivery', component: () => import('./views/DeliveryView.vue') },
         { path: 'operations', name: 'operations', component: () => import('./views/OperationsView.vue') },
         { path: 'operations/performance', name: 'performance', component: () => import('./views/PerformanceView.vue') },
-        { path: 'security', name: 'security', component: () => import('./views/SecurityView.vue') },
-        { path: 'security/quarantine', name: 'quarantine', component: () => import('./views/QuarantineView.vue') },
+        { path: 'security', component: () => import('./views/security/SecurityWorkspace.vue'), children: [
+          { path: '', name: 'security', component: () => import('./views/security/SecurityOverview.vue') },
+          { path: 'quarantine', name: 'quarantine', component: () => import('./views/QuarantineView.vue') },
+          { path: 'firewall', name: 'security-firewall', component: () => import('./views/SecurityView.vue') },
+          { path: 'connection-protection', name: 'security-protection', component: () => import('./components/ConnectionProtectionPanel.vue') },
+          { path: 'events', name: 'security-events', component: () => import('./views/security/SecurityEvents.vue') },
+        ] },
         { path: 'system', name: 'system', component: () => import('./views/SystemView.vue') },
+        { path: 'system/info', name: 'system-info', component: () => import('./views/system/SystemInfoView.vue') },
         { path: 'system/admins', name: 'system-admins', component: () => import('./views/system/AdminsView.vue') },
         { path: 'system/api-keys', name: 'system-api-keys', component: () => import('./views/system/ApiKeysView.vue') },
         { path: 'system/tasks', name: 'system-tasks', component: () => import('./views/system/TasksView.vue') },

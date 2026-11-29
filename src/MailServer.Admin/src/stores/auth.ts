@@ -90,11 +90,8 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout() {
-    try {
-      await api<void>('/session/logout', { method: 'POST' })
-    } finally {
-      clearSession()
-    }
+    await api<void>('/session/logout', { method: 'POST' })
+    clearSession()
   }
 
   return { session, permissions, initialized, permissionsLoaded, initialize, can, canAnyDomain, login, logout, clearSession }

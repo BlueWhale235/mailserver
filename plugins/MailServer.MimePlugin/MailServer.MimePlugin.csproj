@@ -5,6 +5,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/MailServer.PluginSdk/MailServer.PluginSdk.csproj" />
     <PackageReference Include="MailKit" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" />
     <None Update="plugin.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

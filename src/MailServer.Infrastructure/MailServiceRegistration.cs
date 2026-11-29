@@ -59,6 +59,7 @@ internal static class MailServiceRegistration
         services.AddSingleton<ICleanupQueueService>(provider => provider.GetRequiredService<CleanupQueueService>());
         services.AddSingleton<IRecycleBinService>(provider => provider.GetRequiredService<CleanupQueueService>());
         services.AddSingleton<IScheduledTaskHandler, CleanupTaskHandler>();
+        services.AddSingleton<IScheduledTaskHandler, TaskHistoryCleanupHandler>();
         services.AddSingleton<IScheduledTaskHandler, QuotaTaskHandler>();
         services.AddSingleton<IScheduledTaskHandler, CacheCleanupTaskHandler>();
         services.AddSingleton<IScheduledTaskHandler, OrphanStorageTaskHandler>();

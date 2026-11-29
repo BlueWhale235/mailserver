@@ -17,6 +17,7 @@ public static class LoggingConfiguration
             .Get<MailServerLoggingOptions>() ?? new MailServerLoggingOptions();
 
         logging.ClearProviders();
+        logging.SetMinimumLevel(LogLevel.Warning);
         logging.AddConfiguration(configuration.GetSection("Logging"));
         logging.Services.AddSingleton(options);
 

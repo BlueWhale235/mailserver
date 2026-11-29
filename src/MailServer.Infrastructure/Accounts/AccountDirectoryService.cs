@@ -10,6 +10,14 @@ public sealed record DirectoryAlias(long Id, string Source, long? TargetAccountI
 
 public sealed class AccountDirectoryService(IDbContextFactory<MailDbContext> factory)
 {
+    public async Task<(string Name, long Quota)> DomainCapacityAsync(long domainId, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        var row = await db.Domains.Where(x => x.Id == domainId).Select(x => new { x.Name, x.QuotaBytes })
+            .SingleOrDefaultAsync(ct) ?? throw new KeyNotFoundException("邮件域不存在。");
+        return (row.Name, row.QuotaBytes);
+    }
+
     public async Task<string> DomainNameAsync(long domainId, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);

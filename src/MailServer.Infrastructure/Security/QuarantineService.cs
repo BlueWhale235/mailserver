@@ -81,21 +81,43 @@ public sealed class QuarantineService(
         }
     }
 
-    public async Task<PagedQuarantineResult> SearchAsync(
+    public async Task<int> PendingCountAsync(PermittedDomainScope scope, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var pending = db.QuarantineRecords.Where(x => x.Status == QuarantineStatus.PendingReview);
+        if (!scope.AllDomains)
+        {
+            var domainIds = scope.DomainIds.ToArray();
+            pending = pending.Where(x => domainIds.Contains(x.DomainId));
+        }
+        return await pending.CountAsync(cancellationToken);
+    }
+
+    public Task<PagedQuarantineResult> SearchAsync(
         long domainId,
         string? search,
         QuarantineStatus? status,
         int page,
         int pageSize,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        SearchScopedAsync(domainId, null, search, status, null, page, pageSize, cancellationToken);
+
+    public async Task<PagedQuarantineResult> SearchScopedAsync(
+        long? domainId, PermittedDomainScope? scope, string? search, QuarantineStatus? status,
+        DateTimeOffset? from, int page, int pageSize, CancellationToken cancellationToken)
     {
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 5, 100);
         var normalizedSearch = NullIfWhiteSpace(search)?.ToLowerInvariant();
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var query = db.QuarantineRecords.AsNoTracking()
-            .Include(x => x.Message)
-            .Where(x => x.DomainId == domainId);
+        var query = db.QuarantineRecords.AsNoTracking().Include(x => x.Message).AsQueryable();
+        if (scope is not null)
+        {
+            var domainIds = scope.DomainIds.ToArray();
+            if (!scope.AllDomains) query = query.Where(x => domainIds.Contains(x.DomainId));
+        }
+        if (domainId is { } id) query = query.Where(x => x.DomainId == id);
+        if (from is { } start) query = query.Where(x => x.QuarantinedAt >= start);
         if (status is not null) query = query.Where(x => x.Status == status);
         if (normalizedSearch is not null)
         {
@@ -110,6 +132,7 @@ public sealed class QuarantineService(
         var total = await query.CountAsync(cancellationToken);
         var rows = await query
             .OrderByDescending(x => x.QuarantinedAt)
+            .ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
             .ToListAsync(cancellationToken);

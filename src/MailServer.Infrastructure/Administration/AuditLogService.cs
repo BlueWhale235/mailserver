@@ -49,6 +49,8 @@ public sealed record AuditDetailView(
     IReadOnlyList<AuditFieldChangeView> Changes,
     string RawJson);
 
+public sealed record SecurityEventView(long Id, string Content, string Action, string Source, AuditStatus Status, DateTimeOffset CreatedAt);
+public sealed record SecurityTrendPoint(DateTimeOffset Time, int LoginFailures, int MailQuarantined);
 public sealed record AuditExportRequest(long[] Ids);
 
 public sealed class AuditLogService(
@@ -99,6 +101,74 @@ public sealed class AuditLogService(
             ?? throw new KeyNotFoundException("Audit record not found.");
         return ToDetail(record);
     }
+
+    public async Task<PagedResult<SecurityEventView>> SearchSecurityEventsAsync(
+        string? search, string? kind, AuditStatus? status, DateTimeOffset? from, int page, int pageSize,
+        CancellationToken ct)
+    {
+        pageSize = Math.Clamp(pageSize, 1, 100);
+        page = Math.Clamp(page, 1, int.MaxValue / pageSize);
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var query = SecurityEvents(db);
+        if (from is { } start) query = query.Where(x => x.CreatedAt >= start);
+        query = status switch
+        {
+            AuditStatus.Failed => query.Where(x => x.Status == status || (x.Status == null && x.Action.EndsWith(".auth.failed"))),
+            AuditStatus.Warning => query.Where(x => x.Status == status || (x.Status == null && x.Action.Contains("quarantine"))),
+            AuditStatus.Succeeded => query.Where(x => x.Status == status || (x.Status == null
+                && !x.Action.EndsWith(".auth.failed") && !x.Action.Contains("quarantine"))),
+            AuditStatus.Running => query.Where(x => x.Status == status),
+            _ => query,
+        };
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var source = search.Trim();
+            query = query.Where(x => x.Actor.Contains(source) || (x.RemoteAddress != null && x.RemoteAddress.Contains(source)) || x.Resource.Contains(source));
+        }
+        query = kind switch
+        {
+            "login" => query.Where(x => x.Action.EndsWith(".auth.failed")),
+            "quarantine" => query.Where(x => x.Action == "plugin.runtime.quarantine" || x.Action.StartsWith("quarantine.")),
+            "firewall" => query.Where(x => x.Action.StartsWith("firewall.")),
+            "rejection" => query.Where(x => x.Action == "smtp.sender.rejected" || x.Action == "plugin.runtime.reject"),
+            _ => query,
+        };
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        return new PagedResult<SecurityEventView>(rows.Select(x => new SecurityEventView(
+            x.Id, Content(x, InferCategory(x)), x.Action, x.RemoteAddress ?? DisplayActor(x), InferStatus(x), x.CreatedAt)).ToArray(), page, pageSize, total);
+    }
+
+    public async Task<IReadOnlyList<SecurityTrendPoint>> SecurityTrendAsync(int days, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var step = days == 7 ? TimeSpan.FromDays(1) : TimeSpan.FromHours(1);
+        var count = days == 7 ? 7 : 24;
+        var end = new DateTimeOffset(now.Ticks - now.Ticks % step.Ticks, TimeSpan.Zero);
+        var first = end - step * (count - 1);
+        var points = Enumerable.Range(0, count).Select(index => new SecurityTrendPoint(first + step * index, 0, 0)).ToArray();
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var events = SecurityEvents(db).Where(x => x.CreatedAt >= first && x.CreatedAt <= now
+            && (x.Action.EndsWith(".auth.failed") || x.Action == "plugin.runtime.quarantine"))
+            .Select(x => new { x.CreatedAt, x.Action });
+        await foreach (var item in events.AsAsyncEnumerable().WithCancellation(ct))
+        {
+            var index = (int)((item.CreatedAt - first).Ticks / step.Ticks);
+            var point = points[index];
+            points[index] = item.Action == "plugin.runtime.quarantine"
+                ? point with { MailQuarantined = point.MailQuarantined + 1 }
+                : point with { LoginFailures = point.LoginFailures + 1 };
+        }
+        return points;
+    }
+
+    private static IQueryable<AuditRecord> SecurityEvents(MailDbContext db) =>
+        db.AuditRecords.AsNoTracking().Where(x =>
+            x.Action.EndsWith(".auth.failed") || x.Action.StartsWith("firewall.")
+            || x.Action.StartsWith("quarantine.") || x.Action == "plugin.runtime.quarantine"
+            || x.Action == "smtp.sender.rejected" || x.Action == "smtp.inbound.authentication"
+            || x.Action == "plugin.runtime.reject");
 
     public async Task<byte[]> ExportAsync(IReadOnlyCollection<long> ids, CancellationToken cancellationToken)
     {

@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
 
 namespace MailServer.Api;
 
@@ -48,6 +49,8 @@ public static class AdminWebHosting
     {
         var options = configuration.GetSection(AdminServerOptions.SectionName).Get<AdminServerOptions>()
             ?? new AdminServerOptions();
+        services.AddMemoryCache();
+        services.AddSingleton<AdminSessionStore>();
         services.AddAntiforgery(value =>
         {
             value.HeaderName = AntiforgeryHeader;
@@ -87,19 +90,27 @@ public static class AdminWebHosting
             SessionLoginRequest request,
             HttpContext context,
             AdminApplicationService administration,
+            AdminSessionStore sessions,
             IAntiforgery antiforgery) =>
         {
             await antiforgery.ValidateRequestAsync(context);
             var admin = await administration.AuthenticateAsync(request.UserName, request.Password, context.RequestAborted);
-            if (admin is null) return AdminApiProblems.InvalidCredentials(context);
+            if (admin is null)
+            {
+                app.Logger.LogWarning("Admin login failed from {Remote}.", context.Connection.RemoteIpAddress);
+                return AdminApiProblems.InvalidCredentials(context);
+            }
 
+            sessions.Revoke(context.User);
             var startedAt = DateTimeOffset.UtcNow;
+            var expiresAt = startedAt.Add(AdminSessionStore.Lifetime);
             var claims = new[]
             {
                 new Claim(ClaimTypes.NameIdentifier, admin.Id.ToString()),
                 new Claim(ClaimTypes.Name, admin.UserName),
                 new Claim("auth_type", "admin"),
-                new Claim("session_started", startedAt.ToUnixTimeSeconds().ToString())
+                new Claim("session_started", startedAt.ToUnixTimeSeconds().ToString()),
+                sessions.Create()
             };
             await context.SignInAsync(
                 CookieScheme,
@@ -109,9 +120,9 @@ public static class AdminWebHosting
                     IsPersistent = request.Remember,
                     AllowRefresh = true,
                     IssuedUtc = startedAt,
-                    ExpiresUtc = startedAt.AddHours(8)
+                    ExpiresUtc = expiresAt
                 });
-            return Results.Ok(new { id = admin.Id, userName = admin.UserName, expiresAt = startedAt.AddHours(8) });
+            return Results.Ok(new { id = admin.Id, userName = admin.UserName, expiresAt });
         }).AllowAnonymous().RequireRateLimiting("admin-login")
             .AddEndpointFilterFactory(RequiredInputValidation.Create);
 
@@ -139,17 +150,55 @@ public static class AdminWebHosting
             });
         }).RequireAuthorization("admin");
 
-        app.MapPost("/api/v1/session/logout", async (HttpContext context, IAntiforgery antiforgery) =>
+        app.MapPost("/api/v1/session/logout", async (HttpContext context, IAntiforgery antiforgery, IOptions<AntiforgeryOptions> antiforgeryOptions, AdminSessionStore sessions) =>
         {
             await antiforgery.ValidateRequestAsync(context);
+            sessions.Revoke(context.User);
             await context.SignOutAsync(CookieScheme);
+            var csrfCookie = antiforgeryOptions.Value.Cookie;
+            var deletion = csrfCookie.Build(context);
+            deletion.Path = csrfCookie.Path ?? (context.Request.PathBase.HasValue ? context.Request.PathBase.Value : "/");
+            context.Response.Cookies.Delete(csrfCookie.Name!, deletion);
             return Results.NoContent();
         }).RequireAuthorization("admin");
 
         MapAdminSpaFallback(app);
-        app.MapGet("/", () => Results.Redirect("/admin"));
+        app.MapGet("/", (HttpContext http) => Results.Redirect($"{http.Request.PathBase}/admin"));
         app.Lifetime.ApplicationStopped.Register(() => adminCertificate?.Dispose());
         return app;
+    }
+
+    internal static void UseAdminPathBase(this WebApplication app)
+    {
+        var value = app.Configuration["AdminServer:PathBase"] ?? "";
+        if (!AdminServerOptions.IsValidPathBase(value))
+            throw new InvalidOperationException("Invalid AdminServer:PathBase.");
+        if (value.Length == 0) return;
+        var prefix = new PathString(value);
+        app.Use(async (context, next) =>
+        {
+            var request = context.Request;
+            if (request.Path == "/.well-known/mta-sts.txt")
+            {
+                await next(context);
+                return;
+            }
+            if (!request.Path.StartsWithSegments(prefix, StringComparison.Ordinal, out var remaining))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+            var originalPath = request.Path;
+            var originalBase = request.PathBase;
+            request.PathBase = originalBase.Add(prefix);
+            request.Path = remaining.HasValue ? remaining : "/";
+            try { await next(context); }
+            finally
+            {
+                request.Path = originalPath;
+                request.PathBase = originalBase;
+            }
+        });
     }
 
     internal static void MapAdminSpaFallback(WebApplication app)
@@ -160,11 +209,13 @@ public static class AdminWebHosting
 
         // Do not use the :nonfile constraint here: domain routes can legitimately
         // end with values such as example.com and still belong to the Vue router.
-        app.MapGet("/admin/{**path}", (IWebHostEnvironment environment) =>
+        app.MapGet("/admin/{**path}", async (HttpContext http, IWebHostEnvironment environment) =>
         {
             var indexPath = Path.Combine(environment.WebRootPath, "admin", "index.html");
             return File.Exists(indexPath)
-                ? Results.File(indexPath, "text/html; charset=utf-8")
+                ? Results.Content((await File.ReadAllTextAsync(indexPath, http.RequestAborted))
+                    .Replace("<base href=\"/admin/\"", $"<base href=\"{System.Text.Encodings.Web.HtmlEncoder.Default.Encode(http.Request.PathBase.ToUriComponent())}/admin/\"", StringComparison.Ordinal),
+                    "text/html; charset=utf-8")
                 : Results.Problem("The Vue administration bundle is not available.", statusCode: 503);
         }).AllowAnonymous();
     }
@@ -182,7 +233,8 @@ public static class AdminWebHosting
             options.SlidingExpiration = true;
             options.Events.OnValidatePrincipal = async context =>
             {
-                if (!await AdminPrincipalValidation.IsActiveAsync(
+                var sessions = context.HttpContext.RequestServices.GetRequiredService<AdminSessionStore>();
+                if (!sessions.IsActive(context.Principal) || !await AdminPrincipalValidation.IsActiveAsync(
                         context.Principal,
                         context.HttpContext.RequestServices,
                         context.HttpContext.RequestAborted))

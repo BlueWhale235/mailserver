@@ -6,6 +6,9 @@ import DomainRuleWorkspace from './DomainRuleWorkspace.vue'
 import { api } from '../lib/api'
 import { VForm } from 'vuetify/components/VForm'
 import { VTextField } from 'vuetify/components/VTextField'
+import { activeNotifications, clearNotifications } from '../lib/notifications'
+
+afterEach(clearNotifications)
 
 vi.mock('../lib/api', () => ({ api: vi.fn(), jsonBody: (value: unknown) => JSON.stringify(value) }))
 
@@ -65,9 +68,9 @@ function mountWorkspace(realInputs = false, canPreview = false) {
     props: { domainId: 'domain-1', domainName: 'example.test', canManage: true, canPreview },
     global: { plugins: realInputs ? [createVuetify({ components: { VForm, VTextField } })] : [], stubs: {
       StatusPill, VIcon: true, VSpacer: true, VProgressLinear: true, VAlert: SlotWrapper,
-      VCard: SlotWrapper, VCardText: true, VCardActions: true, VSwitch: true,
+      PageHeader: SlotWrapper, VTable: SlotWrapper, VCard: SlotWrapper, VCardText: true, VCardActions: true, VSwitch: true,
       VBtn: Button, VTextField: realInputs ? false : TextField, VSelect: true, VCombobox: true, VTooltip: Tooltip,
-      VForm: realInputs ? false : SlotWrapper,
+      VForm: realInputs ? false : SlotWrapper, VPagination: true,
     } },
   })
   mounted.push(wrapper)
@@ -162,7 +165,7 @@ describe('mail rule workspace safeguards', () => {
     await flushPromises()
     expect((wrapper.find('input').element as HTMLInputElement).disabled).toBe(false)
     expect((wrapper.find('input').element as HTMLInputElement).value).toBe('保存失败后保留的草稿')
-    expect(wrapper.text()).toContain('测试保存失败')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('测试保存失败')
   })
 
   it('protects dirty drafts against page exit and removes protection after closing or unmounting', async () => {

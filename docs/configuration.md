@@ -50,6 +50,10 @@
 
 ## 后台与端口
 
+使用 `mailserver config admin-path /ops-example --config mailserver.json` 设置管理入口。请将示例前缀替换为自选值，可使用英文字母、数字、下划线和连字符，可用斜线分段。命令更新 JSON 文件中的 `AdminServer.PathBase`，重启 API 或一体化服务后生效。`mailserver config admin-path clear` 可恢复默认入口。
+
+配置后，在原有的 `/admin`、`/api/v1`、`/swagger` 之前加上前缀，并同步修改健康检查和 API 客户端的地址。反向代理应完整转发带前缀的路径。公开的 MTA-STS 策略继续使用标准地址。
+
 ```json
 {
   "AdminServer": {
@@ -126,6 +130,20 @@ CI 可使用仅授予 `development.inbox.manage` 权限的 API Key。API 请求�
 
 ```json
 {
+  "Logging": {
+    "LogLevel": {
+      "Default": "Warning",
+      "MailServer.Api": "Warning",
+      "MailServer.Smtp": "Warning",
+      "MailServer.Imap": "Warning",
+      "MailServer.Worker": "Warning",
+      "MailServer.Infrastructure": "Warning",
+      "Microsoft.Hosting.Lifetime": "Warning",
+      "Microsoft.AspNetCore": "Warning",
+      "Microsoft.EntityFrameworkCore": "Warning",
+      "Microsoft.EntityFrameworkCore.Database.Command": "Warning"
+    }
+  },
   "MailServerLogging": {
     "Console": { "Enabled": true, "Color": true },
     "File": { "Enabled": true, "Directory": "logs" },
@@ -134,7 +152,7 @@ CI 可使用仅授予 `development.inbox.manage` 权限的 API Key。API 请求�
 }
 ```
 
-文件日志路径形如 `logs/2026-06-26.log`，每行以本地时间 `yyyy/MM/dd HH:mm:ss` 开头。日志级别仍使用标准 `Logging:LogLevel` 配置控制。若关闭 `MailServerLogging:File:Enabled`，服务仍会输出到控制台。
+文件日志路径形如 `logs/2026-06-26.log`，每行以本地时间 `yyyy/MM/dd HH:mm:ss` 开头。默认日志级别为 `Warning`，控制台与文件均记录登录失败、警告及错误。已有 `mailserver.json` 若显式配置了 `Information`，请将 `Logging:LogLevel:Default` 改为 `Warning`。排查同步问题时可单独设置 `Logging:LogLevel:MailServer.Imap` 为 `Information`，以查看 SELECT、FETCH 等操作。显式列出的类别使用各自的级别，未指定的类别继承最接近的父类别或 `Default`。若关闭 `MailServerLogging:File:Enabled`，服务仍会输出到控制台。
 
 ## IMAP 默认文件夹
 

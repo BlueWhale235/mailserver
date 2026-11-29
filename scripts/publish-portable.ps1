@@ -105,7 +105,7 @@ foreach ($rid in $Runtime) {
         dotnet publish $project `
             -c Release `
             -r $rid `
-            --self-contained true `
+            --self-contained false `
             $platformArgs `
             -p:ArtifactsPath=$temporaryArtifacts `
             -p:PublishSingleFile=true `

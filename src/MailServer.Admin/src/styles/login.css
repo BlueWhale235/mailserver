@@ -97,7 +97,6 @@
   line-height: 1.2;
   letter-spacing: -.04em;
 }
-.login-subtitle { margin: 10px 0 30px; color: var(--login-muted); font-size: 14px; }
 
 .login-preview {
   display: flex;
@@ -142,7 +141,6 @@
 .login-form .v-field__input::placeholder { color: #9ba4b5; opacity: 1; }
 .login-form .v-field__append-inner .v-btn { color: #7b8498; }
 .login-form .v-input__details { padding-inline: 0; }
-.login-notice { margin-bottom: 20px; overflow-wrap: anywhere; }
 
 .login-form__options {
   display: flex;

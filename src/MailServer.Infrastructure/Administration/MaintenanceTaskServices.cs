@@ -16,6 +16,7 @@ public sealed class MaintenanceOptions
     public const string SectionName = "Maintenance";
     public int SoftDeleteRetentionDays { get; set; } = 30;
     public int PollIntervalSeconds { get; set; } = 30;
+    public int TaskHistoryRetentionDays { get; set; } = 7;
     public int TemporaryFileRetentionHours { get; set; } = 24;
     public int OrphanFileRetentionDays { get; set; } = 7;
 }
@@ -576,6 +577,30 @@ public sealed class QuotaTaskHandler(IQuotaReconciliationService quota) : ISched
     public Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken) => quota.ReconcileAsync(cancellationToken);
 }
 
+public sealed class TaskHistoryCleanupHandler(IDbContextFactory<MailDbContext> factory,
+    IOptions<MaintenanceOptions> maintenance, IClock clock) : IScheduledTaskHandler
+{
+    public const string TaskType = "task-history.cleanup";
+    public string Type => TaskType;
+
+    public async Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken)
+    {
+        var cutoff = clock.UtcNow.AddDays(-Math.Clamp(maintenance.Value.TaskHistoryRetentionDays, 1, 36500));
+        await using var db = await factory.CreateDbContextAsync(cancellationToken);
+        var expired = db.TaskExecutions.Where(x => x.CompletedAt < cutoff && x.Status != TaskExecutionStatus.Running);
+        var removed = 0;
+        while (true)
+        {
+            var ids = await expired.OrderBy(x => x.CompletedAt).ThenBy(x => x.Id)
+                .Select(x => x.Id).Take(task.BatchSize).ToArrayAsync(cancellationToken);
+            if (ids.Length == 0) break;
+            removed += await expired.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync(cancellationToken);
+            if (ids.Length < task.BatchSize) break;
+        }
+        return new ScheduledTaskRunResult(removed, 0);
+    }
+}
+
 public sealed class CacheCleanupTaskHandler(
     IDbContextFactory<MailDbContext> factory,
     IOptions<StorageOptions> storage,
@@ -699,6 +724,7 @@ public sealed class TaskExecutionService(
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
         var defaults = new[]
         {
+            (TaskHistoryCleanupHandler.TaskType, "执行历史清理", 7 * 24 * 60, 500),
             ("cache.cleanup", "缓存清理", 60, 500),
             ("cleanup.recycle", "回收队列清理", 24 * 60, 100),
             ("quota.reconcile", "配额重新计算", 30 * 24 * 60, 100),
@@ -708,7 +734,8 @@ public sealed class TaskExecutionService(
         };
         var existing = await db.ScheduledTasks.Select(x => x.Type).ToListAsync(cancellationToken);
         foreach (var item in defaults.Where(x => !existing.Contains(x.Item1)))
-            db.ScheduledTasks.Add(new ScheduledTask { Type = item.Item1, Name = item.Item2, IntervalMinutes = item.Item3, BatchSize = item.Item4 });
+            db.ScheduledTasks.Add(new ScheduledTask { Type = item.Item1, Name = item.Item2, IntervalMinutes = item.Item3, BatchSize = item.Item4,
+                NextRunAt = item.Item1 == TaskHistoryCleanupHandler.TaskType ? clock.UtcNow.AddMinutes(item.Item3) : clock.UtcNow });
         await db.SaveChangesAsync(cancellationToken);
     }
 

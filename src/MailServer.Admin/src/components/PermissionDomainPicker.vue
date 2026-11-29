@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useNotificationMessage } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../lib/api'
 
@@ -17,7 +18,7 @@ const pageCount = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSi
 const items = ref<DomainOption[]>([])
 const names = ref<Record<string, string>>({})
 const loading = ref(false)
-const error = ref('')
+const error = useNotificationMessage('error')
 let version = 0
 let active = true
 
@@ -105,7 +106,7 @@ onBeforeUnmount(() => { active = false; version++ })
       <span>已选域</span>
       <v-chip v-if="allSelected" size="small" closable :disabled="disabled" @click:close="toggleAll">所有域</v-chip>
       <v-chip v-for="id in specificIds" :key="id" size="small" closable :disabled="disabled" @click:close="toggleDomain(id)">
-        {{ names[id] ?? `未知或无权域 · ${id}` }}
+        {{ names[id] ?? `未知或无权域，${id}` }}
       </v-chip>
       <span v-if="!selected.length" class="text-medium-emphasis">尚未选择</span>
     </div>
@@ -113,12 +114,12 @@ onBeforeUnmount(() => { active = false; version++ })
     <div class="domain-picker-list">
       <v-checkbox v-if="canSelectAll" :model-value="allSelected" label="所有域" hide-details density="compact" :disabled="disabled" @update:model-value="toggleAll" />
       <v-progress-linear v-if="loading" indeterminate color="primary" />
-      <div v-else-if="error" class="domain-picker-message" role="alert">{{ error }} <v-btn variant="text" size="small" @click="loadPage">重试</v-btn></div>
+      <v-btn v-else-if="error" variant="text" size="small" @click="loadPage">重试</v-btn>
       <div v-else-if="!items.length" class="domain-picker-message">{{ search ? '没有符合条件的域' : '没有可选择的域' }}</div>
       <v-checkbox v-for="domain in items" v-else :key="domain.id" :model-value="specificIds.includes(domain.id)" :label="domain.name" hide-details density="compact" :disabled="disabled" @update:model-value="toggleDomain(domain.id)" />
     </div>
     <div v-if="!error" class="domain-picker-footer">
-      <span>第 {{ page }} / {{ pageCount }} 页 · 共 {{ totalCount }} 个可选域</span>
+      <span>第 {{ page }} / {{ pageCount }} 页，共 {{ totalCount }} 个可选域</span>
       <div>
         <v-btn variant="text" size="small" :disabled="disabled || loading || page <= 1" @click="changePage(page - 1)">上一页</v-btn>
         <v-btn variant="text" size="small" :disabled="disabled || loading || page >= pageCount" @click="changePage(page + 1)">下一页</v-btn>

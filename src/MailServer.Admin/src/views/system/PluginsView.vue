@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import PageHeader from '../../components/PageHeader.vue'
@@ -51,15 +52,13 @@ const { can } = usePermission()
 const plugins = ref<Plugin[]>([])
 const loading = ref(false)
 const ordering = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 
 const configOpen = ref(false)
 const configTarget = ref<Plugin | null>(null)
 const configuration = ref<Configuration | null>(null)
 const configLoading = ref(false)
 const configSaving = ref(false)
-const configError = ref('')
 const enabled = ref(false)
 const values = ref<Record<string, SettingValue>>({})
 const clearedSecrets = ref<string[]>([])
@@ -108,7 +107,6 @@ async function openConfiguration(plugin: Plugin) {
   configOpen.value = true
   configTarget.value = plugin
   configuration.value = null
-  configError.value = ''
   configLoading.value = true
   clearedSecrets.value = []
   try {
@@ -118,7 +116,7 @@ async function openConfiguration(plugin: Plugin) {
     values.value = Object.fromEntries(result.values.map(setting => [setting.key, setting.value ?? '']))
     baseline.value = currentSnapshot()
   } catch (cause) {
-    configError.value = cause instanceof Error ? cause.message : '插件配置加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '插件配置加载失败')
   } finally {
     configLoading.value = false
   }
@@ -141,7 +139,6 @@ function closeConfiguration() {
   values.value = {}
   clearedSecrets.value = []
   baseline.value = ''
-  configError.value = ''
 }
 
 function updateValue(field: Definition, value: SettingValue) {
@@ -180,7 +177,6 @@ function validationMessage(field: Definition) {
 async function saveConfiguration() {
   if (!configuration.value || !configDirty.value || !configValid.value) return
   configSaving.value = true
-  configError.value = ''
   try {
     const payload: Record<string, SettingValue> = {}
     for (const field of configuration.value.definitions) {
@@ -194,10 +190,10 @@ async function saveConfiguration() {
       body: jsonBody({ enabled: enabled.value, values: payload, clearedSecrets: clearedSecrets.value }),
     })
     closeConfiguration()
-    notice.value = `${pluginName} 的配置已保存`
+    showNotification('success', `${pluginName} 的配置已保存`)
     await load()
   } catch (cause) {
-    configError.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '插件配置保存失败'
+    showNotification('error', cause instanceof ApiError || cause instanceof Error ? cause.message : '插件配置保存失败')
   } finally {
     configSaving.value = false
   }
@@ -216,7 +212,7 @@ async function move(index: number, offset: number) {
       method: 'PUT',
       body: jsonBody({ pluginIds: ordered.map(plugin => plugin.id) }),
     })
-    notice.value = `${item.displayName} 已${offset < 0 ? '上移' : '下移'}，执行顺序已保存`
+    showNotification('success', `${item.displayName} 已${offset < 0 ? '上移' : '下移'}，执行顺序已保存`)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '插件顺序保存失败'
   } finally {
@@ -235,18 +231,10 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>插件</span>
-  </div>
-
-  <PageHeader title="插件" description="管理邮件处理扩展的状态、执行顺序与运行参数">
+  <PageHeader title="插件">
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">刷新</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
   <v-alert v-if="failedCount" type="warning" variant="tonal" class="mb-4">
     {{ failedCount }} 个插件未能正常加载。请查看错误并先停用有问题的插件，再检查程序集与签名。
   </v-alert>
@@ -275,10 +263,10 @@ onMounted(load)
             <code>{{ plugin.id }}</code>
           </td>
           <td><StatusPill :label="plugin.enabled ? '已启用' : '已禁用'" :tone="plugin.enabled ? 'success' : 'neutral'" /></td>
-          <td><StatusPill v-bind="runtimeStatus(plugin)" /><small v-if="plugin.loadError" class="load-error">{{ plugin.loadError }}</small></td>
+          <td><StatusPill v-bind="runtimeStatus(plugin)" /><small v-if="plugin.loadError" class="load-error">{{ plugin.loadError }}</small><v-btn v-if="plugin.loadError" size="small" variant="text" @click="openConfiguration(plugin)">查看配置</v-btn></td>
           <td><code>v{{ plugin.version }}</code></td>
           <td class="actions-cell">
-            <v-btn size="small" variant="text" prepend-icon="mdi-tune-variant" :aria-label="`配置 ${plugin.displayName}`" @click="openConfiguration(plugin)">配置</v-btn>
+            <v-btn v-if="!plugin.loadError" size="small" variant="text" prepend-icon="mdi-tune-variant" :aria-label="`配置 ${plugin.displayName}`" @click="openConfiguration(plugin)">配置</v-btn>
             <template v-if="can('settings.manage')">
               <v-btn size="small" variant="text" icon="mdi-arrow-up" :disabled="ordering || index === 0" :aria-label="`${plugin.displayName} 上移`" @click="move(index, -1)" />
               <v-btn size="small" variant="text" icon="mdi-arrow-down" :disabled="ordering || index === plugins.length - 1" :aria-label="`${plugin.displayName} 下移`" @click="move(index, 1)" />
@@ -297,10 +285,9 @@ onMounted(load)
       </v-card-title>
       <v-card-text>
         <v-progress-linear v-if="configLoading" indeterminate color="primary" />
-        <v-alert v-if="configError" type="error" variant="tonal" class="mb-4">{{ configError }}</v-alert>
         <template v-if="configuration">
           <div class="config-lead">
-            <div><h2>{{ configuration.plugin.displayName }}</h2><p><code>{{ configuration.plugin.id }}</code> · v{{ configuration.plugin.version }}</p></div>
+            <div><h2>{{ configuration.plugin.displayName }}</h2><p><code>{{ configuration.plugin.id }}</code> <span>版本</span> {{ configuration.plugin.version }}</p></div>
             <v-chip size="small" variant="tonal">{{ configuration.plugin.system ? '系统插件' : '扩展插件' }}</v-chip>
           </div>
           <v-alert v-if="configuration.plugin.loadError" type="warning" variant="tonal" density="compact" class="mb-4">

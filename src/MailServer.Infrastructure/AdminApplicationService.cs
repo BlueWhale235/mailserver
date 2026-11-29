@@ -125,7 +125,9 @@ public sealed record DeliveryJobView(
     DateTimeOffset NextAttemptAt,
     string? LastError,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string? TraceId = null,
+    string? InternetMessageId = null);
 public sealed record DeliveryQueueSummary(
     int Pending,
     int Processing,
@@ -1704,6 +1706,22 @@ public sealed class AdminApplicationService(
         return new CreatedApiKey(key.Id, value, key.ExpiresAt);
     }
 
+    public async Task UpdateApiKeyExpiryAsync(long id, DateTimeOffset? expiresAt, string actor,
+        CancellationToken cancellationToken)
+    {
+        if (expiresAt <= DateTimeOffset.UtcNow)
+            throw new ArgumentException("到期时间必须晚于当前时间。", nameof(expiresAt));
+
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var key = await db.ApiKeys.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+            ?? throw new KeyNotFoundException("API Key 不存在。");
+        if (key.RevokedAt is not null)
+            throw new InvalidOperationException("已吊销的 API Key 无法修改到期时间。");
+        key.ExpiresAt = expiresAt?.ToUniversalTime();
+        AddAudit(db, actor, "api-key.expiry.update", $"api-key:{id}", key.ExpiresAt?.ToString("O") ?? "永不过期");
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
     public async Task RevokeApiKeyAsync(long id, string actor, CancellationToken cancellationToken)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -1788,8 +1806,15 @@ public sealed class AdminApplicationService(
         if (status is not null) query = query.Where(x => x.Status == status);
         if (normalizedSearch is not null)
         {
+            var headerId = normalizedSearch.StartsWith("Message-ID:", StringComparison.OrdinalIgnoreCase)
+                ? normalizedSearch[11..].Trim() : normalizedSearch;
+            headerId = headerId.Trim('<', '>');
+            var numericId = long.TryParse(headerId, out var number) ? number : 0;
             query = query.Where(x =>
-                x.Sender.Contains(normalizedSearch)
+                (numericId > 0 && (x.Id == numericId || x.MessageId == numericId))
+                || (headerId != "" && x.Message.InternetMessageId != null
+                    && (x.Message.InternetMessageId == headerId || x.Message.InternetMessageId.StartsWith(headerId + "@")))
+                || x.Sender.Contains(normalizedSearch)
                 || x.Recipient.Contains(normalizedSearch)
                 || (x.LastError != null && x.LastError.Contains(normalizedSearch)));
         }
@@ -1808,7 +1833,7 @@ public sealed class AdminApplicationService(
                 x.NextAttemptAt,
                 x.LastError,
                 x.CreatedAt,
-                x.UpdatedAt))
+                x.UpdatedAt, x.MessageId.ToString(), x.Message.InternetMessageId))
             .ToListAsync(cancellationToken);
         return new PagedResult<DeliveryJobView>(rows.Select(row => row with
         {
@@ -2079,38 +2104,49 @@ public sealed class AdminApplicationService(
         }
     }
 
-    private static async Task<string> ReadMessageHeadersAsync(Stream content, CancellationToken cancellationToken)
+    internal static async Task<string> ReadMessageHeadersAsync(Stream content, CancellationToken cancellationToken)
     {
         const int maximumHeaderLength = 256 * 1024;
         using var reader = new StreamReader(content, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         var buffer = new char[4096];
         var headers = new StringBuilder();
+        var line = new StringBuilder();
 
-        while (headers.Length < maximumHeaderLength)
+        while (headers.Length + line.Length < maximumHeaderLength)
         {
-            var remaining = maximumHeaderLength - headers.Length;
+            var remaining = maximumHeaderLength - headers.Length - line.Length;
             var read = await reader.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, remaining)), cancellationToken);
             if (read == 0)
             {
+                AppendHeaderLine();
                 break;
             }
 
-            for (var index = 0; index < read; index++)
+            foreach (var ch in buffer.AsSpan(0, read))
             {
-                headers.Append(buffer[index]);
-                if (headers.Length >= 4 && headers[^4] == '\r' && headers[^3] == '\n' && headers[^2] == '\r' && headers[^1] == '\n')
-                {
-                    return headers.ToString().TrimEnd('\r', '\n');
-                }
-
-                if (headers.Length >= 2 && headers[^2] == '\n' && headers[^1] == '\n')
-                {
-                    return headers.ToString().TrimEnd('\r', '\n');
-                }
+                if (ch != '\n') line.Append(ch);
+                else if (!AppendHeaderLine()) return headers.ToString().TrimEnd('\r', '\n');
             }
         }
-
         return headers.ToString().TrimEnd('\r', '\n');
+
+        bool AppendHeaderLine()
+        {
+            var value = line.ToString().TrimEnd('\r');
+            line.Clear();
+            if (value.Length == 0) return false;
+            if (value[0] is ' ' or '\t')
+            {
+                if (headers.Length == 0) return false;
+            }
+            else
+            {
+                var colon = value.IndexOf(':');
+                if (colon < 1 || value.AsSpan(0, colon).ContainsAnyExceptInRange('!', '~')) return false;
+            }
+            headers.Append(value).Append("\r\n");
+            return true;
+        }
     }
 
     public async Task RetryDeliveryAsync(

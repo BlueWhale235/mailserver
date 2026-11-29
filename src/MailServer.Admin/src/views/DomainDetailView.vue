@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter, type RouteLocationNormalized } from "vue-router";
 import PageHeader from "../components/PageHeader.vue";
-import WorkspaceTabs from "../components/WorkspaceTabs.vue";
+import DomainNavigation from "../components/DomainNavigation.vue";
 import StatusPill from "../components/StatusPill.vue";
 import DomainRuleWorkspace from "../components/DomainRuleWorkspace.vue";
 import DomainCertificateWorkspace from "../components/DomainCertificateWorkspace.vue";
@@ -121,6 +122,7 @@ interface QuarantineDetailView {
 }
 
 interface DomainAuditEntry {
+  actionLabel?: string;
   id: string;
   actor: string;
   action: string;
@@ -170,19 +172,6 @@ function normalizeTab(value: unknown): TabKey {
 }
 
 const tab = ref<TabKey>(route.name === "account-directory" ? "accounts" : normalizeTab(route.params.tab));
-const workspaceTabs = computed(() => [
-  { value: "overview", label: "概览" },
-  ...(can("domain.account.read", domainId.value) || can("domain.alias.read", domainId.value)
-    ? [{ value: "accounts", label: "账号和别名" }] : []),
-  { value: "rules", label: "收发信规则" },
-  ...(can("domain.quarantine.read", domainId.value)
-    ? [{ value: "quarantine", label: "隔离审核" }] : []),
-  { value: "queue", label: "投递队列" },
-  { value: "audit", label: "域审计" },
-  { value: "dns", label: "DNS 与安全" },
-  { value: "cert", label: "证书与连接" },
-  { value: "quota", label: "配额" },
-]);
 const pendingTab = ref<TabKey | null>(null);
 const leaveDialogOpen = ref(false);
 const dnsDirty = ref(false);
@@ -201,8 +190,6 @@ const dnsLoading = ref(false);
 const accountLoading = ref(false);
 const aliasLoading = ref(false);
 const saving = ref(false);
-const error = ref("");
-const notice = ref("");
 const accountSearch = ref<string | null>("");
 const accountEnabled = ref<boolean | null>(null);
 const accountPage = ref(1);
@@ -225,7 +212,6 @@ const aliasDraft = ref<{
   mode: AliasMode;
 }>({ sourceLocalPart: "", targetAccountId: null, mode: "SendReceive" });
 const quotaGiB = ref(0);
-const dialogError = ref("");
 
 const accountSelected = ref<string[]>([]);
 const accountBusy = ref(false);
@@ -238,7 +224,6 @@ const accountPasswordDraft = ref({ password: "", confirm: "" });
 const accountDeleteTarget = ref<Account | null>(null);
 const accountBatchDeleteOpen = ref(false);
 const accountBatchDeleteTargets = ref<Account[]>([]);
-const accountDeleteError = ref("");
 
 const aliasSelected = ref<string[]>([]);
 const aliasBusy = ref(false);
@@ -446,7 +431,6 @@ const quarantineStatusItems = [
 
 async function loadPage(refreshDns = false) {
   loading.value = true;
-  error.value = "";
   try {
     const [nextManagement, nextHealth, nextDns] = await Promise.all([
       api<DomainManagement>(`/domains/${domainId.value}`),
@@ -457,11 +441,11 @@ async function loadPage(refreshDns = false) {
     health.value = nextHealth;
     dnsCheck.value = nextDns;
     quotaGiB.value = Math.round(nextManagement.domain.quotaBytes / 1024 ** 3);
-    if (route.name !== "account-directory") {
+    if (tab.value === "aliases" || (tab.value === "accounts" && route.name !== "account-directory")) {
       await Promise.all([loadAccounts(), loadAliases(), loadAliasTargetAccounts()]);
     }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "域详情加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域详情加载失败");
   } finally {
     loading.value = false;
   }
@@ -495,7 +479,7 @@ async function loadAccounts() {
     if (request !== accountRequest || requestedDomain !== domainId.value) return;
     accounts.value = [];
     accountTotal.value = 0;
-    error.value = cause instanceof Error ? cause.message : "邮箱账号加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮箱账号加载失败");
   } finally {
     if (request === accountRequest) accountLoading.value = false;
   }
@@ -524,7 +508,7 @@ async function loadAliases() {
     if (request !== aliasRequest || requestedDomain !== domainId.value) return;
     aliases.value = [];
     aliasTotal.value = 0;
-    error.value = cause instanceof Error ? cause.message : "邮箱别名加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮箱别名加载失败");
   } finally {
     if (request === aliasRequest) aliasLoading.value = false;
   }
@@ -545,7 +529,6 @@ async function loadAliasTargetAccounts() {
 
 async function runDnsCheck() {
   dnsLoading.value = true;
-  error.value = "";
   tab.value = "dns";
   try {
     dnsCheck.value = await api<DomainDnsCheck>(
@@ -553,9 +536,9 @@ async function runDnsCheck() {
       { method: "POST" },
     );
     rememberDomainDnsCheck(domainId.value, dnsCheck.value);
-    notice.value = "Direct MX 检查已完成，结果已更新。";
+    showNotification('success', "Direct MX 检查已完成，结果已更新。");
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "Direct MX 检查失败";
+    showNotification('error', cause instanceof Error ? cause.message : "Direct MX 检查失败");
   } finally {
     dnsLoading.value = false;
   }
@@ -567,7 +550,6 @@ function openDomainEdit() {
     mailHostName: domain.value.mailHostName,
     isActive: domain.value.isActive,
   };
-  dialogError.value = "";
   domainEditOpen.value = true;
 }
 
@@ -589,7 +571,6 @@ function discardDomainEdit() {
 async function saveDomain() {
   if (!domain.value || saving.value || !domainEditDirty.value) return;
   saving.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/details`, {
       method: "PUT",
@@ -607,10 +588,9 @@ async function saveDomain() {
       .replace(/\.$/, "");
     domain.value.isActive = domainDraft.value.isActive;
     domainEditOpen.value = false;
-    notice.value = "域基础配置已保存。";
+    showNotification('success', "域基础配置已保存。");
   } catch (cause) {
-    dialogError.value =
-      cause instanceof Error ? cause.message : "域配置保存失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域配置保存失败");
   } finally {
     saving.value = false;
   }
@@ -632,17 +612,14 @@ async function batchAccounts(action: "batch-enable" | "batch-disable") {
   if (!accountSelected.value.length || accountBusy.value || saving.value)
     return;
   accountBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/domains/${domainId.value}/accounts/${action}`, {
       method: "POST",
       body: jsonBody({ ids: accountSelected.value }),
     });
-    notice.value =
-      action === "batch-enable"
+    showNotification('success', action === "batch-enable"
         ? `已启用 ${accountSelected.value.length} 个邮箱账号。`
-        : `已停用 ${accountSelected.value.length} 个邮箱账号。`;
+        : `已停用 ${accountSelected.value.length} 个邮箱账号。`);
     accountSelected.value = [];
     await Promise.all([
       loadAccounts(),
@@ -650,7 +627,7 @@ async function batchAccounts(action: "batch-enable" | "batch-disable") {
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量操作失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量操作失败");
   } finally {
     accountBusy.value = false;
   }
@@ -659,18 +636,16 @@ async function batchAccounts(action: "batch-enable" | "batch-disable") {
 async function toggleAccountEnabled(account: Account) {
   if (accountBusy.value || saving.value) return;
   accountBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/accounts/${account.id}`, {
       method: "PATCH",
       body: jsonBody({ isEnabled: !account.isEnabled }),
     });
     account.isEnabled = !account.isEnabled;
-    notice.value = `${account.address} 已${account.isEnabled ? "启用" : "停用"}。`;
+    showNotification('success', `${account.address} 已${account.isEnabled ? "启用" : "停用"}。`);
     await reloadHealth();
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "账号状态更新失败";
+    showNotification('error', cause instanceof Error ? cause.message : "账号状态更新失败");
   } finally {
     accountBusy.value = false;
   }
@@ -682,7 +657,6 @@ function openAccountEdit(account: Account) {
     isEnabled: account.isEnabled,
     quotaGiB: Math.round(account.quotaBytes / 1024 ** 3),
   };
-  dialogError.value = "";
   accountEditOpen.value = true;
 }
 
@@ -696,7 +670,6 @@ async function saveAccountEdit() {
   )
     return;
   accountBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/accounts/${target.id}`, {
       method: "PATCH",
@@ -708,15 +681,14 @@ async function saveAccountEdit() {
       }),
     });
     accountEditOpen.value = false;
-    notice.value = `${target.address} 的账号设置已保存。`;
+    showNotification('success', `${target.address} 的账号设置已保存。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    dialogError.value =
-      cause instanceof Error ? cause.message : "账号设置保存失败";
+    showNotification('error', cause instanceof Error ? cause.message : "账号设置保存失败");
   } finally {
     accountBusy.value = false;
   }
@@ -725,7 +697,6 @@ async function saveAccountEdit() {
 function openAccountPassword(account: Account) {
   accountPasswordTarget.value = account;
   accountPasswordDraft.value = { password: "", confirm: "" };
-  dialogError.value = "";
   accountPasswordOpen.value = true;
 }
 
@@ -733,16 +704,15 @@ async function saveAccountPassword() {
   const target = accountPasswordTarget.value;
   if (!target || !accountPasswordValid.value || accountBusy.value) return;
   accountBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/accounts/${target.id}/password`, {
       method: "POST",
       body: jsonBody({ password: accountPasswordDraft.value.password }),
     });
     accountPasswordOpen.value = false;
-    notice.value = `${target.address} 的登录密码已重置。`;
+    showNotification('success', `${target.address} 的登录密码已重置。`);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "密码重置失败";
+    showNotification('error', cause instanceof Error ? cause.message : "密码重置失败");
   } finally {
     accountBusy.value = false;
   }
@@ -751,27 +721,23 @@ async function saveAccountPassword() {
 function requestDeleteAccount(account: Account) {
   if (accountBusy.value || saving.value || account.isEnabled) return;
   accountDeleteTarget.value = { ...account };
-  accountDeleteError.value = "";
 }
 
 async function confirmDeleteAccount() {
   const account = accountDeleteTarget.value;
   if (!account || accountBusy.value || saving.value || account.isEnabled) return;
   accountBusy.value = true;
-  accountDeleteError.value = "";
-  notice.value = "";
   try {
     await api(`/accounts/${account.id}`, { method: "DELETE" });
     accountDeleteTarget.value = null;
-    notice.value = `${account.address} 已软删除，可在回收站恢复或等待到期清理。`;
+    showNotification('success', `${account.address} 已软删除，可在回收站恢复或等待到期清理。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    accountDeleteError.value =
-      cause instanceof Error ? cause.message : "账号删除失败";
+    showNotification('error', cause instanceof Error ? cause.message : "账号删除失败");
   } finally {
     accountBusy.value = false;
   }
@@ -784,7 +750,6 @@ function requestBatchAccountDelete() {
     .filter((account) => selected.has(account.id))
     .map((account) => ({ ...account }));
   if (!accountBatchDeleteTargets.value.length) return;
-  accountDeleteError.value = "";
   accountBatchDeleteOpen.value = true;
 }
 
@@ -799,8 +764,6 @@ async function confirmBatchAccountDelete() {
     return;
   const ids = targets.map((account) => account.id);
   accountBusy.value = true;
-  accountDeleteError.value = "";
-  notice.value = "";
   try {
     await api(`/domains/${domainId.value}/accounts/batch-delete`, {
       method: "POST",
@@ -811,15 +774,14 @@ async function confirmBatchAccountDelete() {
     );
     accountBatchDeleteOpen.value = false;
     accountBatchDeleteTargets.value = [];
-    notice.value = `已软删除 ${ids.length} 个邮箱账号，可在回收站恢复或等待到期清理。`;
+    showNotification('success', `已软删除 ${ids.length} 个邮箱账号，可在回收站恢复或等待到期清理。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    accountDeleteError.value =
-      cause instanceof Error ? cause.message : "批量删除账号失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量删除账号失败");
   } finally {
     accountBusy.value = false;
   }
@@ -838,18 +800,16 @@ function toggleAlias(id: string, value: boolean | null) {
 async function batchAliasMode(mode: AliasMode) {
   if (!aliasSelected.value.length || aliasBusy.value || saving.value) return;
   aliasBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/domains/${domainId.value}/aliases/batch-mode`, {
       method: "POST",
       body: jsonBody({ ids: aliasSelected.value, mode }),
     });
-    notice.value = `已将 ${aliasSelected.value.length} 个别名调整为「${aliasModeLabel(mode)}」。`;
+    showNotification('success', `已将 ${aliasSelected.value.length} 个别名调整为「${aliasModeLabel(mode)}」。`);
     aliasSelected.value = [];
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量调整别名失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量调整别名失败");
   } finally {
     aliasBusy.value = false;
   }
@@ -864,20 +824,18 @@ async function confirmBatchAliasDelete() {
   if (!aliasSelected.value.length || aliasBusy.value || saving.value) return;
   aliasBusy.value = true;
   aliasBatchDeleteBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     const count = aliasSelected.value.length;
     await api(`/domains/${domainId.value}/aliases/batch-delete`, {
       method: "POST",
       body: jsonBody({ ids: aliasSelected.value }),
     });
-    notice.value = `已删除 ${count} 个邮箱别名。`;
+    showNotification('success', `已删除 ${count} 个邮箱别名。`);
     aliasSelected.value = [];
     aliasBatchDeleteOpen.value = false;
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量删除别名失败";
+    showNotification('error', cause instanceof Error ? cause.message : "批量删除别名失败");
   } finally {
     aliasBusy.value = false;
     aliasBatchDeleteBusy.value = false;
@@ -892,7 +850,6 @@ function openAliasEdit(alias: Alias) {
       alias.targetAccountId ?? accountOptions.value[0]?.value ?? null,
     mode: alias.mode === "ReceiveOnly" ? "ReceiveOnly" : "SendReceive",
   };
-  dialogError.value = "";
   aliasEditOpen.value = true;
 }
 
@@ -906,7 +863,6 @@ async function saveAliasEdit() {
   )
     return;
   aliasBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/aliases/${target.id}`, {
       method: "PUT",
@@ -917,10 +873,10 @@ async function saveAliasEdit() {
       }),
     });
     aliasEditOpen.value = false;
-    notice.value = "邮箱别名已更新。";
+    showNotification('success', "邮箱别名已更新。");
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "别名更新失败";
+    showNotification('error', cause instanceof Error ? cause.message : "别名更新失败");
   } finally {
     aliasBusy.value = false;
   }
@@ -937,15 +893,13 @@ async function confirmDeleteAlias() {
     return;
   aliasBusy.value = true;
   aliasDeleteBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await api(`/aliases/${alias.id}`, { method: "DELETE" });
-    notice.value = `${alias.source} 已删除。`;
+    showNotification('success', `${alias.source} 已删除。`);
     aliasDeleteTarget.value = null;
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "别名删除失败";
+    showNotification('error', cause instanceof Error ? cause.message : "别名删除失败");
   } finally {
     aliasBusy.value = false;
     aliasDeleteBusy.value = false;
@@ -954,7 +908,6 @@ async function confirmDeleteAlias() {
 
 async function loadQuarantine() {
   quarantineLoading.value = true;
-  error.value = "";
   try {
     const query = new globalThis.URLSearchParams({
       page: String(quarantinePage.value),
@@ -973,7 +926,7 @@ async function loadQuarantine() {
   } catch (cause) {
     quarantineRows.value = [];
     quarantineTotal.value = 0;
-    error.value = cause instanceof Error ? cause.message : "隔离邮件加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "隔离邮件加载失败");
   } finally {
     quarantineLoading.value = false;
   }
@@ -983,14 +936,12 @@ async function openQuarantineDetail(item: QuarantineListItem) {
   quarantineDetailOpen.value = true;
   quarantineDetailLoading.value = true;
   quarantineDetail.value = null;
-  error.value = "";
   try {
     quarantineDetail.value = await api<QuarantineDetailView>(
       `/domains/${domainId.value}/quarantine/${item.id}/raw`,
     );
   } catch (cause) {
-    error.value =
-      cause instanceof Error ? cause.message : "隔离邮件原文加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "隔离邮件原文加载失败");
     quarantineDetailOpen.value = false;
   } finally {
     quarantineDetailLoading.value = false;
@@ -1000,15 +951,14 @@ async function openQuarantineDetail(item: QuarantineListItem) {
 async function downloadQuarantineDetail() {
   if (!quarantineDetail.value || quarantineDownloadLoading.value) return;
   quarantineDownloadLoading.value = true;
-  error.value = "";
   try {
     const fileName = await downloadQuarantineRaw(
       domainId.value,
       quarantineDetail.value.record.id,
     );
-    notice.value = `完整邮件原文已下载：${fileName}`;
+    showNotification('success', `完整邮件原文已下载：${fileName}`);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "邮件原文下载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮件原文下载失败");
   } finally {
     quarantineDownloadLoading.value = false;
   }
@@ -1028,8 +978,6 @@ async function confirmQuarantineAction() {
   const kind = quarantineActionKind.value;
   if (!target || !kind || quarantineBusy.value) return;
   quarantineBusy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     if (kind === "release")
       await api(`/domains/${domainId.value}/quarantine/${target.id}/release`, {
@@ -1043,13 +991,12 @@ async function confirmQuarantineAction() {
       });
     quarantineActionTarget.value = null;
     quarantineActionKind.value = null;
-    notice.value =
-      kind === "release"
+    showNotification('success', kind === "release"
         ? "隔离邮件已放行并重新进入投递流程。"
-        : "隔离邮件已删除。";
+        : "隔离邮件已删除。");
     await Promise.all([loadQuarantine(), reloadHealth()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "隔离操作失败";
+    showNotification('error', cause instanceof Error ? cause.message : "隔离操作失败");
   } finally {
     quarantineBusy.value = false;
   }
@@ -1057,14 +1004,13 @@ async function confirmQuarantineAction() {
 
 async function loadAudit() {
   auditLoading.value = true;
-  error.value = "";
   try {
     auditRows.value = await api<DomainAuditEntry[]>(
       `/domains/${domainId.value}/audit`,
     );
   } catch (cause) {
     auditRows.value = [];
-    error.value = cause instanceof Error ? cause.message : "域审计加载失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域审计加载失败");
   } finally {
     auditLoading.value = false;
   }
@@ -1072,25 +1018,24 @@ async function loadAudit() {
 
 function openDomainDelete() {
   domainDeleteConfirm.value = "";
-  dialogError.value = "";
   domainDeleteOpen.value = true;
 }
 
 async function deleteDomain() {
   if (
     !domain.value ||
+    domain.value.isActive ||
+    saving.value ||
     domainDeleteConfirm.value !== domain.value.name ||
     domainDeleteBusy.value
   )
     return;
   domainDeleteBusy.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}`, { method: "DELETE" });
     await router.push({ name: "domains" });
   } catch (cause) {
-    dialogError.value =
-      cause instanceof Error ? cause.message : "邮件域删除失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮件域删除失败");
   } finally {
     domainDeleteBusy.value = false;
   }
@@ -1099,18 +1044,17 @@ async function deleteDomain() {
 async function toggleDomainActive() {
   if (!domain.value || saving.value) return;
   saving.value = true;
-  error.value = "";
   try {
     await api(`/domains/${domainId.value}`, {
       method: "PATCH",
       body: jsonBody({ isActive: !domain.value.isActive }),
     });
     domain.value.isActive = !domain.value.isActive;
-    notice.value = domain.value.isActive
+    showNotification('success', domain.value.isActive
       ? "邮件域已启用。"
-      : "邮件域已停用，不再接受新会话。";
+      : "邮件域已停用，不再接受新会话。");
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "域状态更新失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域状态更新失败");
   } finally {
     saving.value = false;
   }
@@ -1118,14 +1062,12 @@ async function toggleDomainActive() {
 
 function openAccountDialog() {
   accountDraft.value = { localPart: "", password: "", quotaGiB: 10 };
-  dialogError.value = "";
   accountDialogOpen.value = true;
 }
 
 async function createAccount() {
   if (!accountValid.value || saving.value) return;
   saving.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/accounts`, {
       method: "POST",
@@ -1136,14 +1078,14 @@ async function createAccount() {
       }),
     });
     accountDialogOpen.value = false;
-    notice.value = `邮箱 ${accountDraft.value.localPart.trim()}@${domain.value?.name} 已创建。`;
+    showNotification('success', `邮箱 ${accountDraft.value.localPart.trim()}@${domain.value?.name} 已创建。`);
     await Promise.all([
       loadAccounts(),
       reloadHealth(),
       loadAliasTargetAccounts(),
     ]);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "邮箱创建失败";
+    showNotification('error', cause instanceof Error ? cause.message : "邮箱创建失败");
   } finally {
     saving.value = false;
   }
@@ -1155,24 +1097,22 @@ function openAliasDialog() {
     targetAccountId: accountOptions.value[0]?.value ?? null,
     mode: "SendReceive",
   };
-  dialogError.value = "";
   aliasDialogOpen.value = true;
 }
 
 async function createAlias() {
   if (!aliasValid.value || saving.value) return;
   saving.value = true;
-  dialogError.value = "";
   try {
     await api(`/domains/${domainId.value}/aliases`, {
       method: "POST",
       body: jsonBody(aliasDraft.value),
     });
     aliasDialogOpen.value = false;
-    notice.value = `别名 ${aliasDraft.value.sourceLocalPart.trim()}@${domain.value?.name} 已创建。`;
+    showNotification('success', `别名 ${aliasDraft.value.sourceLocalPart.trim()}@${domain.value?.name} 已创建。`);
     await Promise.all([loadAliases(), reloadHealth()]);
   } catch (cause) {
-    dialogError.value = cause instanceof Error ? cause.message : "别名创建失败";
+    showNotification('error', cause instanceof Error ? cause.message : "别名创建失败");
   } finally {
     saving.value = false;
   }
@@ -1181,7 +1121,6 @@ async function createAlias() {
 async function saveQuota() {
   if (!quotaValid.value || saving.value || !domain.value) return;
   saving.value = true;
-  error.value = "";
   try {
     const quotaBytes = Math.round(quotaGiB.value * 1024 ** 3);
     await api(`/domains/${domainId.value}/quota`, {
@@ -1189,9 +1128,9 @@ async function saveQuota() {
       body: jsonBody({ quotaBytes }),
     });
     domain.value.quotaBytes = quotaBytes;
-    notice.value = `域存储配额已更新为 ${quotaGiB.value} GiB。`;
+    showNotification('success', `域存储配额已更新为 ${quotaGiB.value} GiB。`);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "域配额保存失败";
+    showNotification('error', cause instanceof Error ? cause.message : "域配额保存失败");
   } finally {
     saving.value = false;
   }
@@ -1200,18 +1139,17 @@ async function saveQuota() {
 async function validateDns() {
   if (!domain.value) return;
   dnsLoading.value = true;
-  error.value = "";
   try {
     const validation = await validatePublishedDns(domainId.value);
     if (dnsCheck.value) dnsCheck.value.validation = validation;
     const attention = validation.items.filter(
       (item) => item.status.toLowerCase() !== "match",
     ).length;
-    notice.value = attention
+    showNotification('success', attention
       ? `DNS 发布校验完成，有 ${attention} 项需要处理。`
-      : "DNS 发布校验通过，所有记录均已匹配。";
+      : "DNS 发布校验通过，所有记录均已匹配。");
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "DNS 发布校验失败";
+    showNotification('error', cause instanceof Error ? cause.message : "DNS 发布校验失败");
   } finally {
     dnsLoading.value = false;
   }
@@ -1223,7 +1161,6 @@ function onDnsSaved(config: { settings: DomainManagement["dnsSettings"] }) {
       ...management.value.dnsSettings,
       ...config.settings,
     };
-  notice.value = "DNS 安全策略已保存。";
 }
 
 function onDkimGenerated(payload: { selector: string; publicKey: string }) {
@@ -1232,16 +1169,22 @@ function onDkimGenerated(payload: { selector: string; publicKey: string }) {
     management.value.domain.dkimPublicKey = payload.publicKey;
   }
   if (health.value) health.value.hasDkim = true;
-  notice.value = `DKIM 密钥已生成，selector：${payload.selector}。`;
 }
 
 async function reloadHealth() {
   health.value = await api<DomainHealth>(`/domains/${domainId.value}/health`);
 }
 
+async function onDirectoryChanged() {
+  try {
+    await reloadHealth();
+  } catch (cause) {
+    showNotification('error', cause instanceof Error ? cause.message : "域运行摘要刷新失败");
+  }
+}
+
 async function onCertificateChanged(next: DomainCertificateModel | null) {
   if (management.value) management.value.certificate = next;
-  notice.value = next ? "TLS 证书已更新并立即生效。" : "TLS 证书已删除。";
   try {
     await reloadHealth();
   } catch {
@@ -1299,22 +1242,28 @@ function aliasModeLabel(mode: AliasMode) {
 }
 
 function requestTab(value: unknown) {
-  if (value === "accounts" || value === "aliases") {
-    void router.push({ name: "account-directory", params: { id: domainId.value } });
-    return;
-  }
   const next = normalizeTab(value);
   if (next === tab.value) return;
-  if (route.name === "account-directory") {
-    void router.push({ name: "domain-detail", params: { id: domainId.value, tab: next } });
+  if (currentEditorSaving.value) {
+    notifyEditorSaving();
     return;
   }
-  if (currentEditorDirty.value || currentEditorSaving.value) {
+  if (currentEditorDirty.value) {
     pendingTab.value = next;
     leaveDialogOpen.value = true;
     return;
   }
-  tab.value = next;
+  openTab(next);
+}
+
+function openTab(next: TabKey) {
+  if (next === "accounts" || next === "aliases") {
+    void router.push({ name: "account-directory", params: { id: domainId.value } });
+  } else if (route.name === "account-directory") {
+    void router.push({ name: "domain-detail", params: { id: domainId.value, tab: next } });
+  } else {
+    tab.value = next;
+  }
 }
 
 function cancelEditorLeave() {
@@ -1331,7 +1280,11 @@ function confirmEditorLeave() {
     quotaGiB.value = Math.round(domain.value.quotaBytes / 1024 ** 3);
   pendingTab.value = null;
   leaveDialogOpen.value = false;
-  tab.value = next;
+  openTab(next);
+}
+
+function notifyEditorSaving() {
+  showNotification('warning', `${currentEditorLabel.value}正在保存，请等待保存完成后再离开。`);
 }
 
 function guardEditorNavigation(to: RouteLocationNormalized) {
@@ -1340,7 +1293,7 @@ function guardEditorNavigation(to: RouteLocationNormalized) {
     String(to.params.tab ?? "") === tab.value;
   if (remainsInCurrentWorkspace) return true;
   if (currentEditorSaving.value) {
-    globalThis.alert(`${currentEditorLabel.value}正在保存，请等待保存完成后再离开。`);
+    notifyEditorSaving();
     return false;
   }
   if (!currentEditorDirty.value) return true;
@@ -1366,6 +1319,7 @@ watch(
 watch(
   tab,
   (value) => {
+    if (route.name === "domain-rule-create") return;
     const query = { ...route.query };
     delete query.tab;
     delete query.section;
@@ -1458,44 +1412,25 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/domains">域与邮箱</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>{{ domain?.name || "域详情" }}</span>
-  </div>
-
+  <Teleport defer to="#domain-navigation-name">{{ domain?.name }}</Teleport>
+  <Teleport defer to="#domain-navigation">
+    <DomainNavigation :domain-id="domainId" :active="tab" @select="requestTab" />
+  </Teleport>
   <v-progress-linear
     v-if="loading && !domain"
     indeterminate
     color="primary"
     class="mb-5"
   />
-  <v-alert
-    v-if="error"
-    type="error"
-    variant="tonal"
-    closable
-    class="mb-4"
-    @click:close="error = ''"
-    >{{ error }}</v-alert
-  >
-  <v-alert
-    v-if="notice"
-    type="success"
-    variant="tonal"
-    closable
-    class="mb-4"
-    @click:close="notice = ''"
-    >{{ notice }}</v-alert
-  >
 
   <template v-if="domain && health">
     <PageHeader
+      v-if="tab === 'overview'"
       :title="domain.name"
-      :description="`${domain.mailHostName} · ${health.accountCount} 个邮箱账号`"
     >
       <StatusPill
-        :label="domain.isActive ? '运行中' : '已停用'"
+        class="domain-status"
+        :label="domain.isActive ? '已启用' : '已停用'"
         :tone="domain.isActive ? 'success' : 'neutral'"
       />
       <v-btn
@@ -1505,36 +1440,9 @@ onMounted(() => {
         @click="loadPage(true)"
         >刷新</v-btn
       >
-      <v-btn
-        color="primary"
-        prepend-icon="mdi-stethoscope"
-        :loading="dnsLoading"
-        @click="runDnsCheck"
-        >Direct MX 检查</v-btn
-      >
-      <v-btn
-        v-if="can('domain.manage', domainId)"
-        variant="outlined"
-        :prepend-icon="
-          domain.isActive
-            ? 'mdi-pause-circle-outline'
-            : 'mdi-play-circle-outline'
-        "
-        :loading="saving"
-        @click="toggleDomainActive"
-        >{{ domain.isActive ? "停用域" : "启用域" }}</v-btn
-      >
-      <v-btn
-        v-if="can('domain.manage', domainId)"
-        variant="outlined"
-        color="error"
-        prepend-icon="mdi-delete-outline"
-        @click="openDomainDelete"
-        >删除域</v-btn
-      >
     </PageHeader>
 
-    <section class="domain-summary" aria-label="域运行摘要">
+    <section v-if="tab === 'overview'" class="domain-summary" aria-label="域运行摘要">
       <div>
         <span>邮箱账号</span
         ><strong
@@ -1559,7 +1467,7 @@ onMounted(() => {
       </div>
       <div
         :class="{ 'is-clickable': can('domain.quarantine.read', domainId) }"
-        @click="can('domain.quarantine.read', domainId) && (tab = 'quarantine')"
+        @click="can('domain.quarantine.read', domainId) && requestTab('quarantine')"
       >
         <span>隔离待审</span><strong>{{ health.pendingQuarantineCount }}</strong
         ><small>{{
@@ -1578,14 +1486,17 @@ onMounted(() => {
       </div>
     </section>
 
-    <WorkspaceTabs :model-value="tab" :items="workspaceTabs" label="域详情工作区" @update:model-value="requestTab" />
-
     <section v-if="tab === 'overview'" class="domain-workspace">
+      <div v-if="!health.accountCount || !dnsCheck?.checkedAt" class="domain-setup">
+        <h2>接入邮件域</h2>
+        <v-btn variant="text" :to="`/domains/${domainId}/dns/records`">查看待发布记录</v-btn>
+        <v-btn variant="text" :to="`/domains/${domainId}/dns/check`">验证 DNS</v-btn>
+        <v-btn v-if="can('domain.account.manage', domainId)" variant="text" :to="`/domains/${domainId}/accounts/new`">创建邮箱</v-btn>
+      </div>
       <v-card flat class="panel readiness-panel">
         <div class="panel-head">
           <div>
             <h2>Direct MX 就绪性</h2>
-            <p>DNS 身份、传输安全与公网可达性检查</p>
           </div>
           <StatusPill v-bind="dnsStatusView(dnsCheck?.status)" />
         </div>
@@ -1608,7 +1519,7 @@ onMounted(() => {
               ><small>{{ item.name }}</small></span
             >
             <span class="readiness-value">{{
-              item.actual.join(" · ") || "未发布"
+              item.actual.join("、") || "未发布"
             }}</span>
           </div>
           <div
@@ -1643,7 +1554,6 @@ onMounted(() => {
         <div class="panel-head">
           <div>
             <h2>域配置</h2>
-            <p>邮件主机与运行参数</p>
           </div>
           <v-btn
             v-if="can('domain.manage', domainId)"
@@ -1683,13 +1593,32 @@ onMounted(() => {
             <dd>{{ date(health.lastAuditAt) }}</dd>
           </div>
         </dl>
+        <div class="domain-info-actions">
+          <v-btn variant="outlined" size="small" prepend-icon="mdi-stethoscope" :loading="dnsLoading" @click="runDnsCheck">
+            Direct MX 检查
+          </v-btn>
+          <template v-if="can('domain.manage', domainId)">
+            <v-btn
+              class="domain-toggle"
+              variant="tonal"
+              size="small"
+              :color="domain.isActive ? 'warning' : 'primary'"
+              :prepend-icon="domain.isActive ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
+              :loading="saving"
+              :disabled="domainDeleteBusy"
+              @click="toggleDomainActive"
+            >{{ domain.isActive ? "停用域" : "启用域" }}</v-btn>
+            <v-btn variant="outlined" size="small" color="error" prepend-icon="mdi-delete-outline" @click="openDomainDelete">
+              删除域
+            </v-btn>
+          </template>
+        </div>
       </v-card>
 
       <v-card flat class="panel connection-panel">
         <div class="panel-head">
           <div>
             <h2>客户端连接</h2>
-            <p>可用于邮件客户端的服务端点</p>
           </div>
         </div>
         <div class="connection-list">
@@ -1721,17 +1650,13 @@ onMounted(() => {
     </section>
 
     <section v-else-if="tab === 'accounts' && route.name === 'account-directory'" class="account-directory-workspace">
-      <AccountDirectoryView embedded />
+      <AccountDirectoryView embedded @changed="onDirectoryChanged" />
     </section>
 
     <section v-else-if="tab === 'accounts'" class="tab-panel panel">
       <div class="tab-toolbar">
         <div>
           <h2>邮箱账号</h2>
-          <p>
-            域总计 {{ health.accountCount }} 个账号，筛选后共
-            {{ accountTotal }} 条；批量操作只作用于当前页已勾选的账号
-          </p>
         </div>
         <div class="tab-toolbar__actions">
           <v-text-field
@@ -1924,8 +1849,8 @@ onMounted(() => {
       </v-table>
       <div class="table-footer">
         <span
-          >第 {{ accountPage }} / {{ accountPageCount }} 页 · 每页
-          {{ accountPageSize }} 条 · 共 {{ accountTotal }} 条</span
+          >第 {{ accountPage }} / {{ accountPageCount }} 页，每页
+          {{ accountPageSize }} 条，共 {{ accountTotal }} 条</span
         >
         <v-pagination
           v-model="accountPage"
@@ -1940,10 +1865,6 @@ onMounted(() => {
         <div class="tab-toolbar">
           <div>
             <h2>邮箱别名</h2>
-            <p>
-              将其他地址绑定到真实邮箱账号，可选「可收可发」或「仅收信」；共
-              {{ aliasTotal }} 条，批量操作只作用于当前页已勾选的别名
-            </p>
           </div>
           <div class="tab-toolbar__actions">
             <v-text-field
@@ -2075,8 +1996,8 @@ onMounted(() => {
         </v-table>
         <div class="table-footer">
           <span
-            >第 {{ aliasPage }} / {{ aliasPageCount }} 页 · 每页
-            {{ aliasPageSize }} 条 · 共 {{ aliasTotal }} 条</span
+            >第 {{ aliasPage }} / {{ aliasPageCount }} 页，每页
+            {{ aliasPageSize }} 条，共 {{ aliasTotal }} 条</span
           >
           <v-pagination
             v-model="aliasPage"
@@ -2095,16 +2016,12 @@ onMounted(() => {
       :can-preview="!isPreviewMode() && can('operations.mail.read') && can('operations.mail.content.read')"
     />
 
-    <section v-else-if="tab === 'quarantine'" class="tab-panel panel">
-      <div class="tab-toolbar">
-        <div>
-          <h2>隔离审核</h2>
-          <p>
-            被安全插件拦截的邮件在此人工放行或删除，共
-            {{ quarantineTotal }} 条记录
-          </p>
-        </div>
-        <div class="tab-toolbar__actions">
+    <section v-else-if="tab === 'quarantine'">
+      <PageHeader title="隔离审核">
+        <v-btn icon="mdi-refresh" variant="text" aria-label="刷新隔离列表" :loading="quarantineLoading" @click="loadQuarantine" />
+      </PageHeader>
+      <div class="panel domain-list-panel">
+        <div class="domain-list-filters">
           <v-text-field
             v-model="quarantineSearch"
             placeholder="搜索发件人、收件人或原因"
@@ -2117,99 +2034,92 @@ onMounted(() => {
             :items="quarantineStatusItems"
             hide-details
           />
-          <v-btn
-            icon="mdi-refresh"
-            variant="text"
-            aria-label="刷新隔离列表"
-            :loading="quarantineLoading"
-            @click="loadQuarantine"
+        </div>
+        <v-table>
+          <thead>
+            <tr>
+              <th>发件人与原因</th>
+              <th>收件人</th>
+              <th>来源</th>
+              <th>大小</th>
+              <th>隔离时间</th>
+              <th>状态</th>
+              <th class="actions-column">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="quarantineLoading">
+              <td colspan="7">
+                <v-progress-linear indeterminate color="primary" />
+              </td>
+            </tr>
+            <tr v-else-if="!quarantineRows.length">
+              <td colspan="7" class="empty-row">没有符合条件的隔离邮件</td>
+            </tr>
+            <tr v-for="item in quarantineRows" v-else :key="item.id">
+              <td class="quarantine-reason">
+                <b>{{ item.sender }}</b
+                ><small>{{ item.reason }}</small
+                ><small v-if="item.pluginName" class="row-id">{{
+                  item.pluginName
+                }}</small>
+              </td>
+              <td>{{ item.recipients.join(", ") }}</td>
+              <td>
+                <code>{{ item.remoteAddress }}</code>
+              </td>
+              <td>{{ bytes(item.size) }}</td>
+              <td>{{ date(item.quarantinedAt) }}</td>
+              <td>
+                <StatusPill v-bind="quarantineStatusPresentation(item.status)" />
+              </td>
+              <td class="actions-column">
+                <v-btn
+                  size="small"
+                  variant="text"
+                  prepend-icon="mdi-file-eye-outline"
+                  @click="openQuarantineDetail(item)"
+                  >查看原文</v-btn
+                >
+                <template
+                  v-if="
+                    can('domain.quarantine.manage', domainId) &&
+                    item.status === 'PendingReview'
+                  "
+                >
+                  <v-btn
+                    size="small"
+                    variant="text"
+                    color="primary"
+                    prepend-icon="mdi-email-check-outline"
+                    :disabled="quarantineBusy"
+                    @click="requestQuarantineAction(item, 'release')"
+                    >放行</v-btn
+                  >
+                  <v-btn
+                    size="small"
+                    variant="text"
+                    color="error"
+                    prepend-icon="mdi-delete-outline"
+                    :disabled="quarantineBusy"
+                    @click="requestQuarantineAction(item, 'delete')"
+                    >删除</v-btn
+                  >
+                </template>
+              </td>
+            </tr>
+          </tbody>
+        </v-table>
+        <div class="table-footer">
+          <span
+            >第 {{ quarantinePage }} / {{ quarantinePageCount }} 页，每页
+            {{ quarantinePageSize }} 条</span
+          ><v-pagination
+            v-model="quarantinePage"
+            :length="quarantinePageCount"
+            density="compact"
           />
         </div>
-      </div>
-      <v-table>
-        <thead>
-          <tr>
-            <th>发件人与原因</th>
-            <th>收件人</th>
-            <th>来源</th>
-            <th>大小</th>
-            <th>隔离时间</th>
-            <th>状态</th>
-            <th class="actions-column">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="quarantineLoading">
-            <td colspan="7">
-              <v-progress-linear indeterminate color="primary" />
-            </td>
-          </tr>
-          <tr v-else-if="!quarantineRows.length">
-            <td colspan="7" class="empty-row">没有符合条件的隔离邮件</td>
-          </tr>
-          <tr v-for="item in quarantineRows" v-else :key="item.id">
-            <td class="quarantine-reason">
-              <b>{{ item.sender }}</b
-              ><small>{{ item.reason }}</small
-              ><small v-if="item.pluginName" class="row-id">{{
-                item.pluginName
-              }}</small>
-            </td>
-            <td>{{ item.recipients.join(", ") }}</td>
-            <td>
-              <code>{{ item.remoteAddress }}</code>
-            </td>
-            <td>{{ bytes(item.size) }}</td>
-            <td>{{ date(item.quarantinedAt) }}</td>
-            <td>
-              <StatusPill v-bind="quarantineStatusPresentation(item.status)" />
-            </td>
-            <td class="actions-column">
-              <v-btn
-                size="small"
-                variant="text"
-                prepend-icon="mdi-file-eye-outline"
-                @click="openQuarantineDetail(item)"
-                >查看原文</v-btn
-              >
-              <template
-                v-if="
-                  can('domain.quarantine.manage', domainId) &&
-                  item.status === 'PendingReview'
-                "
-              >
-                <v-btn
-                  size="small"
-                  variant="text"
-                  color="primary"
-                  prepend-icon="mdi-email-check-outline"
-                  :disabled="quarantineBusy"
-                  @click="requestQuarantineAction(item, 'release')"
-                  >放行</v-btn
-                >
-                <v-btn
-                  size="small"
-                  variant="text"
-                  color="error"
-                  prepend-icon="mdi-delete-outline"
-                  :disabled="quarantineBusy"
-                  @click="requestQuarantineAction(item, 'delete')"
-                  >删除</v-btn
-                >
-              </template>
-            </td>
-          </tr>
-        </tbody>
-      </v-table>
-      <div class="table-footer">
-        <span
-          >第 {{ quarantinePage }} / {{ quarantinePageCount }} 页 · 每页
-          {{ quarantinePageSize }} 条</span
-        ><v-pagination
-          v-model="quarantinePage"
-          :length="quarantinePageCount"
-          density="compact"
-        />
       </div>
     </section>
 
@@ -2221,57 +2131,48 @@ onMounted(() => {
       />
     </section>
 
-    <section v-else-if="tab === 'audit'" class="tab-panel panel">
-      <div class="tab-toolbar">
-        <div>
-          <h2>域审计</h2>
-          <p>该域最近的账号、别名、规则、DNS 与证书变更记录</p>
-        </div>
-        <div class="tab-toolbar__actions">
-          <v-btn
-            icon="mdi-refresh"
-            variant="text"
-            aria-label="刷新域审计"
-            :loading="auditLoading"
-            @click="loadAudit"
-          />
-        </div>
+    <section v-else-if="tab === 'audit'">
+      <PageHeader title="域审计">
+        <v-btn icon="mdi-refresh" variant="text" aria-label="刷新域审计" :loading="auditLoading" @click="loadAudit" />
+      </PageHeader>
+      <div class="panel domain-list-panel">
+        <v-table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>操作者</th>
+              <th>动作</th>
+              <th>资源</th>
+              <th>详情</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="auditLoading">
+              <td colspan="5">
+                <v-progress-linear indeterminate color="primary" />
+              </td>
+            </tr>
+            <tr v-else-if="!auditRows.length">
+              <td colspan="5" class="empty-row">尚无域级审计记录</td>
+            </tr>
+            <tr v-for="entry in auditRows" v-else :key="entry.id">
+              <td>{{ date(entry.createdAt) }}</td>
+              <td>{{ entry.actor }}</td>
+              <td>
+                {{ entry.actionLabel || entry.action }}
+              </td>
+              <td>
+                <details><summary>资源标识</summary><code>{{ entry.resource }}</code></details>
+              </td>
+              <td class="quarantine-reason">{{ entry.detail || "—" }}</td>
+            </tr>
+          </tbody>
+        </v-table>
       </div>
-      <v-table>
-        <thead>
-          <tr>
-            <th>时间</th>
-            <th>操作者</th>
-            <th>动作</th>
-            <th>资源</th>
-            <th>详情</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="auditLoading">
-            <td colspan="5">
-              <v-progress-linear indeterminate color="primary" />
-            </td>
-          </tr>
-          <tr v-else-if="!auditRows.length">
-            <td colspan="5" class="empty-row">尚无域级审计记录</td>
-          </tr>
-          <tr v-for="entry in auditRows" v-else :key="entry.id">
-            <td>{{ date(entry.createdAt) }}</td>
-            <td>{{ entry.actor }}</td>
-            <td>
-              <code>{{ entry.action }}</code>
-            </td>
-            <td>
-              <code>{{ entry.resource }}</code>
-            </td>
-            <td class="quarantine-reason">{{ entry.detail || "—" }}</td>
-          </tr>
-        </tbody>
-      </v-table>
     </section>
 
     <section v-else-if="tab === 'dns'" class="dns-tab">
+      <PageHeader title="DNS 与安全" />
       <DomainDnsWorkspace
         :domain-id="domainId"
         :domain-name="domain.name"
@@ -2289,27 +2190,32 @@ onMounted(() => {
         @saving-changed="dnsSaving = $event"
       />
     </section>
-    <DomainCertificateWorkspace
-      v-else-if="tab === 'cert'"
-      :domain-id="domainId"
-      :domain-name="domain.name"
-      :mail-host-name="domain.mailHostName"
-      :certificate="certificate"
-      :outbound-addresses="management?.outboundAddressOptions ?? []"
-      :can-manage="can('domain.manage', domainId)"
-      @changed="onCertificateChanged"
-      @dirty-changed="certificateDirty = $event"
-      @saving-changed="certificateSaving = $event"
-    />
+    <section v-else-if="tab === 'cert'">
+      <PageHeader title="证书与连接" />
+      <DomainCertificateWorkspace
+        :domain-id="domainId"
+        :domain-name="domain.name"
+        :mail-host-name="domain.mailHostName"
+        :certificate="certificate"
+        :outbound-addresses="management?.outboundAddressOptions ?? []"
+        :can-manage="can('domain.manage', domainId)"
+        @changed="onCertificateChanged"
+        @dirty-changed="certificateDirty = $event"
+        @saving-changed="certificateSaving = $event"
+      />
+    </section>
 
-    <section v-else class="quota-workspace">
+    <section v-else>
+      <PageHeader title="域存储配额">
+        <v-btn
+          v-if="can('domain.manage', domainId)"
+          color="primary"
+          :disabled="!quotaValid || quotaGiB === Math.round(domain.quotaBytes / 1024 ** 3)"
+          :loading="saving"
+          @click="saveQuota"
+        >保存配额</v-btn>
+      </PageHeader>
       <v-card flat class="panel quota-panel">
-        <div class="panel-head">
-          <div>
-            <h2>域存储配额</h2>
-            <p>限制该域全部邮箱和邮件内容的总存储量</p>
-          </div>
-        </div>
         <div class="quota-overview">
           <span
             ><strong>{{ bytes(domain.usedBytes) }}</strong
@@ -2333,30 +2239,19 @@ onMounted(() => {
           <v-text-field
             v-model.number="quotaGiB"
             type="number"
-            label="新配额（GiB）"
+            label="存储配额"
             :min="minimumQuotaGiB"
             max="102400"
             suffix="GiB"
+            :hint="`允许范围 ${minimumQuotaGiB} 至 102400 GiB`"
+            persistent-hint
+            :readonly="!can('domain.manage', domainId)"
             :error-messages="
               quotaGiB < minimumQuotaGiB
                 ? `不能低于当前已用存储，至少 ${minimumQuotaGiB} GiB`
                 : ''
             "
           />
-          <div>
-            <span>允许范围 {{ minimumQuotaGiB }} 至 102400 GiB</span
-            ><v-btn
-              v-if="can('domain.manage', domainId)"
-              color="primary"
-              :disabled="
-                !quotaValid ||
-                quotaGiB === Math.round(domain.quotaBytes / 1024 ** 3)
-              "
-              :loading="saving"
-              @click="saveQuota"
-              >保存配额</v-btn
-            >
-          </div>
         </div>
       </v-card>
     </section>
@@ -2365,10 +2260,7 @@ onMounted(() => {
   <v-dialog v-model="leaveDialogOpen" max-width="520" persistent>
     <v-card :title="`放弃“${currentEditorLabel}”修改？`">
       <v-card-text>
-        <v-alert v-if="currentEditorSaving" type="info" variant="tonal" class="mb-4">
-          {{ currentEditorLabel }}正在保存，请等待保存完成后再离开。
-        </v-alert>
-        <p v-else class="mb-0">当前{{ currentEditorLabel }}尚未保存。离开后，本次修改将无法恢复。</p>
+        <p class="mb-0">当前{{ currentEditorLabel }}尚未保存。离开后，本次修改将无法恢复。</p>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -2384,38 +2276,29 @@ onMounted(() => {
     :persistent="saving || domainEditDirty"
     @update:model-value="(value) => { if (!value) requestCloseDomainEdit(); }"
   >
-    <v-card title="编辑域配置"
-      ><v-card-text
-        ><v-alert
-          v-if="dialogError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ dialogError }}</v-alert
-        ><v-text-field
+    <v-card title="编辑域配置">
+      <v-card-text>
+        <label class="domain-edit-label" for="domain-edit-mail-host">邮件主机名</label>
+        <v-text-field
+          id="domain-edit-mail-host"
           v-model="domainDraft.mailHostName"
-          label="邮件主机名"
           placeholder="mail.example.com"
-        /><v-switch
-          v-model="domainDraft.isActive"
-          label="启用该域"
           hide-details
         />
-        <p class="dialog-hint">
-          停用后不再接受该域的新协议会话，但不会删除现有邮件数据。
-        </p></v-card-text
-      ><v-card-actions
-        ><v-spacer /><v-btn :disabled="saving" @click="requestCloseDomainEdit"
-          >取消</v-btn
-        ><v-btn
+        <v-switch v-model="domainDraft.isActive" label="启用该域" hide-details />
+        <p class="dialog-hint">停用后不再接受该域的新协议会话，但不会删除现有邮件数据。</p>
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn :disabled="saving" @click="requestCloseDomainEdit">取消</v-btn>
+        <v-btn
           color="primary"
           :loading="saving"
           :disabled="!domainDraft.mailHostName.trim() || !domainEditDirty"
           @click="saveDomain"
-          >保存配置</v-btn
-        ></v-card-actions
-      ></v-card
-    >
+        >保存配置</v-btn>
+      </v-card-actions>
+    </v-card>
   </v-dialog>
 
   <v-dialog v-model="domainEditDiscardOpen" max-width="500" persistent>
@@ -2434,12 +2317,6 @@ onMounted(() => {
   <v-dialog v-model="accountDialogOpen" max-width="580" :persistent="saving">
     <v-card title="新建邮箱账号"
       ><v-card-text
-        ><v-alert
-          v-if="dialogError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ dialogError }}</v-alert
         ><v-text-field
           v-model="accountDraft.localPart"
           label="邮箱本地部分"
@@ -2477,12 +2354,6 @@ onMounted(() => {
   <v-dialog v-model="aliasDialogOpen" max-width="580" :persistent="saving">
     <v-card title="新建邮箱别名"
       ><v-card-text
-        ><v-alert
-          v-if="dialogError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ dialogError }}</v-alert
         ><v-text-field
           v-model="aliasDraft.sourceLocalPart"
           label="别名本地部分"
@@ -2518,9 +2389,6 @@ onMounted(() => {
   <v-dialog v-model="accountEditOpen" max-width="560" :persistent="accountBusy">
     <v-card title="编辑邮箱账号">
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <p class="dialog-target">{{ accountEditTarget?.address }}</p>
         <v-switch
           v-model="accountEditDraft.isEnabled"
@@ -2565,9 +2433,6 @@ onMounted(() => {
   >
     <v-card title="重置邮箱密码">
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <v-alert type="warning" variant="tonal" density="compact" class="mb-4"
           >重置后客户端需使用新密码重新登录，正在同步的会话可能中断。</v-alert
         >
@@ -2621,13 +2486,6 @@ onMounted(() => {
   >
     <v-card v-if="accountDeleteTarget" title="确认软删除邮箱账号">
       <v-card-text>
-        <v-alert
-          v-if="accountDeleteError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ accountDeleteError }}</v-alert
-        >
         <v-alert type="warning" variant="tonal" class="mb-4"
           >该账号及其邮箱数据将进入回收站；在保留期内可以恢复，超过保留期后由维护任务永久清理。</v-alert
         >
@@ -2655,13 +2513,6 @@ onMounted(() => {
   <v-dialog v-model="accountBatchDeleteOpen" max-width="560" persistent>
     <v-card title="确认批量软删除邮箱账号">
       <v-card-text>
-        <v-alert
-          v-if="accountDeleteError"
-          type="error"
-          variant="tonal"
-          class="mb-4"
-          >{{ accountDeleteError }}</v-alert
-        >
         <v-alert
           v-if="accountBatchDeleteTargets.some((account) => account.isEnabled)"
           type="warning"
@@ -2707,9 +2558,6 @@ onMounted(() => {
   <v-dialog v-model="aliasEditOpen" max-width="580" :persistent="aliasBusy">
     <v-card title="编辑邮箱别名">
       <v-card-text>
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <p class="dialog-target">{{ aliasEditTarget?.source }}</p>
         <v-text-field
           v-model="aliasEditDraft.sourceLocalPart"
@@ -2930,13 +2778,15 @@ onMounted(() => {
     :persistent="domainDeleteBusy"
   >
     <v-card title="删除邮件域">
-      <v-card-text>
+      <v-card-text v-if="domain?.isActive">
+        <v-alert type="warning" variant="tonal">
+          请先在「域配置」中停用 {{ domain.name }}，再删除该域。
+        </v-alert>
+      </v-card-text>
+      <v-card-text v-else>
         <v-alert type="error" variant="tonal" class="mb-4"
           >删除后该域的邮箱、别名、规则与证书会进入清理流程，客户端将立即无法收发邮件。</v-alert
         >
-        <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4">{{
-          dialogError
-        }}</v-alert>
         <p class="mb-3">请输入域名「{{ domain?.name }}」确认删除。</p>
         <v-text-field
           v-model="domainDeleteConfirm"
@@ -2950,11 +2800,12 @@ onMounted(() => {
         ><v-spacer /><v-btn
           :disabled="domainDeleteBusy"
           @click="domainDeleteOpen = false"
-          >取消</v-btn
+          >{{ domain?.isActive ? "返回域配置" : "取消" }}</v-btn
         ><v-btn
+          v-if="domain && !domain.isActive"
           color="error"
           :loading="domainDeleteBusy"
-          :disabled="domainDeleteConfirm !== domain?.name"
+          :disabled="saving || domainDeleteConfirm !== domain.name"
           @click="deleteDomain"
           >确认删除</v-btn
         ></v-card-actions
@@ -2964,6 +2815,9 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.domain-setup { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border: 1px solid var(--border); background: var(--surface); }
+.domain-setup h2 { font-size: 16px; margin-right: auto; }
+
 .domain-summary {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -3067,6 +2921,12 @@ onMounted(() => {
 .domain-info-panel {
   min-width: 0;
 }
+.domain-info-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--border); }
+.domain-toggle.text-warning { color: #8a5000 !important; font-weight: 650; }
+.domain-status { padding: 6px 12px; font-size: 13px; font-weight: 700; }
+.domain-status.is-success { background: #d7f5e5; color: #06704d; }
+.domain-status i { width: 8px; height: 8px; }
+.domain-edit-label { display: block; margin-bottom: 8px; font-weight: 600; }
 .domain-info-list,
 .policy-list {
   margin: 0;
@@ -3223,16 +3083,12 @@ onMounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.quota-workspace {
-  max-width: 920px;
-}
 .quota-panel {
-  padding-bottom: 22px;
+  padding: 24px;
 }
 .quota-overview {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  margin: 0 22px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   border: 1px solid var(--border);
   border-radius: 8px;
 }
@@ -3255,26 +3111,19 @@ onMounted(() => {
   font-size: 11px;
 }
 .quota-progress {
-  margin: 20px 22px;
-  width: calc(100% - 44px);
+  margin: 20px 0;
 }
 .quota-editor {
-  margin: 0 22px;
-  padding-top: 18px;
+  padding-top: 20px;
   border-top: 1px solid var(--border);
 }
 .quota-editor :deep(.v-text-field) {
   max-width: 320px;
 }
-.quota-editor > div {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-}
-.quota-editor > div span {
-  color: var(--text-muted);
-  font-size: 11px;
+@media (max-width: 600px) {
+  .quota-panel { padding: 16px; }
+  .quota-overview > span { padding: 12px 8px; }
+  .quota-overview strong { font-size: 16px; overflow-wrap: anywhere; }
 }
 .dialog-hint {
   margin: 14px 0 0;

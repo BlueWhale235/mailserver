@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { grantScopeLabel } from '../../lib/grantScope'
+import { showNotification } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ApiError, api, jsonBody } from '../../lib/api'
@@ -8,6 +10,9 @@ import StatusPill from '../../components/StatusPill.vue'
 import { usePermission } from '../../composables/usePermission'
 
 interface AdminUser {
+  hasSystemGrants?: boolean
+  allDomains?: boolean
+  domainCount?: number
   id: string
   userName: string
   isEnabled: boolean
@@ -49,15 +54,12 @@ const totalCount = ref(0)
 const page = ref(1)
 const pageSize = 20
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
 const search = ref<string | null>('')
 const statusFilter = ref<'Any' | 'Enabled' | 'Disabled'>('Any')
 const saveLoading = ref(false)
 
 const createOpen = ref(false)
 const createLoading = ref(false)
-const createError = ref('')
 const createForm = ref({ userName: '', password: '', isEnabled: true })
 const createGrants = ref<GrantInput[]>([{ permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' }])
 const createBaseline = ref('')
@@ -111,7 +113,6 @@ async function loadPermissionResources() {
 
 async function loadAdmins() {
   loading.value = true
-  error.value = ''
   try {
     const params = new globalThis.URLSearchParams({ page: '1', pageSize: '100' })
     const normalizedSearch = search.value?.trim() ?? ''
@@ -125,7 +126,7 @@ async function loadAdmins() {
   } catch (cause) {
     rows.value = []
     totalCount.value = 0
-    error.value = cause instanceof Error ? cause.message : '管理员列表加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '管理员列表加载失败')
   } finally {
     loading.value = false
   }
@@ -138,7 +139,6 @@ function applyFilters() {
 
 async function openCreate() {
   createOpen.value = true
-  createError.value = ''
   createForm.value = { userName: '', password: '', isEnabled: true }
   createGrants.value = [{ permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' }]
   createBaseline.value = createSnapshot.value
@@ -146,7 +146,7 @@ async function openCreate() {
   try {
     await loadPermissionResources()
   } catch (cause) {
-    createError.value = cause instanceof Error ? cause.message : '权限目录加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '权限目录加载失败')
   } finally {
     permissionLoading.value = false
   }
@@ -155,7 +155,6 @@ async function openCreate() {
 async function createAdmin() {
   if (!createValid.value) return
   createLoading.value = true
-  createError.value = ''
   try {
     await api('/admins', {
       method: 'POST',
@@ -169,10 +168,10 @@ async function createAdmin() {
     createOpen.value = false
     createBaseline.value = ''
     createForm.value = { userName: '', password: '', isEnabled: true }
-    notice.value = '管理员已创建'
+    showNotification('success', '管理员已创建')
     await loadAdmins()
   } catch (cause) {
-    createError.value = cause instanceof ApiError ? cause.message : '创建管理员失败'
+    showNotification('error', cause instanceof ApiError ? cause.message : '创建管理员失败')
   } finally {
     createLoading.value = false
   }
@@ -188,7 +187,6 @@ function openEdit(admin: AdminUser) {
 async function saveEdit() {
   if (!editTarget.value || !editValid.value || !editDirty.value) return
   saveLoading.value = true
-  error.value = ''
   try {
     await api(`/admins/${editTarget.value.id}`, {
       method: 'PATCH',
@@ -201,10 +199,10 @@ async function saveEdit() {
     editOpen.value = false
     editForm.value.password = ''
     editBaseline.value = ''
-    notice.value = '管理员信息已更新'
+    showNotification('success', '管理员信息已更新')
     await loadAdmins()
   } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : '更新管理员失败'
+    showNotification('error', cause instanceof ApiError ? cause.message : '更新管理员失败')
   } finally {
     saveLoading.value = false
   }
@@ -225,7 +223,7 @@ async function openGrants(admin: AdminUser) {
     grantSelection.value = current.map(g => ({ permissionCode: g.permissionCode, resourceType: g.resourceType, resourceKey: g.resourceKey }))
     grantBaseline.value = grantSnapshot.value
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '授权信息加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '授权信息加载失败')
   } finally {
     grantLoading.value = false
   }
@@ -234,7 +232,6 @@ async function openGrants(admin: AdminUser) {
 async function saveGrants() {
   if (!grantSubject.value || !grantDirty.value) return
   grantSaving.value = true
-  error.value = ''
   try {
     await api(`/admins/${grantSubject.value.id}/grants`, {
       method: 'PUT',
@@ -242,9 +239,9 @@ async function saveGrants() {
     })
     grantsOpen.value = false
     grantBaseline.value = grantSnapshot.value
-    notice.value = `已保存 ${grantSubject.value.userName} 的授权`
+    showNotification('success', `已保存 ${grantSubject.value.userName} 的授权`)
   } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : '保存授权失败'
+    showNotification('error', cause instanceof ApiError ? cause.message : '保存授权失败')
   } finally {
     grantSaving.value = false
   }
@@ -253,21 +250,19 @@ async function saveGrants() {
 function openDelete(admin: AdminUser) {
   deleteTarget.value = admin
   deleteConfirmation.value = ''
-  error.value = ''
 }
 
 async function confirmDelete() {
   if (!deleteTarget.value || deleteConfirmation.value !== deleteTarget.value.userName) return
   deleteLoading.value = true
-  error.value = ''
   try {
     const userName = deleteTarget.value.userName
     await api(`/admins/${deleteTarget.value.id}`, { method: 'DELETE' })
     deleteTarget.value = null
-    notice.value = `管理员 ${userName} 已删除`
+    showNotification('success', `管理员 ${userName} 已删除`)
     await loadAdmins()
   } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : '删除管理员失败'
+    showNotification('error', cause instanceof ApiError ? cause.message : '删除管理员失败')
   } finally {
     deleteLoading.value = false
   }
@@ -325,7 +320,7 @@ function protectPageExit(event: BeforeUnloadEvent) {
 
 onBeforeRouteLeave(() => {
   if (createLoading.value || saveLoading.value || grantSaving.value) {
-    error.value = '管理员信息正在保存，请等待操作完成后再离开。'
+    showNotification('error', '管理员信息正在保存，请等待操作完成后再离开。')
     return false
   }
   if (!hasDirtyDialog.value) return true
@@ -347,18 +342,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>管理员与权限</span>
-  </div>
-
-  <PageHeader title="管理员与权限" description="管理后台管理员、RBAC 授权与账号启停">
+  <PageHeader title="管理员与权限">
     <v-btn v-if="can('admin.account.manage')" color="primary" prepend-icon="mdi-plus" @click="openCreate">新建管理员</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
 
   <v-card flat class="panel table-panel">
     <div class="table-toolbar">
@@ -375,7 +362,7 @@ onBeforeUnmount(() => {
         <tr v-for="admin in rows" v-else :key="admin.id">
           <td><b>{{ admin.userName }}</b><small>ID {{ admin.id.slice(0, 8) }}…</small></td>
           <td><StatusPill :label="admin.isEnabled ? '已启用' : '已停用'" :tone="admin.isEnabled ? 'success' : 'neutral'" /></td>
-          <td>{{ admin.isPrimary ? '主管理员' : '管理员' }}</td>
+          <td>{{ admin.isPrimary ? '主管理员' : '管理员' }}<small>{{ admin.isPrimary ? '全部权限' : grantScopeLabel(admin) }}</small></td>
           <td>{{ new Date(admin.createdAt).toLocaleDateString('zh-CN') }}</td>
           <td class="text-no-wrap text-end">
             <v-btn v-if="can('iam.manage')" size="small" variant="text" prepend-icon="mdi-shield-key-outline"
@@ -398,10 +385,9 @@ onBeforeUnmount(() => {
     <v-card>
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-account-plus-outline</v-icon> 新建管理员</v-card-title>
       <v-card-text>
-        <v-alert v-if="createError" type="error" variant="tonal" density="compact" class="mb-3">{{ createError }}</v-alert>
         <v-text-field v-model="createForm.userName" label="用户名" placeholder="operator" autofocus
           :rules="[value => !!String(value).trim() || '请输入用户名']" />
-        <v-text-field v-model="createForm.password" label="初始密码" type="password" placeholder="至少 12 位"
+        <v-text-field v-model="createForm.password" class="mt-4" label="初始密码" type="password" placeholder="至少 12 位"
           hint="创建后管理员可自行修改" persistent-hint :rules="[value => String(value).length >= 12 || '密码至少需要 12 个字符']" />
         <v-switch v-model="createForm.isEnabled" label="立即启用" color="primary" />
         <div class="section-label">初始授权</div>
@@ -417,9 +403,9 @@ onBeforeUnmount(() => {
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-account-edit-outline</v-icon> 编辑管理员</v-card-title>
       <v-card-text>
         <v-alert v-if="editTarget?.isPrimary" type="info" variant="tonal" density="compact" class="mb-4">主管理员的用户名和启用状态不可修改，但可以重设密码。</v-alert>
-        <v-text-field v-model="editForm.userName" label="用户名" :readonly="editTarget?.isPrimary"
+        <v-text-field v-model="editForm.userName" label="用户名" class="mb-4" :readonly="editTarget?.isPrimary"
           :rules="[value => !!String(value).trim() || '请输入用户名']" />
-        <v-text-field v-model="editForm.password" label="新密码（留空不修改）" type="password" placeholder="至少 12 位"
+        <v-text-field v-model="editForm.password" label="新密码（留空不修改）" type="password" placeholder="至少 12 位" autocomplete="new-password" class="mb-3"
           :rules="[value => !value || String(value).length >= 12 || '密码至少需要 12 个字符']" />
         <v-switch v-model="editForm.isEnabled" label="启用账号" color="primary" :disabled="editTarget?.isPrimary" />
       </v-card-text>
@@ -430,7 +416,7 @@ onBeforeUnmount(() => {
   <v-dialog :model-value="grantsOpen" max-width="880" persistent>
     <v-card>
       <v-card-title class="d-flex align-center gap-2">
-        <v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权 · {{ grantSubject?.userName }}
+        <v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权：{{ grantSubject?.userName }}
       </v-card-title>
       <v-card-text>
         <v-progress-linear v-if="grantLoading" indeterminate />

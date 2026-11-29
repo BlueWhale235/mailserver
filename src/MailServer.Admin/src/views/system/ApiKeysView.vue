@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { grantScopeLabel } from '../../lib/grantScope'
+import { fromLocalDateTimeInput, toLocalDateTimeInput } from '../../lib/mailRuleEditor'
+import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiError, api, jsonBody } from '../../lib/api'
 import PageHeader from '../../components/PageHeader.vue'
@@ -7,6 +10,9 @@ import StatusPill from '../../components/StatusPill.vue'
 import { usePermission } from '../../composables/usePermission'
 
 interface ApiKey {
+  hasSystemGrants?: boolean
+  allDomains?: boolean
+  domainCount?: number
   id: string
   name: string
   prefix: string
@@ -55,13 +61,11 @@ const search = ref<string | null>('')
 const statusFilter = ref<'Any' | 'Active' | 'Expired' | 'Revoked'>('Any')
 let loadVersion = 0
 const loading = ref(false)
-const error = ref('')
-const notice = ref('')
+const error = useNotificationMessage('error')
 
 const createOpen = ref(false)
 const createLoading = ref(false)
 const createResourcesLoading = ref(false)
-const createError = ref('')
 const createForm = ref({ name: '', expiresAt: null as string | null })
 const grantCatalog = ref<PermissionCatalogGroup[]>([])
 const grantSelection = ref<GrantInput[]>([{ permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' }])
@@ -70,7 +74,7 @@ const createBaseline = ref('')
 const secretOpen = ref(false)
 const secretValue = ref('')
 const secretSource = ref('新建')
-const copyState = ref<'idle' | 'success' | 'error'>('idle')
+const copyState = ref<'idle' | 'success'>('idle')
 const secretAcknowledged = ref(false)
 
 const editGrantsOpen = ref(false)
@@ -78,8 +82,13 @@ const editTarget = ref<ApiKey | null>(null)
 const editGrants = ref<GrantInput[]>([])
 const editGrantsLoading = ref(false)
 const editGrantsSaving = ref(false)
-const editGrantsError = ref('')
 const editGrantsBaseline = ref('')
+
+const expiryTarget = ref<ApiKey | null>(null)
+const expiryInput = ref<string | null>('')
+const expiryBaseline = ref('')
+const expirySaving = ref(false)
+const expiryDirty = computed(() => Boolean(expiryTarget.value) && (expiryInput.value ?? '') !== expiryBaseline.value)
 
 const rotateTarget = ref<ApiKey | null>(null)
 const rotateConfirmation = ref('')
@@ -141,7 +150,6 @@ async function loadPermissionResources() {
 
 async function openCreate() {
   createOpen.value = true
-  createError.value = ''
   createForm.value = { name: '', expiresAt: null }
   grantSelection.value = [{ permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' }]
   createBaseline.value = createSnapshot.value
@@ -149,7 +157,7 @@ async function openCreate() {
   try {
     await loadPermissionResources()
   } catch (cause) {
-    createError.value = cause instanceof Error ? cause.message : '权限目录加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '权限目录加载失败')
   } finally {
     createResourcesLoading.value = false
   }
@@ -158,7 +166,6 @@ async function openCreate() {
 async function createKey() {
   if (!createValid.value) return
   createLoading.value = true
-  createError.value = ''
   try {
     const created = await api<{ apiKey: string }>('/api-keys', {
       method: 'POST',
@@ -173,9 +180,36 @@ async function createKey() {
     showSecret(created.apiKey, 'API Key 已创建')
     await loadKeys()
   } catch (cause) {
-    createError.value = cause instanceof ApiError || cause instanceof Error ? cause.message : '创建 API Key 失败'
+    showNotification('error', cause instanceof ApiError || cause instanceof Error ? cause.message : '创建 API Key 失败')
   } finally {
     createLoading.value = false
+  }
+}
+
+function openExpiry(key: ApiKey) {
+  expiryBaseline.value = key.expiresAt ? toLocalDateTimeInput(key.expiresAt) : ''
+  expiryInput.value = expiryBaseline.value
+  expiryTarget.value = key
+}
+
+async function saveExpiry() {
+  const key = expiryTarget.value
+  if (!key || !expiryDirty.value || expirySaving.value) return
+  const expiresAt = expiryInput.value ? fromLocalDateTimeInput(expiryInput.value) : null
+  if (expiresAt !== null && (!expiresAt || Date.parse(expiresAt) <= Date.now())) {
+    showNotification('error', '到期时间必须晚于当前时间。')
+    return
+  }
+  expirySaving.value = true
+  try {
+    await api(`/api-keys/${key.id}/expiry`, { method: 'PUT', body: jsonBody({ expiresAt }) })
+    expiryTarget.value = null
+    showNotification('success', 'API Key 到期时间已更新')
+    await loadKeys()
+  } catch (cause) {
+    showNotification('error', cause instanceof Error ? cause.message : '更新 API Key 到期时间失败')
+  } finally {
+    expirySaving.value = false
   }
 }
 
@@ -207,7 +241,6 @@ async function openEditGrants(key: ApiKey) {
   editGrantsOpen.value = true
   editGrantsLoading.value = true
   editGrantsSaving.value = false
-  editGrantsError.value = ''
   editGrants.value = []
   editGrantsBaseline.value = ''
   try {
@@ -218,7 +251,7 @@ async function openEditGrants(key: ApiKey) {
     editGrants.value = current.map(grant => ({ ...grant }))
     editGrantsBaseline.value = editGrantsSnapshot.value
   } catch (cause) {
-    editGrantsError.value = cause instanceof Error ? cause.message : '授权信息加载失败'
+    showNotification('error', cause instanceof Error ? cause.message : '授权信息加载失败')
   } finally {
     editGrantsLoading.value = false
   }
@@ -227,7 +260,6 @@ async function openEditGrants(key: ApiKey) {
 async function saveEditGrants() {
   if (!editTarget.value || !editGrants.value.length || !editGrantsDirty.value) return
   editGrantsSaving.value = true
-  editGrantsError.value = ''
   try {
     await api(`/api-keys/${editTarget.value.id}/grants`, {
       method: 'PUT',
@@ -235,9 +267,9 @@ async function saveEditGrants() {
     })
     editGrantsOpen.value = false
     editGrantsBaseline.value = editGrantsSnapshot.value
-    notice.value = `API Key ${editTarget.value.name} 的授权已更新`
+    showNotification('success', `API Key ${editTarget.value.name} 的授权已更新`)
   } catch (cause) {
-    editGrantsError.value = cause instanceof Error ? cause.message : '保存授权失败'
+    showNotification('error', cause instanceof Error ? cause.message : '保存授权失败')
   } finally {
     editGrantsSaving.value = false
   }
@@ -257,7 +289,7 @@ async function confirmDelete() {
     await api(`/api-keys/${deleteTarget.value.id}`, { method: 'DELETE' })
     deleteTarget.value = null
     deleteConfirmation.value = ''
-    notice.value = `API Key ${deletedName} 已删除`
+    showNotification('success', `API Key ${deletedName} 已删除`)
     await loadKeys()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '删除 API Key 失败'
@@ -307,7 +339,7 @@ function confirmDiscard() {
 
 function protectDraftsOnExit(event: BeforeUnloadEvent) {
   const unacknowledgedSecret = secretOpen.value && !secretCanClose.value
-  if (!unacknowledgedSecret && !createDirty.value && !editGrantsDirty.value) return
+  if (!unacknowledgedSecret && !createDirty.value && !editGrantsDirty.value && !expiryDirty.value) return
   event.preventDefault()
   event.returnValue = ''
 }
@@ -318,8 +350,9 @@ async function copySecret() {
     if (!globalThis.navigator.clipboard) throw new Error('clipboard unavailable')
     await globalThis.navigator.clipboard.writeText(secretValue.value)
     copyState.value = 'success'
+    showNotification('success', '密钥已写入剪贴板。')
   } catch {
-    copyState.value = 'error'
+    showNotification('warning', '无法访问剪贴板，请手动复制上方密钥。')
   }
 }
 
@@ -334,18 +367,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>API Key</span>
-  </div>
-
-  <PageHeader title="API Key" description="为自动化和外部系统签发独立凭据，密钥只在生成时展示一次">
+  <PageHeader title="API Key">
     <v-btn v-if="can('api-key.manage')" color="primary" prepend-icon="mdi-plus" @click="openCreate">新建 API Key</v-btn>
   </PageHeader>
 
-  <v-alert v-if="error" type="error" variant="tonal" closable class="mb-4" @click:close="error = ''">{{ error }}</v-alert>
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
 
   <v-card flat class="panel table-panel">
     <div class="table-toolbar">
@@ -368,7 +393,7 @@ onBeforeUnmount(() => {
         <tr v-else-if="error"><td colspan="6" class="text-center py-10 text-medium-emphasis">API Key 列表加载失败，请点击刷新重试</td></tr>
         <tr v-else-if="!rows.length"><td colspan="6" class="text-center py-10 text-medium-emphasis">{{ search?.trim() || statusFilter !== 'Any' ? '没有符合筛选条件的 API Key' : '还没有创建 API Key' }}</td></tr>
         <tr v-for="key in rows" v-else :key="key.id">
-          <td><b>{{ key.name }}</b><small>由 {{ key.createdBy }} 创建</small></td>
+          <td><b>{{ key.name }}</b><small>由 {{ key.createdBy }} 创建</small><small>{{ grantScopeLabel(key) }}</small></td>
           <td><code>{{ key.prefix }}</code></td>
           <td>
             <StatusPill v-if="key.revokedAt" label="已吊销" tone="danger" />
@@ -376,8 +401,10 @@ onBeforeUnmount(() => {
             <StatusPill v-else label="有效" tone="success" />
           </td>
           <td>{{ key.lastUsedAt ? new Date(key.lastUsedAt).toLocaleString('zh-CN') : '从未使用' }}</td>
-          <td>{{ key.expiresAt ? new Date(key.expiresAt).toLocaleDateString('zh-CN') : '永不过期' }}</td>
+          <td>{{ key.expiresAt ? new Date(key.expiresAt).toLocaleString('zh-CN') : '永不过期' }}</td>
           <td class="text-no-wrap text-end">
+            <v-btn v-if="can('api-key.manage')" size="small" variant="text" icon="mdi-calendar-edit"
+              :disabled="Boolean(key.revokedAt)" :aria-label="`修改 ${key.name} 的到期时间`" @click="openExpiry(key)" />
             <v-btn
               v-if="can('api-key.manage')"
               size="small"
@@ -402,7 +429,7 @@ onBeforeUnmount(() => {
       </tbody>
     </v-table>
     <div v-if="!error" class="table-footer">
-      <span>第 {{ page }} / {{ pageCount }} 页 · 共 {{ totalCount }} 个</span>
+      <span>第 {{ page }} / {{ pageCount }} 页，共 {{ totalCount }} 个</span>
       <v-pagination v-model="page" :length="pageCount" density="compact" :disabled="loading" @update:model-value="loadKeys" />
     </div>
   </v-card>
@@ -411,12 +438,11 @@ onBeforeUnmount(() => {
     <v-card class="grant-dialog-card">
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-key-plus</v-icon> 新建 API Key</v-card-title>
       <v-card-text class="grant-dialog-body">
-        <v-alert v-if="createError" type="error" variant="tonal" density="compact" class="mb-3">{{ createError }}</v-alert>
         <div class="form-grid">
           <v-text-field v-model="createForm.name" label="名称" placeholder="例如 metrics-exporter" autofocus />
           <v-text-field v-model="createForm.expiresAt" label="过期时间（可选）" type="datetime-local" />
         </div>
-        <v-alert type="info" variant="tonal" density="compact" class="mb-5">建议每个系统使用独立密钥，并只授予完成任务所需的最小权限。</v-alert>
+        <v-alert type="info" variant="tonal" density="compact" class="mt-4 mb-5">建议每个系统使用独立密钥，并只授予完成任务所需的最小权限。</v-alert>
         <div class="section-label">初始授权</div>
         <v-progress-linear v-if="createResourcesLoading" indeterminate color="primary" />
           <PermissionGrantEditor v-else v-model="grantSelection" :catalog="grantCatalog" :disabled="createLoading" />
@@ -433,8 +459,6 @@ onBeforeUnmount(() => {
         <v-textarea :model-value="secretValue" label="完整密钥" aria-label="生成的 API Key" readonly rows="3" spellcheck="false" />
         <div class="copy-row">
           <v-btn variant="outlined" :prepend-icon="copyState === 'success' ? 'mdi-check' : 'mdi-content-copy'" @click="copySecret">{{ copyState === 'success' ? '已复制' : '复制密钥' }}</v-btn>
-          <span v-if="copyState === 'success'" class="copy-success">密钥已写入剪贴板</span>
-          <span v-else-if="copyState === 'error'" class="copy-error">无法访问剪贴板，请手动复制上方密钥</span>
         </div>
         <v-checkbox v-model="secretAcknowledged" label="我已将完整密钥保存到安全位置" hide-details class="mt-3" />
       </v-card-text>
@@ -444,13 +468,27 @@ onBeforeUnmount(() => {
 
   <v-dialog :model-value="editGrantsOpen" max-width="920" persistent>
     <v-card class="grant-dialog-card">
-      <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权 · {{ editTarget?.name }}</v-card-title>
+      <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权：{{ editTarget?.name }}</v-card-title>
       <v-card-text class="grant-dialog-body">
-        <v-alert v-if="editGrantsError" type="error" variant="tonal" density="compact" class="mb-3">{{ editGrantsError }}</v-alert>
         <v-progress-linear v-if="editGrantsLoading" indeterminate color="primary" />
           <PermissionGrantEditor v-else v-model="editGrants" :catalog="grantCatalog" :disabled="editGrantsSaving" />
       </v-card-text>
       <v-card-actions><v-spacer /><v-btn variant="text" :disabled="editGrantsSaving" @click="requestCloseEditGrants">取消</v-btn><v-btn color="primary" :loading="editGrantsSaving" :disabled="editGrantsLoading || !editGrants.length || !editGrantsDirty" @click="saveEditGrants">保存授权</v-btn></v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-dialog :model-value="Boolean(expiryTarget)" max-width="520" persistent>
+    <v-card>
+      <v-card-title>修改到期时间</v-card-title>
+      <v-card-text>
+        <v-text-field v-model="expiryInput" label="到期时间（留空则永不过期）" type="datetime-local"
+          active clearable hide-details :disabled="expirySaving" />
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" :disabled="expirySaving" @click="expiryTarget = null">取消</v-btn>
+        <v-btn color="primary" :loading="expirySaving" :disabled="!expiryDirty" @click="saveExpiry">保存到期时间</v-btn>
+      </v-card-actions>
     </v-card>
   </v-dialog>
 
@@ -497,8 +535,6 @@ onBeforeUnmount(() => {
 .grant-dialog-card { max-height: min(880px, 92vh); }
 .grant-dialog-body { overflow-y: auto; }
 .copy-row { display: flex; align-items: center; gap: 12px; min-height: 40px; }
-.copy-success { color: #087a55; font-size: 13px; }
-.copy-error { color: #b42318; font-size: 13px; }
 .confirmation-copy { margin: 0 0 14px; color: var(--text-secondary); font-size: 14px; }
 @media (max-width: 720px) {
   .key-filters { grid-template-columns: 1fr; }

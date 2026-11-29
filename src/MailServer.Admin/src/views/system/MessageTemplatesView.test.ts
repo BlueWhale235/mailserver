@@ -1,8 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick } from 'vue'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import MessageTemplatesView from './MessageTemplatesView.vue'
 import { api } from '../../lib/api'
+import { activeNotifications, clearNotifications } from '../../lib/notifications'
+
+afterEach(clearNotifications)
 
 let leaveGuard: (() => boolean | Promise<boolean>) | undefined
 vi.mock('../../lib/api', () => ({
@@ -71,7 +74,7 @@ describe('message template editor', () => {
     await flushPromises()
     const save = vi.mocked(api).mock.calls.find(([, init]) => init?.method === 'PUT')!
     expect(JSON.parse(String(save[1]?.body))).toEqual({ ...initial, quotaExceededSubject: '自定义超限主题' })
-    expect(wrapper.text()).toContain('退信消息模板已保存')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('退信消息模板已保存')
     wrapper.unmount()
   })
   it('confirms undo and preserves the draft when cancelled', async () => {
@@ -95,7 +98,7 @@ describe('message template editor', () => {
     await button(wrapper, '服务端预览').trigger('click')
     await flushPromises()
     expect(vi.mocked(api)).toHaveBeenCalledWith('/settings/message-templates/preview', expect.objectContaining({ method: 'POST' }))
-    expect(wrapper.text()).toContain('已按真实退信渲染链路通过服务端验证')
+    expect(wrapper.text()).toContain('服务端预览已更新')
     await button(wrapper, '恢复系统默认值').trigger('click')
     await button(wrapper, '载入默认值').trigger('click')
     await flushPromises()
@@ -118,7 +121,7 @@ describe('message template editor', () => {
     await button(wrapper, '保存模板').trigger('click')
     await flushPromises()
     expect(wrapper.findComponent(TextField).props('modelValue')).toBe('保留草稿')
-    expect(wrapper.text()).toContain('保存失败')
+    expect(activeNotifications.value.map(item => item.message).join('\n')).toContain('保存失败')
     wrapper.unmount()
   })
 })
