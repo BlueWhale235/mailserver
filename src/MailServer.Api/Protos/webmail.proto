@@ -1,0 +1,156 @@
+syntax = "proto3";
+
+package mailserver.webmail.v1;
+option csharp_namespace = "MailServer.Webmail.V1";
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/empty.proto";
+
+// Login is anonymous. All other calls require authorization: Bearer <credential>.
+service Webmail {
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc GetSession(google.protobuf.Empty) returns (Session);
+  rpc ListFolders(google.protobuf.Empty) returns (ListFoldersResponse);
+  rpc ListMessages(ListMessagesRequest) returns (MessagePage);
+  rpc SearchMessages(SearchMessagesRequest) returns (MessagePage);
+  rpc GetMessage(GetMessageRequest) returns (MessageDetail);
+  rpc DownloadAttachment(DownloadAttachmentRequest) returns (stream AttachmentChunk);
+  rpc SearchContacts(ContactSearchRequest) returns (ContactSearchResponse);
+  rpc SubmitMessage(stream SubmissionFrame) returns (SubmissionResult);
+}
+
+message ContactSearchRequest { string query = 1; int32 offset = 2; }
+message Contact { string address = 1; }
+message ContactSearchResponse { repeated Contact contacts = 1; bool has_more = 2; }
+
+message SubmissionHeaders {
+  repeated string to = 1;
+  repeated string cc = 2;
+  repeated string bcc = 3;
+  string subject = 4;
+  string text_body = 5;
+}
+
+message SubmissionFile { string name = 1; int64 size = 2; }
+
+// One headers frame, then zero or more file descriptors followed by their declared bytes.
+message SubmissionFrame {
+  oneof payload {
+    SubmissionHeaders headers = 1;
+    SubmissionFile file = 2;
+    bytes data = 3;
+  }
+}
+
+message SubmissionResult {
+  string message_id = 1;
+  int32 local_deliveries = 2;
+  int32 queued_deliveries = 3;
+  string response = 4;
+  bool quarantined = 5;
+}
+
+message LoginRequest {
+  string address = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  string credential = 1;
+  Session session = 2;
+}
+
+message Session {
+  string address = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message Folder {
+  string id = 1;
+  string name = 2;
+  int64 total_count = 3;
+  int64 unread_count = 4;
+}
+
+message ListFoldersResponse {
+  repeated Folder folders = 1;
+}
+
+message ListMessagesRequest {
+  string folder_id = 1;
+  // Zero uses the default (25). Maximum is 50.
+  int32 page_size = 2;
+  string cursor = 3;
+}
+
+message SearchMessagesRequest {
+  // Absent searches all folders in the authenticated mailbox account.
+  optional string folder_id = 1;
+  // Keyword matches any of subject, from, or recipient. Supplied filters are ANDed.
+  string keyword = 2;
+  string subject = 3;
+  string from = 4;
+  // Matches To and Cc headers.
+  string recipient = 5;
+  // Date range matches the mailbox copy's internal date, with an exclusive upper bound.
+  google.protobuf.Timestamp since = 6;
+  google.protobuf.Timestamp before = 7;
+  optional bool unread = 8;
+  int32 page_size = 9;
+  string cursor = 10;
+}
+
+message MessagePage {
+  repeated MessageSummary messages = 1;
+  // An empty cursor means the query is exhausted. A search can return an
+  // empty batch with a continuation cursor when many candidates do not match.
+  string next_cursor = 2;
+}
+
+message MessageSummary {
+  // Identifies a mailbox copy, not the shared original message.
+  string id = 1;
+  string folder_id = 2;
+  string folder_name = 3;
+  string subject = 4;
+  string from = 5;
+  string to = 6;
+  string cc = 7;
+  google.protobuf.Timestamp internal_date = 8;
+  bool unread = 9;
+  int64 size = 10;
+}
+
+message GetMessageRequest {
+  string message_id = 1;
+}
+
+message MessageDetail {
+  MessageSummary summary = 1;
+  string text_body = 2;
+  // Untrusted MIME content. Consumers must sanitize it before rendering.
+  string html_body = 3;
+  repeated Attachment attachments = 4;
+  bool body_truncated = 5;
+  reserved 6;
+  reserved "submission_id";
+}
+
+message Attachment {
+  string id = 1;
+  string file_name = 2;
+  string content_type = 3;
+}
+
+message DownloadAttachmentRequest {
+  string message_id = 1;
+  string attachment_id = 2;
+}
+
+message AttachmentChunk {
+  // The first frame carries metadata. Further frames contain decoded bytes.
+  oneof payload {
+    Attachment attachment = 1;
+    bytes data = 2;
+  }
+}

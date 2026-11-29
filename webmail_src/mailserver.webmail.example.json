@@ -1,0 +1,10 @@
+{
+  "WebmailGrpc": {
+    "Enabled": true,
+    "BindAddress": "127.0.0.1",
+    "Port": 7443,
+    "AllowInsecureLoopback": false,
+    "CredentialMinutes": 15,
+    "MtlsSecret": ""
+  }
+}

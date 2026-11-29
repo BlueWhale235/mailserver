@@ -25,10 +25,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Configuration.AddPortableConfiguration();
 builder.Logging.AddMailServerLogging(builder.Configuration);
 var adminCertificate = AdminWebHosting.ConfigureAdminListeners(builder);
+var webmail = WebmailHosting.Configure(builder);
 builder.Services.AddMailServerInfrastructure(builder.Configuration);
 var runAll = builder.Configuration.GetValue("RunAll:Enabled", false);
-// RunAll 模式用于单进程便携部署；生产拆分部署时 API 只加载管理端相关插件和服务。
-builder.Services.AddMailServerPlugins(builder.Configuration, runAll ? "all" : "api");
+// Webmail 在拆分部署的 API 进程中发信，也需要加载 SMTP 插件策略。
+builder.Services.AddMailServerPlugins(builder.Configuration, runAll ? "all" : "api",
+    additionalHost: !runAll && webmail is not null ? "smtp" : null);
 builder.Services.AddMailServerAdminWeb(builder.Configuration);
 builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = context =>
 {
@@ -153,6 +155,7 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 });
 
 var app = builder.Build();
+webmail?.Map(app);
 app.UseExceptionHandler();
 app.Use(async (context, next) =>
 {

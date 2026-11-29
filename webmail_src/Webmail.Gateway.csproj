@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <DefaultItemExcludes>$(DefaultItemExcludes);frontend/**</DefaultItemExcludes>
+    <!-- UseStaticFiles serves the original Vite assets directly. -->
+    <CompressionEnabled>false</CompressionEnabled>
+    <WebmailProto Condition="'$(WebmailProto)' == ''">$(MSBuildProjectDirectory)/../src/MailServer.Api/Protos/webmail.proto</WebmailProto>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Remove="wwwroot/**" />
+    <!-- Preserve the notices when publishing an older prebuilt frontend. -->
+    <EmbeddedResource Include="frontend/licenses/*-LICENSE.txt" LogicalName="Webmail.Gateway.Licenses.%(Filename)%(Extension)" />
+    <PackageReference Include="AngleSharp" Version="1.7.3" />
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
+    <Protobuf Include="$(WebmailProto)" ProtoRoot="$([System.IO.Path]::GetDirectoryName('$(WebmailProto)'))" GrpcServices="Client" />
+    <Compile Include="$([System.IO.Path]::GetDirectoryName('$(WebmailProto)'))/WebmailMutualTls.cs" Link="WebmailMutualTls.cs" />
+  </ItemGroup>
+  <Target Name="RestoreWebmailFrontend" Inputs="frontend/package.json;frontend/package-lock.json"
+          Outputs="frontend/node_modules/.package-lock.json" Condition="'$(SkipWebmailBuild)' != 'true'">
+    <Exec WorkingDirectory="frontend" Command="npm ci --no-audit --no-fund" />
+  </Target>
+  <Target Name="IncludeWebmailFrontend" BeforeTargets="AssignTargetPaths" DependsOnTargets="RestoreWebmailFrontend"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec WorkingDirectory="frontend" Command="npm run build" Condition="'$(SkipWebmailBuild)' != 'true'" />
+    <Error Condition="!Exists('wwwroot/index.html')" Text="Build the Vue Webmail frontend before using SkipWebmailBuild=true." />
+    <ItemGroup>
+      <Content Include="wwwroot/**" Exclude="wwwroot/.vite/license.md;wwwroot/*-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

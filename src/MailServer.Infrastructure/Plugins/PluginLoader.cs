@@ -52,7 +52,13 @@ public static class PluginServiceCollectionExtensions
     public static IServiceCollection AddMailServerPlugins(
         this IServiceCollection services,
         IConfiguration configuration,
-        string hostName)
+        string hostName) => services.AddMailServerPlugins(configuration, hostName, additionalHost: null);
+
+    public static IServiceCollection AddMailServerPlugins(
+        this IServiceCollection services,
+        IConfiguration configuration,
+        string hostName,
+        string? additionalHost)
     {
         var path = configuration[$"{PluginOptions.SectionName}:Path"] ?? "plugins";
         var catalog = new PluginCatalog();
@@ -98,7 +104,8 @@ public static class PluginServiceCollectionExtensions
             var assemblyPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(manifestPath)!, manifest.EntryAssembly));
             if (!hostName.Equals("all", StringComparison.OrdinalIgnoreCase)
                 && manifest.Hosts.Length > 0
-                && !manifest.Hosts.Contains(hostName, StringComparer.OrdinalIgnoreCase))
+                && !manifest.Hosts.Contains(hostName, StringComparer.OrdinalIgnoreCase)
+                && (additionalHost is null || !manifest.Hosts.Contains(additionalHost, StringComparer.OrdinalIgnoreCase)))
             {
                 // 插件可以声明只运行在 api/smtp/imap/worker 等宿主，未激活时仍进入目录供后台展示。
                 catalog.Add(new LoadedPlugin(
