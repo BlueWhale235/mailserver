@@ -64,10 +64,6 @@ const sections: Array<{ key: SectionKey; title: string; description: string; ico
   { key: 'cache', title: '缓存优化', description: '用户登录缓存', icon: 'mdi-database-clock-outline' },
   { key: 'resources', title: '资源与性能', description: '内存档位与服务运行状态', icon: 'mdi-memory' },
 ]
-const affectedServices: Partial<Record<SectionKey, string>> = {
-  delivery: '投递 Worker', smtp: 'SMTP', relay: '中继收发通道', mailboxes: '此后创建的邮箱',
-  certificates: 'SMTP 与 IMAP 的 TLS 连接', resources: '邮件服务进程'
-}
 const systemFolders = ['INBOX', 'Sent', 'Drafts', 'Trash', 'Junk', 'Archives']
 
 const activeSection = ref<SectionKey>('delivery')
@@ -699,7 +695,6 @@ onBeforeUnmount(() => {
         <span v-if="currentDirty">当前分区有未保存修改</span><span v-else>当前分区已与服务器同步</span>
         <v-spacer />
         <v-btn variant="text" :disabled="!currentDirty || Boolean(savingSection)" @click="resetCurrent">撤销当前修改</v-btn>
-        <span v-if="currentDirty && affectedServices[activeSection]">生效范围：{{ affectedServices[activeSection] }}</span>
         <v-btn v-if="can('settings.manage')" color="primary" :loading="savingSection === activeSection" :disabled="!currentDirty || !currentValid || Boolean(savingSection)" @click="saveCurrent">保存当前设置</v-btn>
       </div>
     </v-card>
