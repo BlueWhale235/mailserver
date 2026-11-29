@@ -20,6 +20,32 @@ namespace MailServer.Tests;
 public sealed class HttpAcceptanceTests
 {
     [Fact]
+    public async Task WeeklyTaskHistoryCleanupDeletesOnlyExpiredFinishedRowsAcrossBatches()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        var tasks = await host.JsonAsync(HttpMethod.Get, "/api/v1/tasks");
+        var cleanup = tasks.EnumerateArray().Single(x => x.GetProperty("type").GetString() == TaskHistoryCleanupHandler.TaskType);
+        Assert.Equal(10080, cleanup.GetProperty("intervalMinutes").GetInt32());
+        var id = cleanup.GetProperty("id").GetGuid();
+        await host.JsonAsync(HttpMethod.Put, $"/api/v1/tasks/{id}",
+            new { enabled = true, intervalMinutes = 10080, timeoutSeconds = 600, batchSize = 1 }, 204);
+        await using var db = await host.Factory.CreateDbContextAsync();
+        var old = DateTimeOffset.UtcNow.AddDays(-8);
+        var active = new TaskExecution { ScheduledTaskId = id, StartedAt = old };
+        var recent = new TaskExecution { ScheduledTaskId = id, StartedAt = old, CompletedAt = DateTimeOffset.UtcNow, Status = TaskExecutionStatus.Succeeded };
+        db.TaskExecutions.AddRange(active, recent);
+        foreach (var status in new[] { TaskExecutionStatus.Succeeded, TaskExecutionStatus.Failed, TaskExecutionStatus.Cancelled })
+            db.TaskExecutions.Add(new TaskExecution { ScheduledTaskId = id, StartedAt = old, CompletedAt = old, Status = status });
+        await db.SaveChangesAsync();
+        var run = await host.JsonAsync(HttpMethod.Post, $"/api/v1/tasks/{id}/run", expected: 202);
+        var execution = await db.TaskExecutions.AsNoTracking().SingleAsync(x => x.Id == run.GetProperty("executionId").GetGuid());
+        Assert.Equal(3, execution.ProcessedCount);
+        Assert.True(await db.TaskExecutions.AnyAsync(x => x.Id == active.Id));
+        Assert.True(await db.TaskExecutions.AnyAsync(x => x.Id == recent.Id));
+        Assert.False(await db.TaskExecutions.AnyAsync(x => x.CompletedAt == old));
+    }
+
+    [Fact]
     public async Task ConnectionProtectionCanBeSavedAndRequiresFirewallManagement()
     {
         await using var host = await AcceptanceHost.StartAsync();
@@ -416,6 +442,16 @@ public sealed class HttpAcceptanceTests
         Assert.Equal(HttpStatusCode.Forbidden, escalation.StatusCode);
         var key = await host.JsonAsync(HttpMethod.Post, "/api/v1/api-keys", new { name = "reader-key", grants });
         var keyId = key.GetProperty("id").GetGuid();
+        var expiryPath = $"/api/v1/api-keys/{keyId}/expiry";
+        var expiresAt = DateTimeOffset.UtcNow.AddDays(2);
+        using var expiryForbidden = await limited.PutAsJsonAsync(expiryPath, new { expiresAt });
+        Assert.Equal(HttpStatusCode.Forbidden, expiryForbidden.StatusCode);
+        await host.JsonAsync(HttpMethod.Put, expiryPath, new { expiresAt }, 204);
+        var listedKeys = await host.JsonAsync(HttpMethod.Get, "/api/v1/api-keys");
+        Assert.Equal(expiresAt, listedKeys.GetProperty("items").EnumerateArray()
+            .Single(item => item.GetProperty("id").GetGuid() == keyId).GetProperty("expiresAt").GetDateTimeOffset());
+        await host.JsonAsync(HttpMethod.Put, expiryPath, new { expiresAt = DateTimeOffset.UtcNow.AddDays(-1) }, 400);
+        await host.JsonAsync(HttpMethod.Put, expiryPath, new { expiresAt = (DateTimeOffset?)null }, 204);
         using var keyClient = new HttpClient { BaseAddress = host.Anonymous.BaseAddress };
         keyClient.DefaultRequestHeaders.Add("X-Api-Key", key.GetProperty("apiKey").GetString());
         using var keyAllowed = await keyClient.GetAsync("/api/v1/overview");
@@ -445,6 +481,7 @@ public sealed class HttpAcceptanceTests
         Assert.False(await db.ApiKeys.AnyAsync(x => x.Id == keyId));
         Assert.False(await db.AdminUsers.AnyAsync(x => x.Id == readerId));
         Assert.True(await db.AuditRecords.AnyAsync(x => x.Action == "api-key.refresh"));
+        Assert.True(await db.AuditRecords.AnyAsync(x => x.Action == "api-key.expiry.update"));
     }
 
     [Fact]
@@ -591,6 +628,13 @@ public sealed class HttpAcceptanceTests
         var audit = await host.JsonAsync(HttpMethod.Get, "/api/v1/audit?page=1&pageSize=100");
         Assert.True(audit.GetProperty("totalCount").GetInt32() >= 5);
         var auditId = audit.GetProperty("items")[0].GetProperty("id").GetGuid();
+        var securityEvents = await host.JsonAsync(HttpMethod.Get, "/api/v1/security/events?kind=firewall");
+        Assert.True(securityEvents.GetProperty("totalCount").GetInt32() >= 3);
+        Assert.All(securityEvents.GetProperty("items").EnumerateArray(),
+            row => Assert.StartsWith("firewall.", row.GetProperty("action").GetString()));
+        var trend = await host.JsonAsync(HttpMethod.Get, "/api/v1/security/events/trend?days=1");
+        Assert.Equal(24, trend.GetArrayLength());
+        await host.JsonAsync(HttpMethod.Get, "/api/v1/quarantine?page=1&pageSize=20");
         await host.JsonAsync(HttpMethod.Get, $"/api/v1/audit/{auditId}");
         using var export = await host.Admin.PostAsJsonAsync("/api/v1/audit/export", new { ids = new[] { auditId } });
         Assert.Equal(HttpStatusCode.OK, export.StatusCode);

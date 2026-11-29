@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Net.Http.Json;
 using MailServer.Domain;
 using Microsoft.EntityFrameworkCore;
+using MySql.EntityFrameworkCore.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -17,6 +18,7 @@ public sealed class MaintenanceOptions
     public int SoftDeleteRetentionDays { get; set; } = 30;
     public int PollIntervalSeconds { get; set; } = 30;
     public int TemporaryFileRetentionHours { get; set; } = 24;
+    public int TaskHistoryRetentionDays { get; set; } = 7;
     public int OrphanFileRetentionDays { get; set; } = 7;
 }
 
@@ -162,24 +164,24 @@ public sealed class CleanupQueueService(
     {
         var resourceIds = rows.Where(x => x.ResourceId.HasValue).Select(x => x.ResourceId!.Value).Distinct().ToArray();
         var domainNames = (await db.Domains.IgnoreQueryFilters().AsNoTracking()
-                .Where(x => resourceIds.Contains(x.Id))
+                .WhereIdIn(db, resourceIds)
                 .Select(x => new { x.Id, x.Name })
                 .ToListAsync(cancellationToken))
             .ToDictionary(x => x.Id, x => x.Name);
         var accountNames = (await db.Accounts.IgnoreQueryFilters().AsNoTracking()
                 .Include(x => x.Domain)
-                .Where(x => resourceIds.Contains(x.Id))
+                .WhereIdIn(db, resourceIds)
                 .ToListAsync(cancellationToken))
             .ToDictionary(x => x.Id, x => $"{x.LocalPart}@{x.Domain.Name}");
         var mailboxNames = (await db.Mailboxes.IgnoreQueryFilters().AsNoTracking()
                 .Include(x => x.Account).ThenInclude(x => x.Domain)
-                .Where(x => resourceIds.Contains(x.Id))
+                .WhereIdIn(db, resourceIds)
                 .ToListAsync(cancellationToken))
             .ToDictionary(x => x.Id, x => $"{x.Account.LocalPart}@{x.Account.Domain.Name} / {x.Name}");
         var messageDetails = (await db.MailboxMessages.IgnoreQueryFilters().AsNoTracking()
                 .Include(x => x.Mailbox).ThenInclude(x => x.Account).ThenInclude(x => x.Domain)
                 .Include(x => x.Message)
-                .Where(x => resourceIds.Contains(x.Id))
+                .WhereIdIn(db, resourceIds)
                 .ToListAsync(cancellationToken))
             .ToDictionary(x => x.Id);
         var subjects = new Dictionary<Guid, string>();
@@ -252,14 +254,15 @@ public sealed class CleanupQueueService(
                 var domain = await db.Domains.IgnoreQueryFilters().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
                 if (domain?.DeletedAt is null) throw new RecycleBinConflictException("域已恢复或被清理，请刷新回收站。");
                 domain.DeletedAt = domain.PurgeAfter = null; domain.DeletedBy = null; domain.IsActive = true;
-                foreach (var account in await db.Accounts.IgnoreQueryFilters().Where(x => x.DomainId == id).ToListAsync(cancellationToken))
+                var restoredAccounts = db.Accounts.IgnoreQueryFilters().Where(x => x.DomainId == id);
+                foreach (var account in await restoredAccounts.ToListAsync(cancellationToken))
                 { account.DeletedAt = account.PurgeAfter = null; account.DeletedBy = null; account.IsEnabled = true; }
-                var restoredAccountIds = await db.Accounts.IgnoreQueryFilters().Where(x => x.DomainId == id).Select(x => x.Id).ToListAsync(cancellationToken);
-                var restoredMailboxes = await db.Mailboxes.IgnoreQueryFilters().Where(x => restoredAccountIds.Contains(x.AccountId)).ToListAsync(cancellationToken);
-                foreach (var mailbox in restoredMailboxes)
+                var restoredMailboxes = db.Mailboxes.IgnoreQueryFilters()
+                    .Where(x => restoredAccounts.Any(account => account.Id == x.AccountId));
+                foreach (var mailbox in await restoredMailboxes.ToListAsync(cancellationToken))
                 { mailbox.DeletedAt = mailbox.PurgeAfter = null; mailbox.DeletedBy = null; }
-                var restoredMailboxIds = restoredMailboxes.Select(x => x.Id).ToArray();
-                foreach (var mailboxMessage in await db.MailboxMessages.IgnoreQueryFilters().Where(x => restoredMailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken))
+                foreach (var mailboxMessage in await db.MailboxMessages.IgnoreQueryFilters()
+                             .Where(x => restoredMailboxes.Any(mailbox => mailbox.Id == x.MailboxId)).ToListAsync(cancellationToken))
                 { mailboxMessage.DeletedAt = mailboxMessage.PurgeAfter = null; mailboxMessage.DeletedBy = null; }
                 break;
             case CleanupResourceType.Account:
@@ -268,11 +271,11 @@ public sealed class CleanupQueueService(
                 if (!await db.Domains.IgnoreQueryFilters().AnyAsync(x => x.Id == restoredAccount.DomainId && x.DeletedAt == null, cancellationToken))
                     throw new RecycleBinConflictException("所属域尚未恢复，请先恢复域。");
                 restoredAccount.DeletedAt = restoredAccount.PurgeAfter = null; restoredAccount.DeletedBy = null; restoredAccount.IsEnabled = true;
-                var accountMailboxes = await db.Mailboxes.IgnoreQueryFilters().Where(x => x.AccountId == id).ToListAsync(cancellationToken);
-                foreach (var accountMailbox in accountMailboxes)
+                var accountMailboxes = db.Mailboxes.IgnoreQueryFilters().Where(x => x.AccountId == id);
+                foreach (var accountMailbox in await accountMailboxes.ToListAsync(cancellationToken))
                 { accountMailbox.DeletedAt = accountMailbox.PurgeAfter = null; accountMailbox.DeletedBy = null; }
-                var accountMailboxIds = accountMailboxes.Select(x => x.Id).ToArray();
-                foreach (var accountMailboxMessage in await db.MailboxMessages.IgnoreQueryFilters().Where(x => accountMailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken))
+                foreach (var accountMailboxMessage in await db.MailboxMessages.IgnoreQueryFilters()
+                             .Where(x => accountMailboxes.Any(mailbox => mailbox.Id == x.MailboxId)).ToListAsync(cancellationToken))
                 { accountMailboxMessage.DeletedAt = accountMailboxMessage.PurgeAfter = null; accountMailboxMessage.DeletedBy = null; }
                 break;
             case CleanupResourceType.Mailbox:
@@ -493,6 +496,30 @@ public sealed class QuotaTaskHandler(IQuotaReconciliationService quota) : ISched
     public Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken) => quota.ReconcileAsync(cancellationToken);
 }
 
+public sealed class TaskHistoryCleanupHandler(IDbContextFactory<MailDbContext> factory,
+    IOptions<MaintenanceOptions> maintenance, IClock clock) : IScheduledTaskHandler
+{
+    public const string TaskType = "task-history.cleanup";
+    public string Type => TaskType;
+
+    public async Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken)
+    {
+        var cutoff = clock.UtcNow.AddDays(-Math.Clamp(maintenance.Value.TaskHistoryRetentionDays, 1, 36500));
+        await using var db = await factory.CreateDbContextAsync(cancellationToken);
+        var expired = db.TaskExecutions.Where(x => x.CompletedAt < cutoff && x.Status != TaskExecutionStatus.Running);
+        var removed = 0;
+        while (true)
+        {
+            var ids = await expired.OrderBy(x => x.CompletedAt).ThenBy(x => x.Id)
+                .Select(x => x.Id).Take(task.BatchSize).ToArrayAsync(cancellationToken);
+            if (ids.Length == 0) break;
+            removed += await expired.WhereIdIn(db, ids).ExecuteDeleteAsync(cancellationToken);
+            if (ids.Length < task.BatchSize) break;
+        }
+        return new ScheduledTaskRunResult(removed, 0);
+    }
+}
+
 public sealed class CacheCleanupTaskHandler(
     IDbContextFactory<MailDbContext> factory,
     IOptions<StorageOptions> storage,
@@ -598,11 +625,15 @@ public sealed class TaskExecutionService(
     private readonly Dictionary<string, IScheduledTaskHandler> _handlers = handlers.ToDictionary(x => x.Type);
     private static string Owner => $"{Environment.MachineName}:{Environment.ProcessId}";
 
-    public async Task EnsureDefaultsAsync(CancellationToken cancellationToken)
+    public Task EnsureDefaultsAsync(CancellationToken cancellationToken) =>
+        DatabaseFailurePolicy.RetryMySqlTransactionAsync(() => InsertMissingDefaultsAsync(cancellationToken), cancellationToken);
+
+    private async Task<int> InsertMissingDefaultsAsync(CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
         var defaults = new[]
         {
+            (TaskHistoryCleanupHandler.TaskType, "执行历史清理", 7 * 24 * 60, 500),
             ("cache.cleanup", "缓存清理", 60, 500),
             ("cleanup.recycle", "回收队列清理", 24 * 60, 100),
             ("quota.reconcile", "配额重新计算", 30 * 24 * 60, 100),
@@ -611,9 +642,34 @@ public sealed class TaskExecutionService(
             ("mailbox.folder-delete", "文件夹邮件迁移", 1, 500)
         };
         var existing = await db.ScheduledTasks.Select(x => x.Type).ToListAsync(cancellationToken);
-        foreach (var item in defaults.Where(x => !existing.Contains(x.Item1)))
-            db.ScheduledTasks.Add(new ScheduledTask { Type = item.Item1, Name = item.Item2, IntervalMinutes = item.Item3, BatchSize = item.Item4 });
-        await db.SaveChangesAsync(cancellationToken);
+        var missing = defaults.Where(item => !existing.Contains(item.Item1)).Select(item => new ScheduledTask
+        {
+            Type = item.Item1,
+            Name = item.Item2,
+            IntervalMinutes = item.Item3,
+            NextRunAt = item.Item1 == TaskHistoryCleanupHandler.TaskType ? clock.UtcNow.AddMinutes(item.Item3) : clock.UtcNow,
+            BatchSize = item.Item4
+        }).ToArray();
+        if (!db.Database.IsMySql())
+        {
+            db.ScheduledTasks.AddRange(missing);
+            return await db.SaveChangesAsync(cancellationToken);
+        }
+
+        // Another worker can insert the same default after the read. Keep its values.
+        foreach (var task in missing)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO scheduled_tasks
+                    (`Id`, `Type`, `Name`, `IsSystem`, `IsEnabled`, `IntervalMinutes`, `TimeoutSeconds`,
+                     `BatchSize`, `MaximumAttempts`, `Status`, `NextRunAt`, `SettingsJson`)
+                VALUES ({task.Id.ToString()}, {task.Type}, {task.Name}, {task.IsSystem}, {task.IsEnabled},
+                        {task.IntervalMinutes}, {task.TimeoutSeconds}, {task.BatchSize}, {task.MaximumAttempts},
+                        {task.Status.ToString()}, {task.NextRunAt.UtcDateTime}, {task.SettingsJson})
+                ON DUPLICATE KEY UPDATE `Id` = `Id`
+                """, cancellationToken);
+        }
+        return missing.Length;
     }
 
     public async Task RunDueAsync(CancellationToken cancellationToken)
@@ -625,27 +681,68 @@ public sealed class TaskExecutionService(
             .OrderBy(x => x.NextRunAt).Take(10).Select(x => x.Id).ToListAsync(cancellationToken);
         foreach (var id in due)
         {
-            try { await RunNowAsync(id, cancellationToken); }
+            try { await RunTaskAsync(id, actor: null, scheduled: true, cancellationToken); }
             catch (TaskBusyException) { /* Another worker already owns this task. Continue with the remaining due tasks. */ }
         }
     }
 
-    public async Task<Guid> RunNowAsync(Guid taskId, CancellationToken cancellationToken)
-        => await RunNowAsync(taskId, cancellationToken, null);
+    public Task<Guid> RunNowAsync(Guid taskId, CancellationToken cancellationToken) =>
+        RunNowAsync(taskId, cancellationToken, null);
 
-    public async Task<Guid> RunNowAsync(Guid taskId, CancellationToken cancellationToken, string? actor)
+    public Task<Guid> RunNowAsync(Guid taskId, CancellationToken cancellationToken, string? actor) =>
+        RunTaskAsync(taskId, actor, scheduled: false, cancellationToken);
+
+    private async Task<Guid> RunTaskAsync(Guid taskId, string? actor, bool scheduled, CancellationToken cancellationToken)
+    {
+        var claim = await DatabaseFailurePolicy.RetryMySqlTransactionAsync(
+            () => ClaimTaskAsync(taskId, actor, scheduled, cancellationToken), cancellationToken);
+        ScheduledTaskRunResult? result = null;
+        string? error = null;
+        try
+        {
+            if (!_handlers.TryGetValue(claim.Task.Type, out var handler))
+                throw new InvalidOperationException($"No handler is registered for {claim.Task.Type}.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(claim.Task.TimeoutSeconds, 10, 86400)));
+            result = await handler.RunAsync(claim.Task, timeout.Token);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            error = exception.Message;
+            logger.LogError(exception, "Scheduled task {TaskType} failed.", claim.Task.Type);
+        }
+
+        await DatabaseFailurePolicy.RetryMySqlTransactionAsync(
+            () => CompleteTaskAsync(claim.Task.Id, claim.ExecutionId, claim.AuditId, result, error, cancellationToken),
+            cancellationToken);
+        return claim.ExecutionId;
+    }
+
+    private async Task<(ScheduledTask Task, Guid ExecutionId, Guid? AuditId)> ClaimTaskAsync(
+        Guid taskId, string? actor, bool scheduled, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
-        var task = await db.ScheduledTasks.SingleOrDefaultAsync(x => x.Id == taskId, cancellationToken)
+        await using var transaction = await db.Database.BeginTransactionAsync(TaskWriteIsolation(db), cancellationToken);
+        var task = await FindTaskForWriteAsync(db, taskId, cancellationToken)
             ?? throw new KeyNotFoundException("Scheduled task not found.");
-        var lease = await db.TaskLeases.SingleOrDefaultAsync(x => x.ScheduledTaskId == taskId, cancellationToken);
-        if (lease is not null && lease.ExpiresAt > clock.UtcNow)
+        var now = clock.UtcNow;
+        if (scheduled && (!task.IsEnabled || task.Status == ScheduledTaskStatus.Paused || task.NextRunAt > now))
             throw new TaskBusyException();
-        if (lease is null) { lease = new TaskLease { ScheduledTaskId = taskId, Owner = Owner, ExpiresAt = clock.UtcNow }; db.TaskLeases.Add(lease); }
-        lease.Owner = Owner; lease.ExpiresAt = clock.UtcNow.AddSeconds(Math.Clamp(task.TimeoutSeconds, 10, 86400));
-        task.Status = ScheduledTaskStatus.Running; task.LastRunAt = clock.UtcNow;
+        var lease = await db.TaskLeases.SingleOrDefaultAsync(x => x.ScheduledTaskId == taskId, cancellationToken);
+        if (lease is not null && lease.ExpiresAt > now)
+            throw new TaskBusyException();
+
         var execution = new TaskExecution { ScheduledTaskId = taskId };
+        var owner = LeaseOwner(execution.Id);
+        if (lease is null)
+        {
+            lease = new TaskLease { ScheduledTaskId = taskId, Owner = owner };
+            db.TaskLeases.Add(lease);
+        }
+        lease.Owner = owner;
+        lease.ExpiresAt = now.AddSeconds(Math.Clamp(task.TimeoutSeconds, 10, 86400));
+        task.Status = ScheduledTaskStatus.Running;
+        task.LastRunAt = now;
         db.TaskExecutions.Add(execution);
         AuditRecord? manualAudit = null;
         if (actor is not null)
@@ -664,31 +761,56 @@ public sealed class TaskExecutionService(
         }
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        try
-        {
-            if (!_handlers.TryGetValue(task.Type, out var handler)) throw new InvalidOperationException($"No handler is registered for {task.Type}.");
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(task.TimeoutSeconds, 10, 86400)));
-            var result = await handler.RunAsync(task, timeout.Token);
-            execution.Status = TaskExecutionStatus.Succeeded; execution.ProcessedCount = result.ProcessedCount; execution.ReleasedBytes = result.ReleasedBytes;
-            task.Status = ScheduledTaskStatus.Idle;
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            execution.Status = TaskExecutionStatus.Failed; execution.Error = exception.Message; task.Status = ScheduledTaskStatus.Failed;
-            logger.LogError(exception, "Scheduled task {TaskType} failed.", task.Type);
-        }
-        execution.CompletedAt = clock.UtcNow;
-        if (manualAudit is not null)
-        {
-            manualAudit.Status = execution.Status == TaskExecutionStatus.Succeeded ? AuditStatus.Succeeded : AuditStatus.Failed;
-            manualAudit.Detail = $"Manual execution {execution.Status}; executionId={execution.Id}.";
-        }
-        task.NextRunAt = clock.UtcNow.AddMinutes(Math.Max(1, task.IntervalMinutes));
-        db.TaskLeases.Remove(lease);
-        await db.SaveChangesAsync(cancellationToken);
-        return execution.Id;
+        return (task, execution.Id, manualAudit?.Id);
     }
+
+    private async Task<int> CompleteTaskAsync(Guid taskId, Guid executionId, Guid? auditId,
+        ScheduledTaskRunResult? result, string? error, CancellationToken cancellationToken)
+    {
+        await using var db = await factory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(TaskWriteIsolation(db), cancellationToken);
+        var task = await FindTaskForWriteAsync(db, taskId, cancellationToken)
+            ?? throw new KeyNotFoundException("Scheduled task not found.");
+        var execution = await db.TaskExecutions.SingleAsync(x => x.Id == executionId, cancellationToken);
+        execution.Status = error is null ? TaskExecutionStatus.Succeeded : TaskExecutionStatus.Failed;
+        execution.Error = error;
+        execution.ProcessedCount = result?.ProcessedCount ?? 0;
+        execution.ReleasedBytes = result?.ReleasedBytes ?? 0;
+        execution.CompletedAt = clock.UtcNow;
+        if (auditId is { } id)
+        {
+            var audit = await db.AuditRecords.SingleAsync(x => x.Id == id, cancellationToken);
+            audit.Status = error is null ? AuditStatus.Succeeded : AuditStatus.Failed;
+            audit.Detail = $"Manual execution {execution.Status}; executionId={execution.Id}.";
+        }
+        var lease = await db.TaskLeases.SingleOrDefaultAsync(x => x.ScheduledTaskId == taskId, cancellationToken);
+        if (lease is not null && lease.Owner == LeaseOwner(executionId))
+        {
+            task.Status = error is null ? ScheduledTaskStatus.Idle : ScheduledTaskStatus.Failed;
+            task.NextRunAt = clock.UtcNow.AddMinutes(Math.Max(1, task.IntervalMinutes));
+            db.TaskLeases.Remove(lease);
+        }
+        var saved = await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return saved;
+    }
+
+    private static IsolationLevel TaskWriteIsolation(MailDbContext db) =>
+        db.Database.IsMySql() ? IsolationLevel.ReadCommitted : IsolationLevel.Serializable;
+
+    private static async Task<ScheduledTask?> FindTaskForWriteAsync(
+        MailDbContext db, Guid taskId, CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsMySql())
+            return await db.ScheduledTasks.SingleOrDefaultAsync(x => x.Id == taskId, cancellationToken);
+
+        var tasks = await db.ScheduledTasks
+            .FromSqlInterpolated($"SELECT * FROM scheduled_tasks WHERE `Id` = {taskId} FOR UPDATE")
+            .ToListAsync(cancellationToken);
+        return tasks.SingleOrDefault();
+    }
+
+    private static string LeaseOwner(Guid executionId) => $"{Owner}:{executionId:N}";
 
     public async Task<IReadOnlyList<ScheduledTask>> ListTasksAsync(CancellationToken cancellationToken)
     {
@@ -739,6 +861,8 @@ public sealed class TaskExecutionService(
         var before = new { task.IsEnabled, task.IntervalMinutes, task.TimeoutSeconds, task.BatchSize };
         task.IsEnabled = enabled; task.Status = enabled ? ScheduledTaskStatus.Idle : ScheduledTaskStatus.Paused;
         task.IntervalMinutes = Math.Clamp(intervalMinutes, 1, 525600);
+        if (enabled && (!before.IsEnabled || before.IntervalMinutes != task.IntervalMinutes))
+            task.NextRunAt = clock.UtcNow.AddMinutes(task.IntervalMinutes);
         task.TimeoutSeconds = Math.Clamp(timeoutSeconds, 10, 86400);
         task.BatchSize = Math.Clamp(batchSize, 1, 1000);
         if (actor is not null)

@@ -22,8 +22,7 @@ public sealed class QuarantineService(
         QuarantineCreateRequest request,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(request.Sender)) throw new ArgumentException("Sender is required.", nameof(request));
-        if (request.Recipients.Count == 0) throw new ArgumentException("At least one recipient is required.", nameof(request));
+         if (request.Recipients.Count == 0) throw new ArgumentException("At least one recipient is required.", nameof(request));
         if (!request.Content.CanRead) throw new ArgumentException("Content stream must be readable.", nameof(request));
 
         var descriptor = await contentStore.SaveAsync(request.Content, cancellationToken);
@@ -37,7 +36,7 @@ public sealed class QuarantineService(
             var message = new StoredMessage
             {
                 ContentKey = descriptor.Key,
-                EnvelopeFrom = AddressParser.Normalize(request.Sender),
+                EnvelopeFrom = request.Sender.Length == 0 ? string.Empty : AddressParser.Normalize(request.Sender),
                 InternetMessageId = await ReadInternetMessageIdAsync(descriptor.Key, cancellationToken),
                 Size = descriptor.Size,
                 ReceivedAt = clock.UtcNow
@@ -75,21 +74,31 @@ public sealed class QuarantineService(
         }
     }
 
-    public async Task<PagedQuarantineResult> SearchAsync(
+    public Task<PagedQuarantineResult> SearchAsync(
         Guid domainId,
         string? search,
         QuarantineStatus? status,
         int page,
         int pageSize,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        SearchScopedAsync(domainId, null, search, status, null, page, pageSize, cancellationToken);
+
+    public async Task<PagedQuarantineResult> SearchScopedAsync(
+        Guid? domainId, PermittedDomainScope? scope, string? search, QuarantineStatus? status,
+        DateTimeOffset? from, int page, int pageSize, CancellationToken cancellationToken)
     {
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 5, 100);
         var normalizedSearch = NullIfWhiteSpace(search)?.ToLowerInvariant();
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var query = db.QuarantineRecords.AsNoTracking()
-            .Include(x => x.Message)
-            .Where(x => x.DomainId == domainId);
+        var query = db.QuarantineRecords.AsNoTracking().Include(x => x.Message).AsQueryable();
+        if (scope is not null)
+        {
+            var domains = scope.AllDomains ? db.Domains.AsQueryable() : db.Domains.WhereIdIn(db, scope.DomainIds.ToArray());
+            query = query.Where(x => domains.Any(domain => domain.Id == x.DomainId));
+        }
+        if (domainId is { } id) query = query.Where(x => x.DomainId == id);
+        if (from is { } start) query = query.Where(x => x.QuarantinedAt >= start);
         if (status is not null) query = query.Where(x => x.Status == status);
         if (normalizedSearch is not null)
         {
@@ -104,6 +113,7 @@ public sealed class QuarantineService(
         var total = await query.CountAsync(cancellationToken);
         var rows = await query
             .OrderByDescending(x => x.QuarantinedAt)
+            .ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
             .ToListAsync(cancellationToken);

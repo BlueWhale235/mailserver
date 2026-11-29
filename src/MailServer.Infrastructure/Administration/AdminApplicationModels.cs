@@ -86,7 +86,12 @@ public sealed record ApiKeyView(
     DateTimeOffset CreatedAt,
     DateTimeOffset? LastUsedAt,
     DateTimeOffset? ExpiresAt,
-    DateTimeOffset? RevokedAt);
+    DateTimeOffset? RevokedAt)
+{
+    public bool HasSystemGrants { get; init; }
+    public bool AllDomains { get; init; }
+    public int DomainCount { get; init; }
+}
 
 public sealed record PermissionDomainOption(Guid Id, string Name);
 
@@ -193,7 +198,12 @@ public sealed record AdminUserView(
     string UserName,
     bool IsEnabled,
     DateTimeOffset CreatedAt,
-    bool IsPrimary);
+    bool IsPrimary)
+{
+    public bool HasSystemGrants { get; init; }
+    public bool AllDomains { get; init; }
+    public int DomainCount { get; init; }
+}
 public sealed record FirewallRuleView(
     Guid Id,
     string Cidr,
@@ -218,7 +228,10 @@ public sealed record DomainAuditView(
     string Action,
     string Resource,
     string? Detail,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt)
+{
+    public string ActionLabel => AuditLogService.Label(Action);
+}
 public sealed record ClientConnectionEndpoint(
     string Protocol,
     string HostName,

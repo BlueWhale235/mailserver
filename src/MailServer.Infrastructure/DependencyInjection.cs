@@ -144,6 +144,7 @@ public static class DependencyInjection
         services.AddSingleton<IQuarantineService>(provider => provider.GetRequiredService<QuarantineService>());
         services.AddSingleton<IScheduledTaskHandler, CleanupTaskHandler>();
         services.AddSingleton<IScheduledTaskHandler, QuotaTaskHandler>();
+        services.AddSingleton<IScheduledTaskHandler, TaskHistoryCleanupHandler>();
         services.AddSingleton<IScheduledTaskHandler, CacheCleanupTaskHandler>();
         services.AddSingleton<IScheduledTaskHandler, OrphanStorageTaskHandler>();
         services.AddSingleton<IScheduledTaskHandler, StorageIntegrityTaskHandler>();

@@ -61,7 +61,7 @@ public sealed partial class AdminApplicationService
 
         var total = await query.CountAsync(cancellationToken);
         var rows = await query
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderBy(x => x.CreatedAt)
             .ThenBy(x => x.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
@@ -73,7 +73,13 @@ public sealed partial class AdminApplicationService
                 x.CreatedAt,
                 x.LastUsedAt,
                 x.ExpiresAt,
-                x.RevokedAt))
+                x.RevokedAt)
+            {
+                HasSystemGrants = db.PermissionGrants.Any(g => g.SubjectType == PermissionSubjectType.ApiKey && g.SubjectId == x.Id && g.ResourceType == ""),
+                AllDomains = db.PermissionGrants.Any(g => g.SubjectType == PermissionSubjectType.ApiKey && g.SubjectId == x.Id && g.ResourceKey == "*"),
+                DomainCount = db.PermissionGrants.Where(g => g.SubjectType == PermissionSubjectType.ApiKey && g.SubjectId == x.Id && g.ResourceType == "domain" && g.ResourceKey != "*")
+                    .Select(g => g.ResourceKey).Distinct().Count()
+            })
             .ToListAsync(cancellationToken);
 
         return new PagedResult<ApiKeyView>(rows, page, pageSize, total);
@@ -131,6 +137,22 @@ public sealed partial class AdminApplicationService
         AddAudit(db, actor, "api-key.refresh", $"api-key:{id}", key.Name);
         await db.SaveChangesAsync(cancellationToken);
         return new CreatedApiKey(key.Id, value, key.ExpiresAt);
+    }
+
+    public async Task UpdateApiKeyExpiryAsync(Guid id, DateTimeOffset? expiresAt, string actor,
+        CancellationToken cancellationToken)
+    {
+        if (expiresAt <= DateTimeOffset.UtcNow)
+            throw new ArgumentException("到期时间必须晚于当前时间。", nameof(expiresAt));
+
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var key = await db.ApiKeys.SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
+            ?? throw new KeyNotFoundException("API Key 不存在。");
+        if (key.RevokedAt is not null)
+            throw new InvalidOperationException("已吊销的 API Key 无法修改到期时间。");
+        key.ExpiresAt = expiresAt?.ToUniversalTime();
+        AddAudit(db, actor, "api-key.expiry.update", $"api-key:{id}", key.ExpiresAt?.ToString("O") ?? "永不过期");
+        await db.SaveChangesAsync(cancellationToken);
     }
 
     public async Task RevokeApiKeyAsync(Guid id, string actor, CancellationToken cancellationToken)

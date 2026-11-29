@@ -36,6 +36,9 @@ builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = 
 {
     context.ProblemDetails.Extensions["traceId"] = context.HttpContext.TraceIdentifier;
 });
+builder.Services.AddSingleton<MonitorHistoryFile>();
+builder.Services.AddSingleton<ResourceMonitor>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ResourceMonitor>());
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
@@ -58,7 +61,7 @@ builder.Services.AddSwaggerGen(options =>
         Type = SecuritySchemeType.ApiKey,
         Name = "X-Api-Key",
         In = ParameterLocation.Header,
-        Description = "输入在 API 管理中创建的 API Key。Bearer 和 X-Api-Key 只能选择一种。"
+        Description = "粘贴创建或轮换时显示的完整密钥（msk_…）。Swagger 会通过 X-Api-Key 请求头发送。Bearer 和 API Key 只能选择一种。"
     });
     options.OperationFilter<SwaggerEndpointDescriptionOperationFilter>();
     options.OperationFilter<SwaggerAuthorizationOperationFilter>();
@@ -176,7 +179,9 @@ app.Use(async (context, next) =>
 });
 app.UseForwardedHeaders();
 app.ExtractBundledStaticWebAssets();
-app.UseStaticFiles();
+app.UseAdminPathBase();
+app.UseWhen(ctx => !ctx.Request.Path.Equals("/admin/index.html", StringComparison.OrdinalIgnoreCase),
+    branch => branch.UseStaticFiles());
 app.UseRouting();
 app.UseRateLimiter();
 app.Use(async (context, next) =>
@@ -297,7 +302,10 @@ app.Use(async (context, next) =>
 app.UseSwagger();
 app.UseSwaggerUI(options =>
 {
-    options.SwaggerEndpoint("/swagger/v1/swagger.json", "MailServer API v1");
+    options.SwaggerEndpoint("./v1/swagger.json", "MailServer API v1");
+    options.UseRequestInterceptor("function (request) { const headers = new Headers(request.headers); " +
+        "if (headers.has('X-Api-Key') || headers.has('Authorization')) request.credentials = 'omit'; " +
+        "return request; }");
     options.RoutePrefix = "swagger";
     options.DocumentTitle = "MailServer API";
 });
@@ -366,6 +374,27 @@ api.MapGet("/overview", async (
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
     Results.Ok(await administration.GetDashboardAsync(cancellationToken)))
+    .RequirePermission(PermissionCodes.DashboardRead);
+
+api.MapGet("/system/info", () =>
+{
+    using var process = System.Diagnostics.Process.GetCurrentProcess();
+    return Results.Ok(new
+    {
+        hostName = Environment.MachineName,
+        operatingSystem = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
+        architecture = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString(),
+        processorCount = Environment.ProcessorCount,
+        runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
+        version = typeof(AdminWebHosting).Assembly.GetName().Version?.ToString(),
+        mode = runAll ? "all" : "api",
+        startedAt = process.StartTime.ToUniversalTime(),
+        databaseProvider = app.Configuration["Database:Provider"]
+    });
+}).RequirePermission(PermissionCodes.SettingsDetail);
+
+api.MapGet("/monitor", (int? hours, ResourceMonitor monitor) =>
+    Results.Ok(monitor.Recent(Math.Clamp(hours ?? 24, 1, 24))))
     .RequirePermission(PermissionCodes.DashboardRead);
 
 api.MapGet("/overview/traffic", async (
@@ -551,7 +580,10 @@ api.MapPost("/audit/export", async (
         var payload = await audit.ExportAsync(request.Ids, cancellationToken);
         return Results.File(payload, "application/json; charset=utf-8", $"audit-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.json");
     }
-    catch (InvalidOperationException) { return AdminApiProblems.Validation(http, "ids", "单次最多导出 1000 条审计记录。"); }
+    catch (ArgumentOutOfRangeException exception) when (exception.ParamName == "ids")
+    {
+        return AdminApiProblems.Validation(http, "ids", "单次最多导出 1000 条审计记录。");
+    }
     catch (KeyNotFoundException) { return AdminApiProblems.Conflict(http, "所选记录已变化，请刷新列表后重新选择。"); }
 }).RequirePermission(PermissionCodes.AuditList);
 
@@ -590,7 +622,7 @@ api.MapPost("/firewall/rules", async (
             Actor(http),
             cancellationToken,
             http.TraceIdentifier);
-        return Results.Created($"/api/v1/firewall/rules/{rule.Id}", rule);
+        return Results.Created($"{http.Request.PathBase}/api/v1/firewall/rules/{rule.Id}", rule);
     }
     catch (FormatException exception)
     {
@@ -692,7 +724,7 @@ api.MapPost("/domains", async (
             request.DkimPrivateKeyPath,
             Actor(http),
             cancellationToken);
-        return Results.Created($"/api/v1/domains/{domain.Id}", domain);
+        return Results.Created($"{http.Request.PathBase}/api/v1/domains/{domain.Id}", domain);
     }
     catch (InvalidOperationException exception)
     {
@@ -1194,7 +1226,7 @@ api.MapPost("/domains/{id:guid}/accounts", async (
             request.QuotaBytes,
             Actor(http),
             cancellationToken);
-        return Results.Created($"/api/v1/domains/{id}/accounts/{account.Id}", account);
+        return Results.Created($"{http.Request.PathBase}/api/v1/domains/{id}/accounts/{account.Id}", account);
     }
     catch (KeyNotFoundException) { return AccountDirectoryEndpoints.Problem(http, 404, "对象不存在。"); }
     catch (FormatException exception) { return AccountDirectoryEndpoints.Invalid(http, "localPart", exception.Message); }
@@ -1270,7 +1302,7 @@ api.MapPost("/domains/{id:guid}/aliases", async (
             request.Mode,
             Actor(http),
             cancellationToken);
-        return Results.Created($"/api/v1/domains/{id}/aliases/{alias.Id}", alias);
+        return Results.Created($"{http.Request.PathBase}/api/v1/domains/{id}/aliases/{alias.Id}", alias);
     }
     catch (KeyNotFoundException) { return AccountDirectoryEndpoints.Problem(http, 404, "对象不存在。"); }
     catch (FormatException exception) { return AccountDirectoryEndpoints.Invalid(http, "sourceLocalPart", exception.Message); }
@@ -1332,7 +1364,7 @@ api.MapPost("/domains/{id:guid}/rules", async (
     try
     {
         var rule = await ruleService.CreateAsync(id, request, Actor(http), cancellationToken);
-        return Results.Created($"/api/v1/domains/{id}/rules/{rule.Id}", rule);
+        return Results.Created($"{http.Request.PathBase}/api/v1/domains/{id}/rules/{rule.Id}", rule);
     }
     catch (KeyNotFoundException) { return Results.NotFound(); }
     catch (Exception exception) when (exception is FormatException or InvalidOperationException)
@@ -1392,6 +1424,21 @@ api.MapGet("/domains/{id:guid}/audit", async (
     try { return Results.Ok(await administration.GetDomainAuditAsync(id, cancellationToken)); }
     catch (KeyNotFoundException) { return Results.NotFound(); }
 }).RequireDomainPermission(PermissionCodes.DomainAuditList);
+
+api.MapGet("/quarantine/pending-count", async (HttpContext http, AdminApplicationService administration,
+    PermissionService permissions, CancellationToken ct) =>
+{
+    var scope = await permissions.GetPermittedDomainScopeAsync(http.User, PermissionCodes.DomainQuarantineRead, ct);
+    return Results.Ok(await administration.PendingQuarantineCountAsync(scope, ct));
+}).RequireAnyDomainPermission(PermissionCodes.DomainQuarantineRead);
+
+api.MapGet("/quarantine", async (
+    Guid? domainId, string? search, QuarantineStatus? status, DateTimeOffset? from, int? page, int? pageSize,
+    HttpContext http, PermissionService permissions, QuarantineService quarantine, CancellationToken ct) =>
+{
+    var scope = await permissions.GetPermittedDomainScopeAsync(http.User, PermissionCodes.DomainQuarantineRead, ct);
+    return Results.Ok(await quarantine.SearchScopedAsync(domainId, scope, search, status, from, page ?? 1, pageSize ?? 20, ct));
+}).RequireAnyDomainPermission(PermissionCodes.DomainQuarantineRead);
 
 api.MapGet("/quarantine/domains", async (
     HttpContext http,
@@ -1499,7 +1546,7 @@ api.MapPost("/accounts", async (
             request.QuotaBytes,
             Actor(http),
             cancellationToken);
-        return Results.Created($"/api/v1/accounts/{account.Id}", account);
+        return Results.Created($"{http.Request.PathBase}/api/v1/accounts/{account.Id}", account);
     }
     catch (FormatException exception)
     {
@@ -1582,7 +1629,7 @@ api.MapPost("/aliases", async (
             request.TargetAccountId,
             Actor(http),
             cancellationToken);
-        return Results.Created($"/api/v1/aliases/{alias.Id}", alias);
+        return Results.Created($"{http.Request.PathBase}/api/v1/aliases/{alias.Id}", alias);
     }
     catch (Exception exception) when (exception is FormatException or InvalidOperationException)
     {
@@ -1677,7 +1724,7 @@ api.MapPost("/admins", async (
             request.Grants,
             Actor(http),
             cancellationToken);
-        return Results.Created($"/api/v1/admins/{admin.Id}", admin);
+        return Results.Created($"{http.Request.PathBase}/api/v1/admins/{admin.Id}", admin);
     }
     catch (Exception exception) when (exception is FormatException or InvalidOperationException or KeyNotFoundException)
     {
@@ -1827,6 +1874,23 @@ api.MapGet("/api-keys", async (
         pageSize ?? 20,
         cancellationToken)))
     .RequirePermission(PermissionCodes.ApiKeyList);
+
+api.MapPut("/api-keys/{id:guid}/expiry", async (
+    Guid id,
+    ApiKeyExpiryRequest request,
+    HttpContext http,
+    AdminApplicationService administration,
+    CancellationToken cancellationToken) =>
+{
+    try
+    {
+        await administration.UpdateApiKeyExpiryAsync(id, request.ExpiresAt, Actor(http), cancellationToken);
+        return Results.NoContent();
+    }
+    catch (KeyNotFoundException) { return Results.NotFound(); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+}).RequirePermission(PermissionCodes.ApiKeyUpdate);
 
 api.MapDelete("/api-keys/{id:guid}", async (
     Guid id,
@@ -2167,6 +2231,14 @@ api.MapPut("/settings/resources", async (ResourceSelection request, ResourceSett
 }).RequirePermission(PermissionCodes.SettingsUpdate);
 api.MapGet("/settings/resources/status", async (ResourceSettingsService resources, CancellationToken token) =>
     Results.Ok(await resources.StatusAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+
+api.MapGet("/security/events", async (
+    string? search, string? kind, AuditStatus? status, DateTimeOffset? from, int? page, int? pageSize,
+    AuditLogService audit, CancellationToken ct) =>
+    Results.Ok(await audit.SearchSecurityEventsAsync(search, kind, status, from, page ?? 1, pageSize ?? 20, ct)))
+    .RequirePermission(PermissionCodes.AuditList);
+api.MapGet("/security/events/trend", async (int? days, AuditLogService audit, CancellationToken ct) =>
+    Results.Ok(await audit.SecurityTrendAsync(days ?? 1, ct))).RequirePermission(PermissionCodes.AuditList);
 
 api.MapGet("/security/connection-protection", async (
     ConnectionProtectionSettingsService settings, CancellationToken token) =>
@@ -2519,6 +2591,7 @@ public sealed record AliasModeBatchRequest(Guid[] Ids, MailAliasMode Mode);
 public sealed record DomainBatchRequest(Guid[] DomainIds);
 public sealed record ReorderRulesRequest(MailRuleDirection Direction, Guid[] RuleIds);
 public sealed record ApiKeyRequest(string Name, PermissionGrantInput[] Grants, DateTimeOffset? ExpiresAt);
+public sealed record ApiKeyExpiryRequest([property: System.Text.Json.Serialization.JsonRequired] DateTimeOffset? ExpiresAt);
 public sealed record PermissionGrantsRequest(PermissionGrantInput[] Grants);
 public sealed record AdminUserRequest(string UserName, string Password, bool IsEnabled, PermissionGrantInput[] Grants);
 public sealed record UpdateAdminUserRequest(string UserName, bool IsEnabled, string? Password);

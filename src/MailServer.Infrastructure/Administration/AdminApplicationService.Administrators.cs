@@ -78,11 +78,17 @@ public sealed partial class AdminApplicationService
 
         var total = await query.CountAsync(cancellationToken);
         var rows = await query
-            .OrderByDescending(x => x.IsEnabled)
-            .ThenBy(x => x.UserName)
+            .OrderBy(x => x.CreatedAt)
+            .ThenBy(x => x.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(x => new AdminUserView(x.Id, x.UserName, x.IsEnabled, x.CreatedAt, x.Id == primaryAdminId))
+            .Select(x => new AdminUserView(x.Id, x.UserName, x.IsEnabled, x.CreatedAt, x.Id == primaryAdminId)
+            {
+                HasSystemGrants = db.PermissionGrants.Any(g => g.SubjectType == PermissionSubjectType.AdminUser && g.SubjectId == x.Id && g.ResourceType == ""),
+                AllDomains = db.PermissionGrants.Any(g => g.SubjectType == PermissionSubjectType.AdminUser && g.SubjectId == x.Id && g.ResourceKey == "*"),
+                DomainCount = db.PermissionGrants.Where(g => g.SubjectType == PermissionSubjectType.AdminUser && g.SubjectId == x.Id && g.ResourceType == "domain" && g.ResourceKey != "*")
+                    .Select(g => g.ResourceKey).Distinct().Count()
+            })
             .ToListAsync(cancellationToken);
         return new PagedResult<AdminUserView>(rows, page, pageSize, total);
     }

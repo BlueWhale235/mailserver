@@ -31,12 +31,12 @@ public static class ResourceProfiles
     private const long MiB = 1024 * 1024;
     public static readonly IReadOnlyList<ResourceProfile> All = Array.AsReadOnly(new[]
     {
-        new ResourceProfile("512mb", "极小 · 512 MB", 4 * MiB, MiB / 2, 1, 8, 16),
-        new ResourceProfile("1gb", "小型 · 1 GB", 8 * MiB, MiB, 2, 16, 32),
-        new ResourceProfile("2gb", "轻量 · 2 GB", 16 * MiB, 2 * MiB, 4, 32, 64),
-        new ResourceProfile("4gb", "标准 · 4 GB", 32 * MiB, 4 * MiB, 8, 64, 128),
-        new ResourceProfile("8gb", "增强 · 8 GB", 64 * MiB, 8 * MiB, 16, 128, 256),
-        new ResourceProfile("16gb", "大型 · 16 GB 以上", 128 * MiB, 16 * MiB, 32, 256, 512)
+        new ResourceProfile("512mb", "极小（512 MB）", 4 * MiB, MiB / 2, 1, 8, 16),
+        new ResourceProfile("1gb", "小型（1 GB）", 8 * MiB, MiB, 2, 16, 32),
+        new ResourceProfile("2gb", "轻量（2 GB）", 16 * MiB, 2 * MiB, 4, 32, 64),
+        new ResourceProfile("4gb", "标准（4 GB）", 32 * MiB, 4 * MiB, 8, 64, 128),
+        new ResourceProfile("8gb", "增强（8 GB）", 64 * MiB, 8 * MiB, 16, 128, 256),
+        new ResourceProfile("16gb", "大型（16 GB 以上）", 128 * MiB, 16 * MiB, 32, 256, 512)
     });
     public static ResourceProfile Get(string id) => All.FirstOrDefault(x => x.Id == id)
         ?? throw new ArgumentException("请选择有效的内存档位。", nameof(id));

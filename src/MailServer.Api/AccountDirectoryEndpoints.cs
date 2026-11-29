@@ -32,8 +32,10 @@ public static class AccountDirectoryEndpoints
         group.MapGet("", async (Guid id, HttpContext http, AccountDirectoryService directory, CancellationToken ct) =>
         {
             var p = Permissions(http);
+            var domain = await directory.DomainCapacityAsync(id, ct);
             return Results.Ok(new {
-                domainName = await directory.DomainNameAsync(id, ct),
+                domainName = domain.Name,
+                domainQuotaBytes = p.Has(PermissionCodes.DomainAccountManage, id) ? (long?)domain.Quota : null,
                 canReadDomain = p.Has(PermissionCodes.DomainRead, id),
                 canReadAccounts = p.Has(PermissionCodes.DomainAccountRead, id),
                 canReadAliases = p.Has(PermissionCodes.DomainAliasRead, id),

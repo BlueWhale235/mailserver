@@ -40,7 +40,7 @@ public sealed class ApiKeyAuthenticationHandler(
             return AuthenticateResult.NoResult();
         }
 
-        var value = header.ToString();
+        var value = header.ToString().Trim();
         var parts = value.Split('_', 3);
         if (parts.Length != 3 || parts[0] != "msk")
         {
@@ -68,5 +68,16 @@ public sealed class ApiKeyAuthenticationHandler(
         };
         return AuthenticateResult.Success(
             new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeName)), SchemeName));
+    }
+
+    protected override async Task HandleChallengeAsync(AuthenticationProperties properties)
+    {
+        if (!Request.Path.StartsWithSegments("/api/v1"))
+        {
+            await base.HandleChallengeAsync(properties);
+            return;
+        }
+
+        await AdminApiProblems.InvalidApiKey(Context).ExecuteAsync(Context);
     }
 }

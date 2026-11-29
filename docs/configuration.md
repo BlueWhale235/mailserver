@@ -23,19 +23,31 @@
 
 ## 连接与登录保护
 
-“邮件安全 → 连接与登录保护”可配置 SMTP 发信与 IMAP 登录失败封禁、每 IP 连接频率和同时连接数，以及记录容量和 TLS／登录前超时。默认启用：15 分钟内失败 5 次封禁 30 分钟；普通 SMTP 收信、SMTP 认证发信、IMAP 的每分钟连接额度分别为 120、60、60。SMTP 登录封禁不会阻断普通入站投递。共享出口 IP 的用户共用额度，配置时应考虑其正常并发。
+“安全 → 连接与登录保护”可配置 SMTP 发信与 IMAP 登录失败封禁、每 IP 连接频率和同时连接数，以及记录容量和 TLS／登录前超时。连接限制始终生效。SMTP 和 IMAP 默认在 15 分钟内登录失败 5 次后封禁 30 分钟。将对应服务的封禁时长设为 0 分钟即可关闭该项封禁，配置生效时会解除该服务已有的登录失败封禁。旧设置若关闭了总开关，SMTP 和 IMAP 的封禁时长均按 0 分钟处理。普通 SMTP 收信、SMTP 认证发信、IMAP 的默认每分钟连接额度分别为 120、60、60，共享出口 IP 的用户共用额度。
 
-防护记录只保存在各邮件服务进程的有界内存中，进程或副本之间不共享，重启后清空。后台保存会随配置检查自动应用，页面按进程显示应用状态；现有 `SmtpAbuse` 配置在尚未保存新防护设置时继续决定 SMTP 登录失败阈值。`GET/PUT /api/v1/security/connection-protection` 分别需要 `firewall.read`、`firewall.manage`；状态接口 `GET /api/v1/security/connection-protection/status` 需要读取权限。应用层限制可减少密码爆破及连接耗尽，但公网带宽耗尽需要网络入口防护。
+IMAP 和要求认证的 SMTP 提交端点会按来源 IP 将 TLS 握手意外断开、登录前读写命令时对端重置或断管计入对应协议的登录失败窗口，与凭据错误共用阈值。普通 SMTP 收信及 Relay 出站重连继续使用各自的连接策略。
+
+防护记录保存在各邮件服务进程的有界内存中，重启后清空。后台保存后，服务在下次配置检查时应用设置。首次保存前，`SmtpAbuse` 配置仍决定 SMTP 登录失败阈值。`GET/PUT /api/v1/security/connection-protection` 分别需要 `firewall.read`、`firewall.manage`。状态接口 `GET /api/v1/security/connection-protection/status` 需要读取权限。
 
 ### 邮箱密码登录缓存
 
 单机 `mailserver run all` 默认使用邮箱密码登录缓存。管理后台「系统 → 全局设置 → 缓存优化」可设置有效期，默认 30 秒，范围为 1–31536000 秒，最多缓存 4096 条。保存设置和服务启动时会清空条目。IMAP 和 SMTP 使用同一个认证服务，密码登录成功后按需回填。
 
-缓存默认位于运行目录下的 `cache/cache.db`，可通过 `AccountLoginCache:Directory` 指定目录，通过 `AccountLoginCache:TtlSeconds` 指定初始有效期。目录包含加盐密码哈希，应放在仅邮件服务账户可访问的本机磁盘上。同机修改账户的 CLI 命令需使用相同的配置和缓存目录。改密、停用或删除账号、停用域会在写入业务数据库前使相关条目失效。读取缓存失败时，认证回查业务数据库。
+缓存目录固定为运行目录下的 `cache`，监控历史写入 `monitor.db`，登录缓存写入 `cache.db`，通过 `AccountLoginCache:TtlSeconds` 指定初始有效期。目录包含加盐密码哈希，应放在仅邮件服务账户可访问的本机磁盘上。同机修改账户的 CLI 命令需使用相同的运行目录，以访问同一份缓存。改密、停用或删除账号、停用域会在写入业务数据库前使相关条目失效。读取缓存失败时，认证回查业务数据库。
+
+登录缓存表只有 `key` 和 `value` 两列。登录条目以邮箱地址为键的一部分，值包含账号 ID、加盐密码哈希和过期时间。升级后首次启动会重建旧格式的登录缓存，登录成功后按需回填。
 
 拆分运行时的密码登录直接查询业务数据库。已有 IMAP 连接继续遵循其会话规则。
 
+## 计划任务执行历史
+
+「系统 → 计划任务 → 执行历史清理」默认每 7 天执行一次，分批删除完成时间超过 7 天的执行记录。执行间隔和批量大小可在任务中编辑，历史保留天数由 JSON 配置 `Maintenance:TaskHistoryRetentionDays` 控制。任务列表会显示下次运行时间，运行中记录和审计日志会保留。
+
 ## 后台与端口
+
+使用 `mailserver config admin-path /ops-example --config mailserver.json` 设置管理入口。请将示例前缀替换为自选值，可使用英文字母、数字、下划线和连字符，可用斜线分段。命令更新 JSON 文件中的 `AdminServer.PathBase`，重启 API 或一体化服务后生效。`mailserver config admin-path clear` 可恢复默认入口。
+
+配置后，在原有的 `/admin`、`/api/v1`、`/swagger` 之前加上前缀，并同步修改健康检查和 API 客户端的地址。反向代理应完整转发带前缀的路径。公开的 MTA-STS 策略继续使用标准地址。
 
 ```json
 {
@@ -89,6 +101,20 @@ SMTP 客户端认证支持 `AUTH PLAIN` 和 `AUTH LOGIN`。Thunderbird 通常可
 
 ```json
 {
+  "Logging": {
+    "LogLevel": {
+      "Default": "Warning",
+      "MailServer.Api": "Warning",
+      "MailServer.Smtp": "Warning",
+      "MailServer.Imap": "Warning",
+      "MailServer.Worker": "Warning",
+      "MailServer.Infrastructure": "Warning",
+      "Microsoft.Hosting.Lifetime": "Warning",
+      "Microsoft.AspNetCore": "Warning",
+      "Microsoft.EntityFrameworkCore": "Warning",
+      "Microsoft.EntityFrameworkCore.Database.Command": "Warning"
+    }
+  },
   "MailServerLogging": {
     "Console": { "Enabled": true, "Color": true },
     "File": { "Enabled": true, "Directory": "logs" },
@@ -97,7 +123,7 @@ SMTP 客户端认证支持 `AUTH PLAIN` 和 `AUTH LOGIN`。Thunderbird 通常可
 }
 ```
 
-文件日志路径形如 `logs/2026-06-26.log`，每行以本地时间 `yyyy/MM/dd HH:mm:ss` 开头。日志级别仍使用标准 `Logging:LogLevel` 配置控制。若关闭 `MailServerLogging:File:Enabled`，服务仍会输出到控制台。
+文件日志路径形如 `logs/2026-06-26.log`，每行以本地时间 `yyyy/MM/dd HH:mm:ss` 开头。默认日志级别为 `Warning`，控制台与文件均记录登录失败、警告及错误。已有 `mailserver.json` 若显式配置了 `Information`，请将 `Logging:LogLevel:Default` 改为 `Warning`。排查同步问题时可单独设置 `Logging:LogLevel:MailServer.Imap` 为 `Information`，以查看 SELECT、FETCH 等操作。显式列出的类别使用各自的级别，未指定的类别继承最接近的父类别或 `Default`。若关闭 `MailServerLogging:File:Enabled`，服务仍会输出到控制台。
 
 ## IMAP 默认文件夹
 
@@ -189,3 +215,13 @@ TLS 握手会优先按照客户端 SNI 精确选择域名证书；客户端不�
 - 支持 PKCS#8、RSA PEM 和加密私钥。
 - 后台 HTTPS 证书继续使用全局 `Admin` 配置。
 - 邮件域证书不再从 `Certificates:Mail` 读取。
+
+## 入站发件人认证
+
+`InboundAuthentication:Mode` 默认为 `Observe`。服务器验证未登录入站邮件的 SPF、DKIM 和 DMARC，在服务器日志中记录异常。拟隔离或拒收的结果也会记入安全事件。设置为 `Enforce` 后，DMARC 失败且发件域发布 `quarantine` 或 `reject` 策略的邮件进入「安全 → 邮件隔离区」。管理员可在详情查看认证结果并审核、释放或删除邮件。设置为 `Disabled` 可关闭验证。
+
+`InboundAuthentication:LocalSpoofAction` 控制疑似冒用本机托管域名的邮件，支持 `Record`、`Quarantine`、`Defer` 和 `Reject`，默认为 `Quarantine`。`InboundAuthentication:DeferOnTemporaryError` 默认为 `false`，启用后执行模式下无法完成验证的邮件会收到 SMTP `451`，可稍后重试。`InboundAuthentication:TimeoutSeconds` 默认是 5 秒，支持 1 至 30 秒。
+
+### 邮件追踪号
+
+新受理邮件的雪花 ID 存在 `stored_messages.TraceId`。同一邮件的多收件人投递和重试共用此 ID。多个服务器共用数据库时，在每台服务器的 JSON 配置中设置不同的 `Snowflake:MachineId`（0 至 127，默认 0）。同机同角色运行多个实例时，为实例分配不同的 `Snowflake:ProcessSlot`（0 至 7，同一机器上的所有进程组合须唯一）。生成器默认在邮件存储根目录的 `.snowflake` 子目录持久化时钟状态，可通过 `Snowflake:StateDirectory` 指定持久化路径。

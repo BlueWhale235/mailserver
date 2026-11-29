@@ -184,13 +184,12 @@ public sealed partial class AdminApplicationService
         var now = DateTimeOffset.UtcNow;
         var purgeAfter = now.AddDays(Math.Clamp(configuration.GetValue("Maintenance:SoftDeleteRetentionDays", 30), 1, 3650));
         account.DeletedAt = now; account.DeletedBy = actor; account.PurgeAfter = purgeAfter;
-        var mailboxes = await db.Mailboxes.Where(x => x.AccountId == id).ToListAsync(cancellationToken);
-        foreach (var mailbox in mailboxes)
+        var accountMailboxes = db.Mailboxes.Where(x => x.AccountId == id);
+        foreach (var mailbox in await accountMailboxes.ToListAsync(cancellationToken))
         {
             mailbox.DeletedAt = now; mailbox.DeletedBy = actor; mailbox.PurgeAfter = purgeAfter;
         }
-        var mailboxIds = mailboxes.Select(x => x.Id).ToArray();
-        foreach (var message in await db.MailboxMessages.Where(x => mailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken))
+        foreach (var message in await db.MailboxMessages.Where(x => accountMailboxes.Any(mailbox => mailbox.Id == x.MailboxId)).ToListAsync(cancellationToken))
         {
             message.DeletedAt = now; message.DeletedBy = actor; message.PurgeAfter = purgeAfter;
         }
@@ -219,7 +218,7 @@ public sealed partial class AdminApplicationService
         if (ids.Length == 0) return;
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var accounts = await db.Accounts
-            .Where(x => x.DomainId == domainId && ids.Contains(x.Id))
+            .Where(x => x.DomainId == domainId).WhereIdIn(db, ids)
             .ToListAsync(cancellationToken);
         if (accounts.Count != ids.Length) throw new KeyNotFoundException("One or more accounts were not found in this domain.");
         foreach (var account in accounts) account.IsEnabled = false;
@@ -237,7 +236,7 @@ public sealed partial class AdminApplicationService
         if (ids.Length == 0) return;
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var accounts = await db.Accounts
-            .Where(x => x.DomainId == domainId && ids.Contains(x.Id))
+            .Where(x => x.DomainId == domainId).WhereIdIn(db, ids)
             .ToListAsync(cancellationToken);
         if (accounts.Count != ids.Length) throw new KeyNotFoundException("One or more accounts were not found in this domain.");
         foreach (var account in accounts) account.IsEnabled = true;
@@ -256,16 +255,17 @@ public sealed partial class AdminApplicationService
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var accounts = await db.Accounts.Include(x => x.Domain)
-            .Where(x => x.DomainId == domainId && ids.Contains(x.Id))
+            .Where(x => x.DomainId == domainId).WhereIdIn(db, ids)
             .ToListAsync(cancellationToken);
         if (accounts.Count != ids.Length) throw new KeyNotFoundException("One or more accounts were not found in this domain.");
         if (accounts.Any(x => x.IsEnabled)) throw new InvalidOperationException("请先停用全部所选账号，再执行软删除。");
 
         var now = DateTimeOffset.UtcNow;
         var purgeAfter = now.AddDays(Math.Clamp(configuration.GetValue("Maintenance:SoftDeleteRetentionDays", 30), 1, 3650));
-        var mailboxes = await db.Mailboxes.Where(x => ids.Contains(x.AccountId)).ToListAsync(cancellationToken);
-        var mailboxIds = mailboxes.Select(x => x.Id).ToArray();
-        var messages = await db.MailboxMessages.Where(x => mailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken);
+        var accountMailboxes = db.Mailboxes.WhereIdIn(db, ids, nameof(Mailbox.AccountId));
+        var mailboxes = await accountMailboxes.ToListAsync(cancellationToken);
+        var messages = await db.MailboxMessages.Where(x => accountMailboxes.Any(mailbox => mailbox.Id == x.MailboxId))
+            .ToListAsync(cancellationToken);
         foreach (var account in accounts)
         {
             account.DeletedAt = now; account.DeletedBy = actor; account.PurgeAfter = purgeAfter;

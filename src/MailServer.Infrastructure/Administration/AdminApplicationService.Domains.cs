@@ -35,6 +35,13 @@ public sealed partial class AdminApplicationService
             .ToListAsync(cancellationToken);
     }
 
+    public async Task<int> PendingQuarantineCountAsync(PermittedDomainScope scope, CancellationToken ct)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var allowed = BuildDomainQuery(db, scope).Select(d => d.Id);
+        return await db.QuarantineRecords.CountAsync(q => q.Status == QuarantineStatus.PendingReview && allowed.Contains(q.DomainId), ct);
+    }
+
     public async Task<PagedResult<PermissionDomainOption>> SearchPermissionDomainsAsync(
         string? search,
         int page,
@@ -50,7 +57,7 @@ public sealed partial class AdminApplicationService
         if (normalizedSearch is not null)
             query = query.Where(domain => domain.Name.ToLower().Contains(normalizedSearch));
         var total = await query.CountAsync(cancellationToken);
-        var items = await query.OrderBy(domain => domain.Name).ThenBy(domain => domain.Id)
+        var items = await query.OrderBy(domain => domain.CreatedAt).ThenBy(domain => domain.Id)
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(domain => new PermissionDomainOption(domain.Id, domain.Name))
             .ToListAsync(cancellationToken);
@@ -163,7 +170,7 @@ public sealed partial class AdminApplicationService
         var ids = NormalizeDomainIds(domainIds);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var domains = await db.Domains.Where(x => ids.Contains(x.Id)).ToListAsync(cancellationToken);
+        var domains = await db.Domains.WhereIdIn(db, ids).ToListAsync(cancellationToken);
         if (domains.Count != ids.Length) throw new KeyNotFoundException("One or more domains were not found.");
         var activeNames = domains.Where(x => x.IsActive).Select(x => x.Name).ToArray();
         if (activeNames.Length > 0)
@@ -173,19 +180,18 @@ public sealed partial class AdminApplicationService
         foreach (var domain in domains)
         {
             domain.DeletedAt = now; domain.DeletedBy = actor; domain.PurgeAfter = purgeAfter; domain.IsActive = false;
-            var accounts = await db.Accounts.Where(x => x.DomainId == domain.Id).ToListAsync(cancellationToken);
-            var accountIds = accounts.Select(x => x.Id).ToArray();
+            var domainAccounts = db.Accounts.Where(x => x.DomainId == domain.Id);
+            var accounts = await domainAccounts.ToListAsync(cancellationToken);
             foreach (var account in accounts)
             {
                 account.DeletedAt = now; account.DeletedBy = actor; account.PurgeAfter = purgeAfter; account.IsEnabled = false;
             }
-            var mailboxes = await db.Mailboxes.Where(x => accountIds.Contains(x.AccountId)).ToListAsync(cancellationToken);
-            var mailboxIds = mailboxes.Select(x => x.Id).ToArray();
-            foreach (var mailbox in mailboxes)
+            var domainMailboxes = db.Mailboxes.Where(x => domainAccounts.Any(account => account.Id == x.AccountId));
+            foreach (var mailbox in await domainMailboxes.ToListAsync(cancellationToken))
             {
                 mailbox.DeletedAt = now; mailbox.DeletedBy = actor; mailbox.PurgeAfter = purgeAfter;
             }
-            foreach (var message in await db.MailboxMessages.Where(x => mailboxIds.Contains(x.MailboxId)).ToListAsync(cancellationToken))
+            foreach (var message in await db.MailboxMessages.Where(x => domainMailboxes.Any(mailbox => mailbox.Id == x.MailboxId)).ToListAsync(cancellationToken))
             {
                 message.DeletedAt = now; message.DeletedBy = actor; message.PurgeAfter = purgeAfter;
             }
@@ -289,9 +295,7 @@ public sealed partial class AdminApplicationService
             ?? throw new KeyNotFoundException("Domain not found.");
 
         var suffix = "@" + domain.Name;
-        var auditResources = await GetDomainAuditResourcesAsync(db, id, cancellationToken);
-        var lastAuditAt = await db.AuditRecords.AsNoTracking()
-            .Where(x => auditResources.Contains(x.Resource))
+        var lastAuditAt = await QueryDomainAuditRecords(db, id, includeMailboxSettings: false)
             .OrderByDescending(x => x.CreatedAt)
             .Select(x => (DateTimeOffset?)x.CreatedAt)
             .FirstOrDefaultAsync(cancellationToken);
@@ -473,10 +477,7 @@ public sealed partial class AdminApplicationService
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         if (!await db.Domains.AnyAsync(x => x.Id == domainId, cancellationToken))
             throw new KeyNotFoundException("Domain not found.");
-        var resources = await GetDomainAuditResourcesAsync(db, domainId, cancellationToken);
-        resources.Add("settings:mailboxes");
-        return await db.AuditRecords.AsNoTracking()
-            .Where(x => resources.Contains(x.Resource))
+        return await QueryDomainAuditRecords(db, domainId, includeMailboxSettings: true)
             .OrderByDescending(x => x.CreatedAt)
             .Take(100)
             .Select(x => new DomainAuditView(
@@ -508,28 +509,27 @@ public sealed partial class AdminApplicationService
         return query.Where(x => ids.Contains(x.Id));
     }
 
-    private static async Task<HashSet<string>> GetDomainAuditResourcesAsync(
+    private static IQueryable<AuditRecord> QueryDomainAuditRecords(
         MailDbContext db,
         Guid domainId,
-        CancellationToken cancellationToken)
+        bool includeMailboxSettings)
     {
-        var resources = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { $"domain:{domainId}" };
-        var accountResources = await db.Accounts.AsNoTracking()
+        var domainResource = $"domain:{domainId}";
+        var accountResources = db.Accounts
             .Where(x => x.DomainId == domainId)
-            .Select(x => "account:" + x.Id)
-            .ToListAsync(cancellationToken);
-        var aliasResources = await db.Aliases.AsNoTracking()
+            .Select(x => "account:" + x.Id.ToString().ToLower());
+        var aliasResources = db.Aliases
             .Where(x => x.DomainId == domainId)
-            .Select(x => "alias:" + x.Id)
-            .ToListAsync(cancellationToken);
-        resources.UnionWith(accountResources);
-        resources.UnionWith(aliasResources);
-        var ruleResources = await db.MailRules.AsNoTracking()
+            .Select(x => "alias:" + x.Id.ToString().ToLower());
+        var ruleResources = db.MailRules
             .Where(x => x.DomainId == domainId)
-            .Select(x => "mail-rule:" + x.Id)
-            .ToListAsync(cancellationToken);
-        resources.UnionWith(ruleResources);
-        return resources;
+            .Select(x => "mail-rule:" + x.Id.ToString().ToLower());
+        var resources = accountResources.Concat(aliasResources).Concat(ruleResources);
+
+        return db.AuditRecords.AsNoTracking().Where(x =>
+            x.Resource == domainResource
+            || (includeMailboxSettings && x.Resource == "settings:mailboxes")
+            || resources.Contains(x.Resource));
     }
 
     private static string NormalizeDomain(string name)

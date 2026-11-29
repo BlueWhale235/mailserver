@@ -91,7 +91,11 @@ public static class AdminWebHosting
         {
             await antiforgery.ValidateRequestAsync(context);
             var admin = await administration.AuthenticateAsync(request.UserName, request.Password, context.RequestAborted);
-            if (admin is null) return AdminApiProblems.InvalidCredentials(context);
+            if (admin is null)
+            {
+                app.Logger.LogWarning("Admin login failed from {Remote}.", context.Connection.RemoteIpAddress);
+                return AdminApiProblems.InvalidCredentials(context);
+            }
 
             var startedAt = DateTimeOffset.UtcNow;
             var claims = new[]
@@ -147,9 +151,42 @@ public static class AdminWebHosting
         }).RequireAuthorization("admin");
 
         MapAdminSpaFallback(app);
-        app.MapGet("/", () => Results.Redirect("/admin"));
+        app.MapGet("/", (HttpContext http) => Results.Redirect($"{http.Request.PathBase}/admin"));
         app.Lifetime.ApplicationStopped.Register(() => adminCertificate?.Dispose());
         return app;
+    }
+
+    internal static void UseAdminPathBase(this WebApplication app)
+    {
+        var value = app.Configuration["AdminServer:PathBase"] ?? "";
+        if (!AdminServerOptions.IsValidPathBase(value))
+            throw new InvalidOperationException("Invalid AdminServer:PathBase.");
+        if (value.Length == 0) return;
+        var prefix = new PathString(value);
+        app.Use(async (context, next) =>
+        {
+            var request = context.Request;
+            if (request.Path == "/.well-known/mta-sts.txt")
+            {
+                await next(context);
+                return;
+            }
+            if (!request.Path.StartsWithSegments(prefix, StringComparison.Ordinal, out var remaining))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+            var originalPath = request.Path;
+            var originalBase = request.PathBase;
+            request.PathBase = originalBase.Add(prefix);
+            request.Path = remaining.HasValue ? remaining : "/";
+            try { await next(context); }
+            finally
+            {
+                request.Path = originalPath;
+                request.PathBase = originalBase;
+            }
+        });
     }
 
     internal static void MapAdminSpaFallback(WebApplication app)
@@ -160,11 +197,13 @@ public static class AdminWebHosting
 
         // Do not use the :nonfile constraint here: domain routes can legitimately
         // end with values such as example.com and still belong to the Vue router.
-        app.MapGet("/admin/{**path}", (IWebHostEnvironment environment) =>
+        app.MapGet("/admin/{**path}", async (HttpContext http, IWebHostEnvironment environment) =>
         {
             var indexPath = Path.Combine(environment.WebRootPath, "admin", "index.html");
             return File.Exists(indexPath)
-                ? Results.File(indexPath, "text/html; charset=utf-8")
+                ? Results.Content((await File.ReadAllTextAsync(indexPath, http.RequestAborted))
+                    .Replace("<base href=\"/admin/\"", $"<base href=\"{System.Text.Encodings.Web.HtmlEncoder.Default.Encode(http.Request.PathBase.ToUriComponent())}/admin/\"", StringComparison.Ordinal),
+                    "text/html; charset=utf-8")
                 : Results.Problem("The Vue administration bundle is not available.", statusCode: 503);
         }).AllowAnonymous();
     }

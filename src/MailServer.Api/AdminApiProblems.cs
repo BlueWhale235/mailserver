@@ -46,6 +46,14 @@ public static class AdminApiProblems
             type: "urn:mailserver:problem:unauthorized",
             extensions: Trace(http));
 
+    public static IResult InvalidApiKey(HttpContext http) =>
+        Results.Problem(
+            statusCode: StatusCodes.Status401Unauthorized,
+            title: "API Key 验证失败",
+            detail: "请核对 X-Api-Key 请求头中是否填写了完整的密钥，以及密钥是否已过期、撤销或轮换。",
+            type: "urn:mailserver:problem:invalid-api-key",
+            extensions: Trace(http));
+
     public static IResult Forbidden(HttpContext http) =>
         Results.Problem(
             statusCode: StatusCodes.Status403Forbidden,

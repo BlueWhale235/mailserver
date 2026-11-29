@@ -50,6 +50,8 @@ public sealed record AuditDetailView(
     string RawJson);
 
 public sealed record AuditExportRequest(Guid[] Ids);
+public sealed record SecurityEventView(Guid Id, string Content, string Action, string Source, AuditStatus Status, DateTimeOffset CreatedAt);
+public sealed record SecurityTrendPoint(DateTimeOffset Time, int LoginFailures, int MailQuarantined);
 
 public sealed class AuditLogService(
     IDbContextFactory<MailDbContext> dbFactory)
@@ -64,6 +66,23 @@ public sealed class AuditLogService(
         "password", "passwd", "pwd", "secret", "token", "apiKey", "api_key", "privateKey",
         "private_key", "credential", "authorization", "auth", "jwt", "cookie"
     ];
+
+    public async Task RecordMailboxLoginFailureAsync(ProtectedLoginProtocol protocol, string? userName,
+        string remote, CancellationToken cancellationToken)
+    {
+        var account = userName?.Trim().ToLowerInvariant();
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        db.AuditRecords.Add(new AuditRecord
+        {
+            Actor = "anonymous",
+            Action = protocol == ProtectedLoginProtocol.Imap ? "imap.auth.failed" : "smtp.auth.failed",
+            Category = AuditCategory.Security,
+            Status = AuditStatus.Failed,
+            Resource = account is { Length: > 0 and <= 320 } && !account.Any(char.IsControl) ? $"account:{account}" : "account:unknown",
+            RemoteAddress = AuditStampInterceptor.Normalize(IpFirewallRules.TryParseRemoteAddress(remote)) ?? remote
+        });
+        await db.SaveChangesAsync(cancellationToken);
+    }
 
     public async Task<PagedResult<AuditListItemView>> SearchAsync(
         AuditSearchRequest request,
@@ -97,17 +116,84 @@ public sealed class AuditLogService(
         return ToDetail(record);
     }
 
+    public async Task<PagedResult<SecurityEventView>> SearchSecurityEventsAsync(
+        string? search, string? kind, AuditStatus? status, DateTimeOffset? from, int page, int pageSize,
+        CancellationToken ct)
+    {
+        pageSize = Math.Clamp(pageSize, 1, 100);
+        page = Math.Clamp(page, 1, int.MaxValue / pageSize);
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var query = SecurityEvents(db);
+        if (from is { } start) query = query.Where(x => x.CreatedAt >= start);
+        query = status switch
+        {
+            AuditStatus.Failed => query.Where(x => x.Status == status || (x.Status == null && x.Action.EndsWith(".auth.failed"))),
+            AuditStatus.Warning => query.Where(x => x.Status == status || (x.Status == null && x.Action.Contains("quarantine"))),
+            AuditStatus.Succeeded => query.Where(x => x.Status == status || (x.Status == null
+                && !x.Action.EndsWith(".auth.failed") && !x.Action.Contains("quarantine"))),
+            AuditStatus.Running => query.Where(x => x.Status == status),
+            _ => query,
+        };
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var source = search.Trim();
+            query = query.Where(x => x.Actor.Contains(source) || (x.RemoteAddress != null && x.RemoteAddress.Contains(source)) || x.Resource.Contains(source));
+        }
+        query = kind switch
+        {
+            "login" => query.Where(x => x.Action.EndsWith(".auth.failed")),
+            "quarantine" => query.Where(x => x.Action == "plugin.runtime.quarantine" || x.Action.StartsWith("quarantine.")),
+            "firewall" => query.Where(x => x.Action.StartsWith("firewall.")),
+            "rejection" => query.Where(x => x.Action == "smtp.sender.rejected" || x.Action == "plugin.runtime.reject"),
+            _ => query,
+        };
+        var total = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        return new PagedResult<SecurityEventView>(rows.Select(x => new SecurityEventView(
+            x.Id, Content(x, InferCategory(x)), x.Action, x.RemoteAddress ?? DisplayActor(x), InferStatus(x), x.CreatedAt)).ToArray(), page, pageSize, total);
+    }
+
+    public async Task<IReadOnlyList<SecurityTrendPoint>> SecurityTrendAsync(int days, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var step = days == 7 ? TimeSpan.FromDays(1) : TimeSpan.FromHours(1);
+        var count = days == 7 ? 7 : 24;
+        var end = new DateTimeOffset(now.Ticks - now.Ticks % step.Ticks, TimeSpan.Zero);
+        var first = end - step * (count - 1);
+        var points = Enumerable.Range(0, count).Select(index => new SecurityTrendPoint(first + step * index, 0, 0)).ToArray();
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var events = SecurityEvents(db).Where(x => x.CreatedAt >= first && x.CreatedAt <= now
+            && (x.Action.EndsWith(".auth.failed") || x.Action == "plugin.runtime.quarantine"))
+            .Select(x => new { x.CreatedAt, x.Action });
+        await foreach (var item in events.AsAsyncEnumerable().WithCancellation(ct))
+        {
+            var index = (int)((item.CreatedAt - first).Ticks / step.Ticks);
+            var point = points[index];
+            points[index] = item.Action == "plugin.runtime.quarantine"
+                ? point with { MailQuarantined = point.MailQuarantined + 1 }
+                : point with { LoginFailures = point.LoginFailures + 1 };
+        }
+        return points;
+    }
+
+    private static IQueryable<AuditRecord> SecurityEvents(MailDbContext db) =>
+        db.AuditRecords.AsNoTracking().Where(x =>
+            x.Action.EndsWith(".auth.failed") || x.Action.StartsWith("firewall.")
+            || x.Action.StartsWith("quarantine.") || x.Action == "plugin.runtime.quarantine"
+            || x.Action == "smtp.sender.rejected" || x.Action == "smtp.inbound.authentication"
+            || x.Action == "plugin.runtime.reject");
+
     public async Task<byte[]> ExportAsync(IReadOnlyCollection<Guid> ids, CancellationToken cancellationToken)
     {
         if (ids.Count == 0) return JsonSerializer.SerializeToUtf8Bytes(Array.Empty<AuditDetailView>(), JsonOptions);
-        if (ids.Count > 1000) throw new InvalidOperationException("A single export can include at most 1000 audit records.");
+        if (ids.Count > 1000) throw new ArgumentOutOfRangeException(nameof(ids), "A single export can include at most 1000 audit records.");
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var idSet = ids.ToHashSet();
-        var records = await db.AuditRecords.AsNoTracking()
-            .Where(x => idSet.Contains(x.Id))
+        var idSet = ids.Distinct().ToArray();
+        var records = await db.AuditRecords.AsNoTracking().WhereIdIn(db, idSet)
             .OrderByDescending(x => x.CreatedAt)
             .ToListAsync(cancellationToken);
-        if (records.Count != idSet.Count)
+        if (records.Count != idSet.Length)
             throw new KeyNotFoundException("One or more audit records no longer exist.");
         return JsonSerializer.SerializeToUtf8Bytes(records.Select(ToDetail).ToArray(), JsonOptions);
     }
@@ -343,6 +429,9 @@ public sealed class AuditLogService(
             ["plugin.runtime.reject"] = "插件拒绝处理",
             ["plugin.runtime.defer"] = "插件延迟处理",
             ["plugin.runtime.quarantine"] = "插件隔离邮件",
+            ["imap.auth.failed"] = "IMAP 登录失败",
+            ["smtp.auth.failed"] = "SMTP 登录失败",
+            ["smtp.sender.rejected"] = "SMTP 发件人被拒绝",
             ["plugin.runtime.cancel"] = "插件取消处理",
             ["plugin.runtime.error"] = "插件运行异常",
             ["firewall.create"] = "创建防火墙规则",
@@ -357,7 +446,7 @@ public sealed class AuditLogService(
             ["mailbox-folder.delete"] = "删除邮箱文件夹"
         };
 
-    private static string Label(string action)
+    internal static string Label(string action)
     {
         if (ChineseActionLabels.TryGetValue(action, out var label)) return label;
         return action switch

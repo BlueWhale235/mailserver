@@ -17,6 +17,7 @@ using System.Text.Json.Serialization;
 using System.Net.Http.Json;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using MySql.Data.MySqlClient;
 
 return await MailServerCli.RunAsync(args);
 
@@ -84,8 +85,7 @@ internal static class MailServerCli
             ?? Prompt(interactive, "Database provider (Sqlite/MySql)", "Sqlite");
         if (!Enum.TryParse<DatabaseProvider>(providerText, true, out var provider))
             return Fail("Database provider must be Sqlite or MySql.");
-        var connection = args.Get("connection")
-            ?? Prompt(interactive, "Database connection string", DefaultConnection(provider));
+        var connection = args.Get("connection") ?? PromptConnection(provider, interactive);
         var bind = args.Get("bind") ?? Prompt(interactive, "Admin bind address", "127.0.0.1");
         var httpPort = ParsePort(args.Get("http-port") ?? Prompt(interactive, "Admin HTTP port (0 disables)", "8080"), allowZero: true);
         var httpsPort = ParsePort(args.Get("https-port") ?? Prompt(interactive, "Admin HTTPS port (0 disables)", "0"), allowZero: true);
@@ -181,8 +181,10 @@ internal static class MailServerCli
 
     private static Task<int> ConfigAsync(CliArguments args)
     {
+        if (args.Positionals.ElementAtOrDefault(1) == "admin-path")
+            return SetAdminPathAsync(args);
         if (args.Positionals.ElementAtOrDefault(1)?.ToLowerInvariant() != "validate")
-            return Task.FromResult(Fail("Usage: mailserver config validate"));
+            return Task.FromResult(Fail("Usage: mailserver config validate | admin-path <prefix|clear>"));
         var configuration = LoadConfiguration(GetExistingConfigPath(args));
         var errors = ValidateConfiguration(configuration).ToArray();
         if (errors.Length == 0)
@@ -192,6 +194,34 @@ internal static class MailServerCli
         }
         foreach (var error in errors) Console.Error.WriteLine(error);
         return Task.FromResult(1);
+    }
+
+    private static async Task<int> SetAdminPathAsync(CliArguments args)
+    {
+        if (args.Positionals.Count != 3)
+            return Fail("Usage: mailserver config admin-path <prefix|clear> [--config path]");
+        var prefix = args.Positionals[2] == "clear" ? "" : args.Positionals[2];
+        if (!AdminServerOptions.IsValidPathBase(prefix))
+            return Fail("Use / followed by letters, digits, underscores or hyphens in each path segment.");
+
+        var path = GetExistingConfigPath(args);
+        var root = JsonNode.Parse(await File.ReadAllTextAsync(path),
+            new JsonNodeOptions { PropertyNameCaseInsensitive = true },
+            new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!.AsObject();
+        var admin = root["AdminServer"] ??= new JsonObject();
+        admin["PathBase"] = prefix;
+        var temp = Path.Combine(Path.GetDirectoryName(path)!, $".mailserver-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (File.Create(temp)) { }
+            ProtectConfigurationFile(temp);
+            await File.WriteAllTextAsync(temp, root.ToJsonString(JsonOptions));
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(path));
+            File.Replace(temp, path, null);
+        }
+        finally { File.Delete(temp); }
+        Console.WriteLine("Configuration saved. Restart the API or run-all service to apply.");
+        return 0;
     }
 
     private static async Task<int> DatabaseAsync(CliArguments args)
@@ -446,7 +476,7 @@ internal static class MailServerCli
         {
             logging.AddMailServerLogging(configuration);
         });
-        services.AddMailServerInfrastructure(configuration);
+        services.AddMailServerInfrastructure(configuration, "cli");
         return services.BuildServiceProvider();
     }
 
@@ -478,6 +508,8 @@ internal static class MailServerCli
             yield return "ConnectionStrings:MailDatabase is required.";
         var admin = configuration.GetSection(AdminServerOptions.SectionName).Get<AdminServerOptions>()
             ?? new AdminServerOptions();
+        if (!AdminServerOptions.IsValidPathBase(admin.PathBase))
+            yield return "AdminServer:PathBase must be empty or contain slash-prefixed URL-safe segments.";
         if (!admin.Http.Enabled && !admin.Https.Enabled)
             yield return "At least one AdminServer endpoint must be enabled.";
         if (!IPAddress.TryParse(admin.BindAddress, out _))
@@ -632,6 +664,7 @@ internal static class MailServerCli
             ["AdminServer"] = new
             {
                 BindAddress = bind,
+                PathBase = "",
                 Http = new { Enabled = httpPort > 0, Port = httpPort == 0 ? 8080 : httpPort },
                 Https = new { Enabled = httpsPort > 0, Port = httpsPort == 0 ? 8443 : httpsPort, RedirectHttp = true }
             },
@@ -661,13 +694,20 @@ internal static class MailServerCli
                     new { Address = "0.0.0.0", Port = 993, Security = ConnectionSecurity.ImplicitTls }
                 }
             },
+            ["Maintenance"] = new { TaskHistoryRetentionDays = 7 },
             ["Delivery"] = new { BatchSize = 20, LeaseSeconds = 120, MaximumAttempts = 12, PollIntervalSeconds = 5 },
             ["Worker"] = new { HostName = "mail.localhost" },
             ["Logging"] = new
             {
                 LogLevel = new Dictionary<string, string>
                 {
-                    ["Default"] = "Information",
+                    ["Default"] = "Warning",
+                    ["MailServer.Api"] = "Warning",
+                    ["MailServer.Smtp"] = "Warning",
+                    ["MailServer.Imap"] = "Warning",
+                    ["MailServer.Worker"] = "Warning",
+                    ["MailServer.Infrastructure"] = "Warning",
+                    ["Microsoft.Hosting.Lifetime"] = "Warning",
                     ["Microsoft.AspNetCore"] = "Warning",
                     ["Microsoft.EntityFrameworkCore"] = "Warning",
                     ["Microsoft.EntityFrameworkCore.Database.Command"] = "Warning"
@@ -701,6 +741,43 @@ internal static class MailServerCli
         Console.Write($"{label} [{defaultValue}]: ");
         var value = Console.ReadLine();
         return string.IsNullOrWhiteSpace(value) ? defaultValue : value.Trim();
+    }
+
+    private static string PromptConnection(DatabaseProvider provider, bool interactive)
+    {
+        var defaults = DefaultConnection(provider);
+        if (!interactive) return defaults;
+        if (provider != DatabaseProvider.MySql) return Prompt(true, "Database connection string", defaults);
+
+        var connection = new MySqlConnectionStringBuilder(defaults);
+        connection.Server = Prompt(true, "MySQL 主机", connection.Server);
+        while (true)
+        {
+            var value = Prompt(true, "MySQL 端口", connection.Port.ToString());
+            if (int.TryParse(value, out var port) && IsPort(port))
+            {
+                connection.Port = (uint)port;
+                break;
+            }
+            Console.WriteLine("请输入 1 到 65535 之间的端口号。");
+        }
+        connection.Database = Prompt(true, "MySQL 数据库名", connection.Database);
+        connection.UserID = Prompt(true, "MySQL 用户名", connection.UserID);
+        Console.Write("MySQL 密码（输入不回显，空密码直接回车）：");
+        var password = new StringBuilder();
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key == ConsoleKey.Enter) break;
+            if (key.Key == ConsoleKey.Backspace)
+            {
+                if (password.Length > 0) password.Length--;
+            }
+            else if (!char.IsControl(key.KeyChar)) password.Append(key.KeyChar);
+        }
+        Console.WriteLine();
+        connection.Password = password.ToString();
+        return connection.ConnectionString;
     }
 
     private static string DefaultConnection(DatabaseProvider provider) => provider switch
@@ -764,9 +841,10 @@ internal static class MailServerCli
             MailServer portable CLI
 
               mailserver --version
-              mailserver init [--provider Sqlite|MySql] [--config path]
+              mailserver init [--provider Sqlite|MySql] [--connection <string>] [--config path] [--non-interactive]
               mailserver doctor [--config path] [--domain example.com] [--selector dkim-selector]
               mailserver config validate
+              mailserver config admin-path <prefix|clear> [--config path]
               mailserver db status|update
               mailserver admin create|password <name> --password <value>
               mailserver domain add <domain>

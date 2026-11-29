@@ -71,7 +71,7 @@ public static partial class StaticWebAssetExtraction
             .Distinct(StringComparer.Ordinal)
             .Where(path => !File.Exists(Path.Combine(
                 webRoot,
-                path.TrimStart('/').Replace('/', Path.DirectorySeparatorChar))))
+                "admin", path[2..].Replace('/', Path.DirectorySeparatorChar))))
             .ToArray();
 
         if (missingAssets.Length > 0)
@@ -81,6 +81,6 @@ public static partial class StaticWebAssetExtraction
         }
     }
 
-    [GeneratedRegex("(?:src|href)=[\"'](?<path>/admin/[^\"'#]+)[\"']", RegexOptions.IgnoreCase)]
+    [GeneratedRegex("(?:src|href)=[\"'](?<path>\\./assets/[^\"'#]+)[\"']", RegexOptions.IgnoreCase)]
     private static partial Regex AdminAssetReferenceRegex();
 }
