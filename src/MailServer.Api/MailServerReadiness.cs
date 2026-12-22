@@ -27,7 +27,7 @@ public static class MailServerReadiness
         {
             if (storageBackend is null)
             {
-                if (!string.Equals(configuration["Storage:Provider"], "S3", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(configuration["Storage:Provider"] ?? "File", "File", StringComparison.OrdinalIgnoreCase))
                     storageBackend = new FileMessageContentStore(Microsoft.Extensions.Options.Options.Create(
                         configuration.GetSection("Storage").Get<StorageOptions>() ?? new()), dbFactory);
             }

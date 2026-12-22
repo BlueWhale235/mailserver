@@ -12,14 +12,13 @@ internal sealed class ContentMutationLease : IAsyncDisposable
     private readonly string _name;
     private ContentMutationLease(MailDbContext db, string name) { _db = db; _name = name; }
 
-    public static async Task<ContentMutationLease?> AcquireAsync(IDbContextFactory<MailDbContext> factory, string key, CancellationToken token, bool allowLocal = false)
+    public static async Task<ContentMutationLease?> AcquireAsync(IDbContextFactory<MailDbContext> factory, string key, CancellationToken token)
     {
         var db = await factory.CreateDbContextAsync(token);
         try
         {
             if (db.Database.ProviderName?.Contains("MySQL", StringComparison.OrdinalIgnoreCase) != true)
             {
-                if (!allowLocal) throw new InvalidOperationException("S3 storage requires MySQL for cross-node content coordination.");
                 await db.DisposeAsync();
                 return null;
             }

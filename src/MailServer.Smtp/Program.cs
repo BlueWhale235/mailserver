@@ -10,6 +10,7 @@ builder.Services.AddMailServerPlugins(builder.Configuration, "smtp");
 builder.Services.Configure<SmtpServerOptions>(builder.Configuration.GetSection(SmtpServerOptions.SectionName));
 builder.Services.Configure<SmtpAbuseOptions>(builder.Configuration.GetSection(SmtpAbuseOptions.SectionName));
 builder.Services.AddHostedService<SmtpServerService>();
+builder.Services.AddHostedService<MailServer.Infrastructure.AcceptedEventDispatcher>();
 
 var host = builder.Build();
 await host.Services.VerifyMailDatabaseAsync();

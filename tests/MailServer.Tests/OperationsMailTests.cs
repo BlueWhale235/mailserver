@@ -89,6 +89,18 @@ public sealed class OperationsMailTests
                 null, null, null, true), CancellationToken.None)).Items);
             Assert.Single((await mail.SearchAsync(new(null, null, "forward@remote.test", null,
                 null, null, DeliveryStatus.Delivered, false), CancellationToken.None)).Items);
+            var filters = new OperationsMailQuery("Message-ID: <complaint@example.test>", null, null,
+                null, null, null, null, null);
+            var deliverySearch = await mail.SearchDeliveriesAsync(filters, null, null, null, CancellationToken.None);
+            Assert.Equal(2, deliverySearch.TotalCount);
+            var sent = Assert.Single(deliverySearch.Items, row => row.JobId.HasValue);
+            Assert.Equal(ids[0], sent.MessageId);
+            Assert.Equal("forward@remote.test", sent.Recipient);
+            Assert.Equal(ids[1], Assert.Single(deliverySearch.Items, row => !row.JobId.HasValue).MessageId);
+            var filteredDelivery = await mail.SearchDeliveriesAsync(
+                filters with { MessageId = null, Recipient = "forward@remote.test", DeliveryStatus = DeliveryStatus.Delivered },
+                ids[0], sent.JobId, null, CancellationToken.None);
+            Assert.Equal(sent, Assert.Single(filteredDelivery.Items));
             var detail = await mail.GetAsync(ids[0], CancellationToken.None);
             Assert.Contains("alice@example.test", detail!.OriginalRecipients);
             Assert.Equal(61, detail.OriginalRecipientCount);
@@ -159,6 +171,24 @@ public sealed class OperationsMailTests
                 Response = "Try again later. token=hidden-value"
             });
             await check.SaveChangesAsync();
+
+            var differentRecipientStatus = await mail.SearchDeliveriesAsync(
+                filters with { Recipient = "forward@remote.test", DeliveryStatus = DeliveryStatus.Failed },
+                null, null, null, CancellationToken.None);
+            Assert.Empty(differentRecipientStatus.Items);
+            var originalOnly = filters with { Recipient = "recipient-059@example.test" };
+            var originalRow = Assert.Single((await mail.SearchDeliveriesAsync(originalOnly, null, null, null, default)).Items);
+            Assert.Null(originalRow.JobId);
+            Assert.Equal(originalOnly.Recipient, originalRow.Recipient);
+            Assert.Empty((await mail.SearchDeliveriesAsync(originalOnly with { DeliveryStatus = DeliveryStatus.Delivered },
+                null, null, null, default)).Items);
+            var matchedLocal = await mail.SearchDeliveriesAsync(
+                filters with { Recipient = "other@example.test" }, null, null, null, CancellationToken.None);
+            Assert.Equal("other@example.test", Assert.Single(matchedLocal.Items).Recipient);
+            var headers = await mail.GetHeadersAsync(ids[0], "operator", CancellationToken.None);
+            Assert.Contains("Subject: report 0", headers);
+            Assert.DoesNotContain("body 0", headers);
+            Assert.Single(await check.AuditRecords.Where(x => x.Action == "operations.mail.headers").ToListAsync());
 
             var recipients = await mail.GetRecipientTrackingAsync(ids[0], 1, 3, CancellationToken.None);
             Assert.Equal(64, recipients!.TotalCount);

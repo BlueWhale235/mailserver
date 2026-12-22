@@ -56,7 +56,15 @@ export const useAuthStore = defineStore('auth', () => {
       return domainCandidates.some(value => includes(snapshot.allDomainPermissions, value)
         || Object.entries(snapshot.domainPermissions).some(([key, ids]) => key.toLowerCase() === value && includes(ids, domainId.toLowerCase())))
     }
+    if (code === 'queue.read' || code === 'queue.manage') {
+      if (canAnyDomain(code)) return true
+    }
     return candidates.some(value => includes(snapshot.systemPermissions, value))
+  }
+
+  function canAllDomains(code: string): boolean {
+    return permissions.value.fullAccess || permissionCandidates(code).some(value =>
+      permissions.value.allDomainPermissions.some(grant => grant.toLowerCase() === value))
   }
 
   function canAnyDomain(code: string): boolean {
@@ -94,7 +102,7 @@ export const useAuthStore = defineStore('auth', () => {
     clearSession()
   }
 
-  return { session, permissions, initialized, permissionsLoaded, initialize, can, canAnyDomain, login, logout, clearSession }
+  return { session, permissions, initialized, permissionsLoaded, initialize, can, canAnyDomain, canAllDomains, login, logout, clearSession }
 })
 
 function permissionCandidates(code: string) {

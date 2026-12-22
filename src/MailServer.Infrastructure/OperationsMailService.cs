@@ -18,6 +18,9 @@ public sealed record OperationsMailRow(long Id, string? InternetMessageId, strin
     string? SourceIp, int MailboxCopies, int RecycledCopies, int DeliveryJobs, int QuarantinedCopies);
 
 public sealed record OperationsMailPage(IReadOnlyList<OperationsMailRow> Items, int TotalCount, int Page, int PageSize);
+public sealed record OperationsDeliverySearchRow(long MessageId, string? InternetMessageId, long? JobId,
+    string Sender, string? Recipient, DeliveryStatus? Status, int Attempts, string? LastError,
+    DateTimeOffset? NextAttemptAt, DateTimeOffset UpdatedAt);
 public sealed record OperationsMailboxCopy(long Id, long MailboxId, string MailboxName, string AccountAddress,
     long Uid, DateTimeOffset? DeletedAt);
 public sealed record OperationsMailDetail(OperationsMailRow Message, IReadOnlyList<string> OriginalRecipients,
@@ -49,6 +52,68 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
         var page = Math.Clamp(query.Page, 1, 100_000);
         var pageSize = Math.Clamp(query.PageSize, 1, 100);
         await using var db = await factory.CreateDbContextAsync(token);
+        var source = FilterMessages(db, query);
+        var total = await source.CountAsync(token);
+        var rows = await source.OrderByDescending(x => x.ReceivedAt).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new OperationsMailRow(x.Id, x.InternetMessageId, x.EnvelopeFrom,
+                x.ReceivedAt, x.Size, x.SourceType, x.AuthenticatedAccountName, x.SourceIp,
+                db.MailboxMessages.IgnoreQueryFilters().Count(m => m.MessageId == x.Id && m.DeletedAt == null),
+                db.MailboxMessages.IgnoreQueryFilters().Count(m => m.MessageId == x.Id && m.DeletedAt != null),
+                db.DeliveryJobs.Count(j => j.MessageId == x.Id),
+                db.QuarantineRecords.IgnoreQueryFilters().Count(q => q.MessageId == x.Id)))
+            .ToArrayAsync(token);
+        return new(rows, total, page, pageSize);
+    }
+
+    public async Task<OperationsRelatedPage<OperationsDeliverySearchRow>> SearchDeliveriesAsync(
+        OperationsMailQuery query, long? id, long? jobId, string? error, CancellationToken token)
+    {
+        var page = Math.Clamp(query.Page, 1, 100_000);
+        var pageSize = Math.Clamp(query.PageSize, 1, 100);
+        await using var db = await factory.CreateDbContextAsync(token);
+        var messages = FilterMessages(db, query with { Sender = null, DeliveryStatus = null },
+            exactLookup: id.HasValue || jobId.HasValue);
+        var recipient = query.Recipient?.Trim();
+        if (id is { } internalId) messages = messages.Where(x => x.Id == internalId);
+        var deliveryJobs = db.DeliveryJobs.AsNoTracking();
+        if (!string.IsNullOrWhiteSpace(recipient)) deliveryJobs = deliveryJobs.Where(j => j.Recipient == recipient);
+        var source = from message in messages
+                     join job in deliveryJobs on message.Id equals job.MessageId into jobs
+                     from job in jobs.DefaultIfEmpty()
+                     select new { Message = message, Job = job };
+        if (jobId is { } deliveryId) source = source.Where(x => x.Job != null && x.Job.Id == deliveryId);
+        if (query.DeliveryStatus is { } status) source = source.Where(x => x.Job != null && x.Job.Status == status);
+        if (!string.IsNullOrWhiteSpace(query.Sender))
+        {
+            var sender = query.Sender.Trim();
+            source = source.Where(x => x.Message.EnvelopeFrom == sender || (x.Job != null && x.Job.Sender == sender));
+        }
+        if (!string.IsNullOrWhiteSpace(error))
+        {
+            var term = error.Trim();
+            source = source.Where(x => x.Job != null && x.Job.LastError != null && x.Job.LastError.Contains(term));
+        }
+        var total = await source.CountAsync(token);
+        var rows = await source.OrderByDescending(x => x.Job != null ? x.Job.UpdatedAt : x.Message.ReceivedAt)
+            .ThenByDescending(x => x.Message.Id).ThenByDescending(x => x.Job == null ? (long?)null : x.Job.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new OperationsDeliverySearchRow(x.Message.Id, x.Message.InternetMessageId,
+                x.Job == null ? null : x.Job.Id, x.Job == null ? x.Message.EnvelopeFrom : x.Job.Sender,
+                x.Job != null ? x.Job.Recipient : !string.IsNullOrEmpty(recipient) ? recipient
+                    : db.MessageRecipients.Where(r => r.MessageId == x.Message.Id)
+                        .OrderBy(r => r.Address).Select(r => r.Address).FirstOrDefault(),
+                x.Job == null ? null : x.Job.Status,
+                x.Job == null ? 0 : x.Job.Attempts, x.Job == null ? null : x.Job.LastError,
+                x.Job == null ? null : x.Job.NextAttemptAt, x.Job == null ? x.Message.ReceivedAt : x.Job.UpdatedAt))
+            .ToArrayAsync(token);
+        return new(rows.Select(row => row with { LastError = DeliverySessionSummary.SanitizeResponse(row.LastError) })
+            .ToArray(), total, page, pageSize);
+    }
+
+    private static IQueryable<StoredMessage> FilterMessages(MailDbContext db, OperationsMailQuery query,
+        bool exactLookup = false)
+    {
         IQueryable<StoredMessage> source = db.Messages.AsNoTracking();
         var id = MessageIdLookup.Normalize(query.MessageId);
         if (id is not null)
@@ -57,7 +122,7 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
             source = source.Where(x => (x.InternetMessageIdHash == hash || x.InternetMessageIdHash == null)
                 && (x.InternetMessageId == id || x.InternetMessageId == "<" + id + ">"));
         }
-        else
+        else if (!exactLookup)
         {
             var since = query.From ?? DateTimeOffset.UtcNow.AddDays(-7);
             source = source.Where(x => x.ReceivedAt >= since);
@@ -83,17 +148,7 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
             source = source.Where(x => db.MailboxMessages.IgnoreQueryFilters().Any(m => m.MessageId == x.Id && m.DeletedAt != null));
         else if (query.Recycled is false)
             source = source.Where(x => db.MailboxMessages.IgnoreQueryFilters().Any(m => m.MessageId == x.Id && m.DeletedAt == null));
-        var total = await source.CountAsync(token);
-        var rows = await source.OrderByDescending(x => x.ReceivedAt).ThenByDescending(x => x.Id)
-            .Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new OperationsMailRow(x.Id, x.InternetMessageId, x.EnvelopeFrom,
-                x.ReceivedAt, x.Size, x.SourceType, x.AuthenticatedAccountName, x.SourceIp,
-                db.MailboxMessages.IgnoreQueryFilters().Count(m => m.MessageId == x.Id && m.DeletedAt == null),
-                db.MailboxMessages.IgnoreQueryFilters().Count(m => m.MessageId == x.Id && m.DeletedAt != null),
-                db.DeliveryJobs.Count(j => j.MessageId == x.Id),
-                db.QuarantineRecords.IgnoreQueryFilters().Count(q => q.MessageId == x.Id)))
-            .ToArrayAsync(token);
-        return new(rows, total, page, pageSize);
+        return source;
     }
 
     public async Task<OperationsMailDetail?> GetAsync(long id, CancellationToken token)
@@ -283,6 +338,12 @@ public sealed class OperationsMailService(IDbContextFactory<MailDbContext> facto
     {
         try { return JsonSerializer.Deserialize<string[]>(json) ?? []; }
         catch (JsonException) { return []; }
+    }
+
+    public async Task<string?> GetHeadersAsync(long id, string actor, CancellationToken token)
+    {
+        await using var stream = await OpenAuditedAsync(id, actor, "operations.mail.headers", token);
+        return stream is null ? null : await AdminApplicationService.ReadMessageHeadersAsync(stream, token);
     }
 
     public async Task<OperationsMailContent?> GetContentAsync(long id, string actor, string action, CancellationToken token)

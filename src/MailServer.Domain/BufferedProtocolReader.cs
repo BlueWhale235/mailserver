@@ -72,6 +72,23 @@ internal sealed class BufferedProtocolReader : IDisposable
         }
     }
 
+    // Consume only complete, ordinary DATA lines. Leave dot transparency, split lines
+    // and protocol errors to ReadLineAsync, which also owns the discard cursor.
+    public ReadOnlyMemory<byte> TakeBodyBlock(long remaining)
+    {
+        var start = _position;
+        while (_position < _end && _buffer![_position] != (byte)'.')
+        {
+            var available = _buffer.AsSpan(_position, _end - _position);
+            var cr = available.IndexOfAny((byte)'\r', (byte)'\n');
+            if (cr < 0 || cr + 1 >= available.Length || available[cr] != '\r'
+                || available[cr + 1] != '\n' || cr + 2 > remaining) break;
+            _position += cr + 2;
+            remaining -= cr + 2;
+        }
+        return _buffer.AsMemory(start, _position - start);
+    }
+
     public async Task CopyExactlyAsync(Stream destination, long length, TimeSpan timeout, CancellationToken cancellationToken)
     {
         while (length > 0)

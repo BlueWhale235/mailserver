@@ -66,6 +66,50 @@ public sealed class ProtocolAndPluginTests
     }
 
     [Fact]
+    public async Task SmtpBoundaryKeepsRemoteTraceAndSeparatesLocalClaimsFromVerifiedResults()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            const string remote = "Authentication-Results: forward.example; dkim=pass header.d=example.org\r\n";
+            const string localValue = " (upstream)\r\n\tMX.Example.; spf=pass smtp.mailfrom=example.org\r\n";
+            const string arc = "ARC-Authentication-Results: i=1; forward.example; spf=pass\r\n";
+            const string body = "\r\nAuthentication-Results: mx.example; none\r\n";
+            var input = remote + "Authentication-Results:" + localValue + arc + body + ".\r\n";
+            await using var connection = new SmtpConnection(new MemoryStream(Encoding.ASCII.GetBytes(input)),
+                TimeSpan.FromSeconds(1), 4096, directory.FullName, "mx.example");
+            await using var message = Assert.IsType<PreparedMessageContent>(await connection.ReadDataAsync(CancellationToken.None));
+            using var buffer = new MemoryStream();
+            await message.CopyToAsync(buffer);
+            var expected = Encoding.ASCII.GetBytes(remote + "X-Reported-Auth-Result:" + localValue + arc + body);
+            Assert.Equal(expected, buffer.ToArray());
+            Assert.Equal(expected.Length, message.Length);
+            Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(expected)), message.Descriptor.Key);
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task SmtpBoundaryHandlesAdjacentTraceFieldsAndHeaderOnlyMessages()
+    {
+        const string input = "authentication-results: inbound.example; none\r\n"
+            + "Authentication-Results: relay.example 9; none\r\n"
+            + "Authentication-Results: relay.example; none\r\n"
+            + "Authentication-Results: malformed\r\n.\r\n";
+        await using var connection = new SmtpConnection(new MemoryStream(Encoding.ASCII.GetBytes(input)),
+            TimeSpan.FromSeconds(1), 4096, authenticationServiceId: "inbound.example");
+        await using var message = await connection.ReadDataAsync(CancellationToken.None);
+        using var reader = new StreamReader(message);
+        Assert.Equal("X-Reported-Auth-Result: inbound.example; none\r\n"
+            + "X-Reported-Auth-Result: relay.example 9; none\r\n"
+            + "Authentication-Results: relay.example; none\r\n"
+            + "X-Reported-Auth-Result: malformed\r\n", await reader.ReadToEndAsync());
+    }
+
+    [Fact]
     public async Task SmtpDataReaderRejectsOversizedMessagesDuringIngestion()
     {
         await using var input = new MemoryStream(Encoding.ASCII.GetBytes("1234567890\r\n.\r\n"));
@@ -242,7 +286,7 @@ public sealed class ProtocolAndPluginTests
         await using var message = await connection.ReadDataAsync(CancellationToken.None);
         using var reader = new StreamReader(message, Encoding.ASCII);
 
-        Assert.EndsWith(". \r\n .\r\n\t.\r\n", await reader.ReadToEndAsync());
+        Assert.Equal("Subject: dots\r\n\r\n \r\n .\r\n\t.\r\n", await reader.ReadToEndAsync());
     }
 
     [Theory]
@@ -1035,8 +1079,8 @@ public sealed class ProtocolAndPluginTests
             {
                 var items = await db.MailboxMessages.Where(x => x.MailboxId == scenario.MailboxId)
                     .OrderBy(x => x.Uid).ToListAsync();
-                items[0].Flags = "\\SeenOther";
-                items[1].Flags = "\\sEeN \\Flagged";
+                items[0].Flags = "\\SeenOther assigned-later";
+                items[1].Flags = "\\sEeN \\Flagged \\Draft assigned";
                 items[2].Flags = "\\Deleted";
                 await db.SaveChangesAsync();
             }
@@ -1047,6 +1091,10 @@ public sealed class ProtocolAndPluginTests
             Assert.Equal([2], await mailbox.SearchAsync(scenario.MailboxId, "FLAGGED", true, CancellationToken.None));
             Assert.Equal([1, 2], await mailbox.SearchAsync(scenario.MailboxId, "UNDELETED", false, CancellationToken.None));
             Assert.Equal([3], await mailbox.SearchAsync(scenario.MailboxId, "DELETED", true, CancellationToken.None));
+            Assert.Equal([2], await mailbox.SearchAsync(scenario.MailboxId, "KEYWORD Assigned", true, CancellationToken.None));
+            Assert.Equal([1, 3], await mailbox.SearchAsync(scenario.MailboxId, "UNKEYWORD assigned", false, CancellationToken.None));
+            Assert.Equal([2], await mailbox.SearchAsync(scenario.MailboxId, "DRAFT", true, CancellationToken.None));
+            Assert.Equal([1, 3], await mailbox.SearchAsync(scenario.MailboxId, "UNDRAFT", false, CancellationToken.None));
         }
         finally
         {
@@ -1192,6 +1240,184 @@ public sealed class ProtocolAndPluginTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task ImapUidExpungeOnlyRemovesDeletedMessagesInsideRequestedSet()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-uid-expunge-{SnowflakeIds.NewId()}");
+        try
+        {
+            var scenario = await CreateImapInboxScenarioAsync(root);
+            for (var uid = 2; uid <= 4; uid++)
+                await AddInboxMessageAsync(scenario.Factory, scenario.Store, scenario.MailboxId, uid, $"Subject: {uid}\r\n\r\nbody\r\n");
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+            Task<bool> Send(string line) => scenario.Service.ExecuteLineAsync(connection, scenario.State, line,
+                "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+
+            await Send(@"a UID STORE 1:3 +FLAGS.SILENT (\Deleted)");
+            await Send("b UID EXPUNGE 1,,3");
+            await Send("c EXPUNGE 1");
+            await Send("d UID EXPUNGE 4:3,1");
+            await Send("e UID SEARCH ALL");
+            Assert.Contains("b BAD", stream.OutputText);
+            Assert.Contains("c BAD", stream.OutputText);
+            Assert.Contains("* 3 EXPUNGE\r\n* 1 EXPUNGE\r\nd OK", stream.OutputText);
+            Assert.Contains("* SEARCH 2 4", stream.OutputText);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("SELECT")]
+    [InlineData("EXAMINE")]
+    public async Task ImapFailedMailboxSwitchClearsSelection(string command)
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-switch-{SnowflakeIds.NewId()}");
+        try
+        {
+            var scenario = await CreateImapInboxScenarioAsync(root);
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+            await scenario.Service.ExecuteLineAsync(connection, scenario.State, "a UNSELECT extra", "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            Assert.Equal(scenario.MailboxId, scenario.State.MailboxId);
+            await scenario.Service.ExecuteLineAsync(connection, scenario.State, $"b {command} missing-folder", "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            await scenario.Service.ExecuteLineAsync(connection, scenario.State, "c UNSELECT", "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            Assert.Null(scenario.State.MailboxId);
+            Assert.Contains("a BAD", stream.OutputText);
+            Assert.Contains("b NO", stream.OutputText);
+            Assert.Contains("c BAD", stream.OutputText);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ImapExtendedSearchCorrelatesResultsAndDistinguishesUidsFromSequences()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-esearch-{SnowflakeIds.NewId()}");
+        try
+        {
+            var scenario = await CreateImapInboxScenarioAsync(root);
+            await AddInboxMessageAsync(scenario.Factory, scenario.Store, scenario.MailboxId, 7, "Subject: second\r\n\r\nbody\r\n");
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+            foreach (var line in new[] {
+                "a UID SEARCH return (min max ALL count) ALL", "b SEARCH RETURN () ALL",
+                "c UID SEARCH RETURN (MIN COUNT ALL MAX) DELETED", "d SEARCH RETURN (UNKNOWN) ALL",
+                "e SEARCH RETURN (COUNT) ALL", "f SEARCH RETURN (ALL)", "g SEARCH ALL" })
+                await scenario.Service.ExecuteLineAsync(connection, scenario.State, line, "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            var output = stream.OutputText;
+            Assert.Contains("* ESEARCH (TAG \"a\") UID MIN 1 MAX 7 ALL 1,7 COUNT 2\r\na OK", output);
+            Assert.Contains("* ESEARCH (TAG \"b\") ALL 1,2\r\nb OK", output);
+            Assert.Contains("* ESEARCH (TAG \"c\") UID COUNT 0\r\nc OK", output);
+            Assert.Contains("d BAD", output);
+            Assert.Contains("* ESEARCH (TAG \"e\") COUNT 2\r\ne OK", output);
+            Assert.Contains("f BAD", output);
+            Assert.Contains("* SEARCH 1 2\r\ng OK", output);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ImapStatusReturnsRequestedAggregatesAndExcludesExpungedMail()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"mailserver-imap-status-{SnowflakeIds.NewId()}");
+        try
+        {
+            SqliteNative.Initialize();
+            await using var sqlite = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+            await sqlite.OpenAsync();
+            var factory = new TestMailDbContextFactory(new DbContextOptionsBuilder<MailDbContext>().UseSqlite(sqlite).Options);
+            await using (var db = await factory.CreateDbContextAsync())
+                await db.Database.EnsureCreatedAsync();
+            using var scenario = await CreateImapInboxScenarioAsync(root, factory);
+            long initialSize;
+            await using (var db = await scenario.Factory.CreateDbContextAsync())
+                initialSize = await db.MailboxMessages.Where(x => x.MailboxId == scenario.MailboxId)
+                    .Select(x => x.Message.Size).SingleAsync();
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(1), 4096);
+            foreach (var line in new[] { @"a STORE 1 +FLAGS.SILENT (\Deleted)", "b STATUS INBOX (size deleted)",
+                "c EXPUNGE", "d STATUS INBOX (DELETED SIZE)", "e STATUS INBOX (UNKNOWN)" })
+                await scenario.Service.ExecuteLineAsync(connection, scenario.State, line, "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            Assert.Contains($"* STATUS \"INBOX\" (SIZE {initialSize} DELETED 1)\r\nb OK", stream.OutputText);
+            Assert.Contains("* STATUS \"INBOX\" (DELETED 0 SIZE 0)\r\nd OK", stream.OutputText);
+            Assert.Contains("e BAD", stream.OutputText);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ImapMembersShareFlagsAndIdleStopsReportingAfterRevocation()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var scenario = await CreateImapInboxScenarioAsync(root.FullName);
+            await using var db = await scenario.Factory.CreateDbContextAsync();
+            var owner = await db.Accounts.Include(x => x.Domain).SingleAsync();
+            var member = new MailAccount { Domain = owner.Domain, LocalPart = "sam", PasswordHash = "unused" };
+            var stranger = new MailAccount { Domain = owner.Domain, LocalPart = "pat", PasswordHash = "unused" };
+            db.AddRange(member, stranger);
+            var grant = new SharedMailboxMember { SharedAccount = owner, MemberAccount = member, DomainId = owner.DomainId };
+            db.Add(grant);
+            await db.SaveChangesAsync();
+            var session = new ImapSessionState { AccountId = member.Id };
+            var denied = new ImapSessionState { AccountId = stranger.Id };
+            const string name = "#shared/alice@example.com/INBOX";
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(2), 4096);
+            Task<bool> Send(ImapSessionState state, string line) => scenario.Service.ExecuteLineAsync(connection, state, line,
+                "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            await Send(session, "a LIST \"\" \"#shared/%\"");
+            await Send(session, "b LSUB \"\" \"#shared/*\"");
+            await Send(session, $"c SELECT {name}");
+            await Send(session, @"d UID STORE 1 +FLAGS.SILENT (\Flagged)");
+            await Send(scenario.State, "e UID FETCH 1 FLAGS");
+            await Send(denied, $"f SELECT {name}");
+            Assert.Contains("* LIST (\\Noselect) \"/\" \"#shared/alice@example.com\"", stream.OutputText);
+            Assert.Contains($"* LSUB () \"/\" \"{name}\"", stream.OutputText);
+            Assert.Contains("c OK [READ-WRITE]", stream.OutputText);
+            Assert.Contains("d OK STORE completed", stream.OutputText);
+            Assert.Contains(@"\Flagged", stream.OutputText);
+            Assert.Contains("f NO", stream.OutputText);
+            await Send(session, $"s1 UNSUBSCRIBE {name}");
+            var position = stream.OutputText.Length;
+            await Send(session, $"s2 LSUB \"\" \"{name}\"");
+            Assert.DoesNotContain("* LSUB", stream.OutputText[position..]);
+            await Send(session, $"s3 SUBSCRIBE {name}");
+            await Send(session, $"s4 STATUS {name} (MESSAGES)");
+            Assert.Contains($"* STATUS \"{name}\"", stream.OutputText);
+            var coordinator = new IdleMailboxCoordinator(scenario.Provider.GetRequiredService<IServiceScopeFactory>(),
+                null, NullLogger<IdleMailboxCoordinator>.Instance);
+            using (coordinator)
+            using (var subscription = coordinator.Subscribe(member.Id, name, TimeSpan.FromMilliseconds(30), shared: true))
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            {
+                var update = await subscription.WaitAsync(0, timeout.Token);
+                Assert.Equal(scenario.MailboxId, update.Summary?.Id);
+                db.Remove(grant);
+                await db.SaveChangesAsync();
+                do { update = await subscription.WaitAsync(update.Version, timeout.Token); } while (update.Summary is not null);
+            }
+            await Send(session, "g UID FETCH 1 FLAGS");
+            Assert.Contains("g NO", stream.OutputText);
+            Assert.Null(session.MailboxId);
+        }
+        finally { root.Delete(true); }
     }
 
     [Fact]
@@ -1383,6 +1609,35 @@ public sealed class ProtocolAndPluginTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task ImapAddressSearchUsesOnlyTheRequestedHeader()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var scenario = await CreateImapInboxScenarioAsync(root.FullName);
+            await AddInboxMessageAsync(scenario.Factory, scenario.Store, scenario.MailboxId, 9,
+                "From: Help Desk <support@team.example>\r\nTo: client@example.org\r\n"
+                + "Cc: reviewer@team.example\r\nBcc: archive@team.example\r\nSubject: ticket\r\n\r\nbody\r\n");
+            await using var stream = new DuplexMemoryStream(string.Empty);
+            await using var connection = new ImapConnection(stream, TimeSpan.FromSeconds(2), 4096);
+            foreach (var key in new[] { "FROM \"Help Desk\"", "CHARSET UTF-8 TO CLIENT@", "cc reviewer@", "BCC archive@" })
+                await scenario.Service.ExecuteLineAsync(connection, scenario.State, "a UID SEARCH RETURN (ALL) " + key,
+                    "local", ConnectionSecurity.StartTls, true, CancellationToken.None);
+            await scenario.Service.ExecuteLineAsync(connection, scenario.State, "b SEARCH TO archive@", "local",
+                ConnectionSecurity.StartTls, true, CancellationToken.None);
+            Assert.Equal(4, Regex.Matches(stream.OutputText, "UID ALL 9\r\na OK").Count);
+            Assert.Contains("* SEARCH\r\nb OK", stream.OutputText);
+            await scenario.Service.ExecuteLineAsync(connection, scenario.State, "c SEARCH UID 9", "local",
+                ConnectionSecurity.StartTls, true, CancellationToken.None);
+            await scenario.Service.ExecuteLineAsync(connection, scenario.State, "d UID SEARCH 2:*", "local",
+                ConnectionSecurity.StartTls, true, CancellationToken.None);
+            Assert.Contains("* SEARCH 2\r\nc OK", stream.OutputText);
+            Assert.Contains("* SEARCH 9\r\nd OK", stream.OutputText);
+        }
+        finally { root.Delete(true); }
     }
 
     [Fact]
@@ -2680,7 +2935,8 @@ public sealed class ProtocolAndPluginTests
             Assert.Equal(index < 100 ? RecipientAddResult.Added : RecipientAddResult.LimitExceeded, result);
         }
 
-        Assert.Equal(RecipientAddResult.Duplicate, state.TryAddRecipient("USER0@example.com", 100));
+        Assert.Equal(RecipientAddResult.Duplicate, state.TryAddRecipient("user0@example.com", 100));
+        Assert.Equal(RecipientAddResult.LimitExceeded, state.TryAddRecipient("USER0@example.com", 100));
         Assert.Equal(100, state.Recipients.Count);
     }
 
@@ -3064,7 +3320,7 @@ public sealed class ProtocolAndPluginTests
         var service = CreateSmtpService();
         await using var stream = new DuplexMemoryStream(string.Empty);
         await using var connection = new SmtpConnection(stream, TimeSpan.FromSeconds(1), 4096);
-        var state = new SmtpSessionState { HeloName = "client.example.net" };
+        var state = new SmtpSessionState { HeloName = "client.example.net", Extended = true };
 
         await service.HandleMailFromAsync(
             connection,
@@ -3415,9 +3671,9 @@ public sealed class ProtocolAndPluginTests
         Assert.Equal("alice@example.com", middleware.Context?.AuthenticatedUser);
     }
 
-    private static async Task<ImapInboxScenario> CreateImapInboxScenarioAsync(string root)
+    private static async Task<ImapInboxScenario> CreateImapInboxScenarioAsync(string root, IDbContextFactory<MailDbContext>? factory = null)
     {
-        var factory = CreateFactory();
+        factory ??= CreateFactory();
         long accountId;
         long mailboxId;
         await using (var db = await factory.CreateDbContextAsync())
@@ -3619,6 +3875,7 @@ public sealed class ProtocolAndPluginTests
             new()
             {
                 HeloName = "client.example.net",
+                Extended = true,
                 AuthenticatedAccountId = AccountId,
                 AuthenticatedUser = "alice@example.com"
             };

@@ -268,6 +268,15 @@ public sealed class MailAccount
 /// <summary>
 /// 域内别名，可指向本地账号或外部地址；Mode 控制是否允许收发双向使用。
 /// </summary>
+public sealed class SharedMailboxMember
+{
+    public long DomainId { get; set; }
+    public long SharedAccountId { get; set; }
+    public MailAccount SharedAccount { get; set; } = null!;
+    public long MemberAccountId { get; set; }
+    public MailAccount MemberAccount { get; set; } = null!;
+}
+
 public sealed class MailAlias
 {
     public long Id { get; set; } = MailServer.Domain.SnowflakeIds.NewId();
@@ -552,6 +561,7 @@ public sealed class SentCopyJob
 
 public sealed class DeliveryJob
 {
+    public string? DsnOptions { get; set; }
     public string? SourceTraceId { get; set; }
     public long Id { get; set; } = MailServer.Domain.SnowflakeIds.NewId();
     public long MessageId { get; set; }

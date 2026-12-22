@@ -63,6 +63,7 @@ Desktop.ini
 
 
 # QA artifacts
+/webmail_src/frontend/dist-gateway/
 docs/.performance/
 docs/.testing/
 .tmp-tests/

@@ -211,64 +211,10 @@ public sealed class MailboxFolderManagementService(
                 .Select(x => x.DomainId).SingleAsync(cancellationToken);
             await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, [writeDomainId], cancellationToken);
             var job = await db.MailboxFolderDeletionJobs.SingleAsync(x => x.Id == jobId.Value, cancellationToken);
-            job.Status = MailboxFolderDeletionStatus.Running;
-            job.StartedAt ??= DateTimeOffset.UtcNow;
-            job.Attempts++;
-            job.UpdatedAt = DateTimeOffset.UtcNow;
-            var mailboxIds = await db.Mailboxes.Where(x => x.PendingDeletionJobId == job.Id).Select(x => x.Id).ToArrayAsync(cancellationToken);
-            var messages = await db.MailboxMessages
-                .Where(x => mailboxIds.Contains(x.MailboxId))
-                .Include(x => x.Mailbox)
-                .OrderBy(x => x.MailboxId).ThenBy(x => x.Uid)
-                .Take(batchSize)
-                .ToListAsync(cancellationToken);
-            var inboxes = await db.Mailboxes.Where(x =>
-                    messages.Select(message => message.Mailbox.AccountId).Contains(x.AccountId)
-                    && x.Name == "INBOX")
-                .ToDictionaryAsync(x => x.AccountId, cancellationToken);
-            foreach (var message in messages)
-            {
-                if (!inboxes.TryGetValue(message.Mailbox.AccountId, out var inbox))
-                    throw new InvalidOperationException($"INBOX is missing for account {message.Mailbox.AccountId}.");
-                await MailboxService.EnsureUidNextAtLeastAsync(db, inbox, cancellationToken);
-                message.MailboxId = inbox.Id;
-                message.Uid = MailboxWriteAccounting.TakeUid(inbox);
-                message.ModSeq = ++inbox.HighestModSeq;
-                message.ScheduledDeleteAt = null;
-            }
-            job.ProcessedMessages += messages.Count;
-
-            var remaining = await db.MailboxMessages.CountAsync(x => mailboxIds.Contains(x.MailboxId), cancellationToken) - messages.Count;
-            if (remaining == 0)
-            {
-                var now = DateTimeOffset.UtcNow;
-                foreach (var mailbox in await db.Mailboxes.Where(x => x.PendingDeletionJobId == job.Id).ToListAsync(cancellationToken))
-                {
-                    mailbox.PendingDeletionJobId = null;
-                    mailbox.DeletedAt = now;
-                    mailbox.DeletedBy = "mailbox-folder-delete-task";
-                    mailbox.PurgeAfter = now.AddDays(30);
-                    db.CleanupQueue.Add(new CleanupQueueItem
-                    {
-                        ResourceType = CleanupResourceType.Mailbox,
-                        ResourceId = mailbox.Id,
-                        AccountId = mailbox.AccountId,
-                        DomainId = job.DomainId,
-                        CreatedAt = now,
-                        PurgeAfter = mailbox.PurgeAfter.Value
-                    });
-                    db.SystemSettings.RemoveRange(await db.SystemSettings
-                        .Where(x => x.Key == MailboxService.SubscriptionKey(mailbox.AccountId, mailbox.Name))
-                        .ToListAsync(cancellationToken));
-                }
-                job.Status = MailboxFolderDeletionStatus.Completed;
-                job.CompletedAt = now;
-                job.UpdatedAt = now;
-            }
-
+            var processed = await MoveBatchToInboxAsync(db, job, batchSize, cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            return messages.Count;
+            return processed;
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -282,13 +228,84 @@ public sealed class MailboxFolderManagementService(
         }
     }
 
+    private static async Task<int> MoveBatchToInboxAsync(MailDbContext db, MailboxFolderDeletionJob job,
+        int batchSize, CancellationToken cancellationToken)
+    {
+        job.Status = MailboxFolderDeletionStatus.Running;
+        job.StartedAt ??= DateTimeOffset.UtcNow;
+        job.Attempts++;
+        job.UpdatedAt = DateTimeOffset.UtcNow;
+        var mailboxIds = await db.Mailboxes.Where(x => x.PendingDeletionJobId == job.Id).Select(x => x.Id).ToArrayAsync(cancellationToken);
+        var messages = await db.MailboxMessages
+            .Where(x => mailboxIds.Contains(x.MailboxId))
+            .Include(x => x.Mailbox)
+            .OrderBy(x => x.MailboxId).ThenBy(x => x.Uid)
+            .Take(batchSize)
+            .ToListAsync(cancellationToken);
+        var inboxes = await db.Mailboxes.Where(x =>
+                messages.Select(message => message.Mailbox.AccountId).Contains(x.AccountId)
+                && x.Name == "INBOX")
+            .ToDictionaryAsync(x => x.AccountId, cancellationToken);
+        foreach (var message in messages)
+        {
+            if (!inboxes.TryGetValue(message.Mailbox.AccountId, out var inbox))
+                throw new InvalidOperationException($"INBOX is missing for account {message.Mailbox.AccountId}.");
+            await MailboxService.EnsureUidNextAtLeastAsync(db, inbox, cancellationToken);
+            message.MailboxId = inbox.Id;
+            message.Uid = MailboxWriteAccounting.TakeUid(inbox);
+            message.ModSeq = ++inbox.HighestModSeq;
+            message.ScheduledDeleteAt = null;
+        }
+        job.ProcessedMessages += messages.Count;
+
+        var remaining = await db.MailboxMessages.CountAsync(x => mailboxIds.Contains(x.MailboxId), cancellationToken) - messages.Count;
+        if (remaining == 0)
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var mailbox in await db.Mailboxes.Where(x => x.PendingDeletionJobId == job.Id).ToListAsync(cancellationToken))
+            {
+                mailbox.PendingDeletionJobId = null;
+                mailbox.DeletedAt = now;
+                mailbox.DeletedBy = "mailbox-folder-delete-task";
+                mailbox.PurgeAfter = now.AddDays(30);
+                db.CleanupQueue.Add(new CleanupQueueItem
+                {
+                    ResourceType = CleanupResourceType.Mailbox,
+                    ResourceId = mailbox.Id,
+                    AccountId = mailbox.AccountId,
+                    DomainId = job.DomainId,
+                    CreatedAt = now,
+                    PurgeAfter = mailbox.PurgeAfter.Value
+                });
+                db.SystemSettings.RemoveRange(await db.SystemSettings
+                    .Where(x => x.Key == MailboxService.SubscriptionKey(mailbox.AccountId, mailbox.Name))
+                    .ToListAsync(cancellationToken));
+            }
+            job.Status = MailboxFolderDeletionStatus.Completed;
+            job.CompletedAt = now;
+            job.UpdatedAt = now;
+        }
+        return messages.Count;
+    }
+
+    public async Task DeleteUserFolderAsync(long accountId, long folderId, CancellationToken token)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(token);
+        var folder = await db.Mailboxes.Where(x => x.AccountId == accountId && x.Id == folderId)
+            .Select(x => new { x.Account.DomainId, x.Name }).SingleOrDefaultAsync(token)
+            ?? throw new KeyNotFoundException();
+        await RequestDeletionAsync(folder.DomainId, accountId, ValidateDeletable(folder.Name),
+            "webmail:" + accountId, false, token, folderId);
+    }
+
     private async Task<MailboxFolderDeletionJobView> RequestDeletionAsync(
         long domainId,
         long? accountId,
         string normalized,
         string actor,
         bool removeFromConfiguration,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long? immediateFolderId = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await MailboxWriteCoordinator.BeginAsync(db, [domainId], cancellationToken);
@@ -296,6 +313,8 @@ public sealed class MailboxFolderManagementService(
             x.DomainId == domainId && x.AccountId == accountId
             && x.FolderName == normalized
             && x.Status != MailboxFolderDeletionStatus.Completed, cancellationToken);
+        if (existing is not null && immediateFolderId.HasValue)
+            throw new InvalidOperationException("Deletion already in progress.");
         if (existing is not null) return ToView(existing);
         if (await HasOverlappingActiveJobAsync(db, domainId, accountId, normalized, cancellationToken))
             throw new InvalidOperationException("An overlapping folder deletion task is already active.");
@@ -314,6 +333,8 @@ public sealed class MailboxFolderManagementService(
         };
         db.MailboxFolderDeletionJobs.Add(job);
         var mailboxes = await MatchingMailboxes(db, domainId, accountId, normalized).ToListAsync(cancellationToken);
+        if (immediateFolderId.HasValue && (mailboxes.Count != 1 || mailboxes[0].Id != immediateFolderId.Value))
+            throw new InvalidOperationException("Folder changed or has child folders.");
         foreach (var mailbox in mailboxes) mailbox.PendingDeletionJobId = job.Id;
 
         if (removeFromConfiguration)
@@ -333,7 +354,7 @@ public sealed class MailboxFolderManagementService(
             job.Status = MailboxFolderDeletionStatus.Completed;
             job.CompletedAt = DateTimeOffset.UtcNow;
         }
-        else
+        else if (!immediateFolderId.HasValue)
         {
             await WakeTaskAsync(db, cancellationToken);
         }
@@ -346,6 +367,17 @@ public sealed class MailboxFolderManagementService(
             rulesVersion = await ConfigurationVersionService.BumpAsync(db, ConfigurationScopes.Rules, cancellationToken);
         }
         await db.SaveChangesAsync(cancellationToken);
+        // User deletion is atomic. Keep the same domain lock until all messages are in INBOX.
+        while (immediateFolderId.HasValue && job.Status != MailboxFolderDeletionStatus.Completed)
+        {
+            await MoveBatchToInboxAsync(db, job, 500, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+            if (job.Status != MailboxFolderDeletionStatus.Completed)
+            {
+                db.ChangeTracker.Clear();
+                job = await db.MailboxFolderDeletionJobs.SingleAsync(x => x.Id == job.Id, cancellationToken);
+            }
+        }
         await transaction.CommitAsync(cancellationToken);
         if (settingsVersion is not null) configurationCache?.ObserveCommittedVersion(ConfigurationScopes.Settings, settingsVersion.Value);
         if (rulesVersion is not null) configurationCache?.ObserveCommittedVersion(ConfigurationScopes.Rules, rulesVersion.Value);

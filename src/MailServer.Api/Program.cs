@@ -76,6 +76,7 @@ if (runAll)
     builder.Services.Configure<ImapServerOptions>(builder.Configuration.GetSection(ImapServerOptions.SectionName));
     builder.Services.AddHostedService<BounceNotificationWorker>();
     builder.Services.AddHostedService<SmtpServerService>();
+    builder.Services.AddHostedService<MailServer.Infrastructure.AcceptedEventDispatcher>();
     builder.Services.AddHostedService<ImapServerService>();
     builder.Services.AddHostedService<DeliveryWorker>();
 }
@@ -182,8 +183,7 @@ app.Use(async (context, next) =>
 app.UseForwardedHeaders();
 app.ExtractBundledStaticWebAssets();
 app.UseAdminPathBase();
-app.UseWhen(ctx => !ctx.Request.Path.Equals("/admin/index.html", StringComparison.OrdinalIgnoreCase),
-    branch => branch.UseStaticFiles());
+app.UseAdminStaticFiles();
 app.UseRouting();
 app.UseRateLimiter();
 app.Use(async (context, next) =>
@@ -1987,7 +1987,7 @@ api.MapPost("/admins/me/password", async (
     catch (FormatException exception) { return Results.BadRequest(new { error = exception.Message }); }
 });
 
-api.MapGet("/queues", async (
+api.MapGet("/queues", async (HttpContext http,
     string? search,
     DeliveryStatus? status,
     DeliveryJobScope? scope,
@@ -1996,8 +1996,8 @@ api.MapGet("/queues", async (
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
     Results.Ok(await administration.SearchDeliveryJobsAsync(
-        search, status, scope ?? DeliveryJobScope.Any, page ?? 1, pageSize ?? 20, cancellationToken)))
-    .RequirePermission(PermissionCodes.QueueList);
+        search, status, scope ?? DeliveryJobScope.Any, page ?? 1, pageSize ?? 20, cancellationToken, access: http.QueueScope())))
+    .RequireQueuePermission(PermissionCodes.QueueList, checkJobIds: false);
 
 api.MapGet("/operations/messages", async (string? messageId, string? sender, string? recipient,
     string? authenticatedAccount, DateTimeOffset? from, DateTimeOffset? to, DeliveryStatus? deliveryStatus,
@@ -2006,6 +2006,16 @@ api.MapGet("/operations/messages", async (string? messageId, string? sender, str
     if (from > to) return Results.BadRequest(new { error = "开始时间不能晚于结束时间。" });
     return Results.Ok(await mail.SearchAsync(new(messageId, sender, recipient, authenticatedAccount,
         from, to, deliveryStatus, recycled, page ?? 1, pageSize ?? 50), token));
+}).RequirePermission(PermissionCodes.OperationsMailRead);
+api.MapGet("/operations/deliveries", async (long? id, long? jobId, string? messageId, string? sender,
+    string? recipient, string? authenticatedAccount, DateTimeOffset? from, DateTimeOffset? to,
+    DeliveryStatus? deliveryStatus, bool? recycled, string? error, int? page, int? pageSize,
+    OperationsMailService mail, CancellationToken token) =>
+{
+    if (from > to) return Results.BadRequest(new { error = "开始时间不能晚于结束时间。" });
+    if (id is <= 0 || jobId is <= 0) return Results.BadRequest(new { error = "ID 必须是正整数。" });
+    return Results.Ok(await mail.SearchDeliveriesAsync(new(messageId, sender, recipient, authenticatedAccount,
+        from, to, deliveryStatus, recycled, page ?? 1, pageSize ?? 20), id, jobId, error, token));
 }).RequirePermission(PermissionCodes.OperationsMailRead);
 api.MapGet("/operations/messages/{id:long}", async (long id, OperationsMailService mail, CancellationToken token) =>
     await mail.GetAsync(id, token) is { } result ? Results.Ok(result) : Results.NotFound())
@@ -2049,14 +2059,21 @@ api.MapGet("/operations/messages/{id:long}/raw", async (long id, HttpContext htt
         : Results.Stream(stream, "message/rfc822", $"message-{id}.eml");
 }).RequirePermission(PermissionCodes.OperationsMailRead)
     .RequirePermission(PermissionCodes.OperationsMailContentRead);
+api.MapGet("/operations/messages/{id:long}/headers", async (long id, HttpContext http,
+    OperationsMailService mail, CancellationToken token) =>
+{
+    var headers = await mail.GetHeadersAsync(id, Actor(http), token);
+    return headers is null ? Results.NotFound(new { error = "邮件记录或原文不存在。" }) : Results.Ok(new { headers });
+}).RequirePermission(PermissionCodes.OperationsMailRead)
+    .RequirePermission(PermissionCodes.OperationsMailContentRead);
 
-api.MapGet("/queues/summary", async (
+api.MapGet("/queues/summary", async (HttpContext http,
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
-    Results.Ok(await administration.GetDeliveryQueueSummaryAsync(cancellationToken)))
-    .RequirePermission(PermissionCodes.QueueList);
+    Results.Ok(await administration.GetDeliveryQueueSummaryAsync(cancellationToken, http.QueueScope())))
+    .RequireQueuePermission(PermissionCodes.QueueList, checkJobIds: false);
 
-api.MapGet("/queues/{id:long}/raw", async (
+api.MapGet("/queues/{id:long}/raw", async (HttpContext http,
     bool? headersOnly,
     long id,
     AdminApplicationService administration,
@@ -2065,8 +2082,8 @@ api.MapGet("/queues/{id:long}/raw", async (
     try
     {
         return Results.Ok(headersOnly == true
-            ? await administration.GetDeliveryMessageHeadersAsync(id, cancellationToken)
-            : await administration.GetDeliveryRawMessageAsync(id, cancellationToken));
+            ? await administration.GetDeliveryMessageHeadersAsync(id, cancellationToken, access: http.QueueScope())
+            : await administration.GetDeliveryRawMessageAsync(id, cancellationToken, access: http.QueueScope()));
     }
     catch (KeyNotFoundException)
     {
@@ -2076,16 +2093,16 @@ api.MapGet("/queues/{id:long}/raw", async (
     {
         return Results.NotFound(new { error = exception.Message });
     }
-}).RequirePermission(PermissionCodes.QueueList);
+}).RequireQueuePermission(PermissionCodes.QueueList, checkJobIds: false);
 
-api.MapGet("/queues/{id:long}/attempts", async (
+api.MapGet("/queues/{id:long}/attempts", async (HttpContext http,
     long id,
     AdminApplicationService administration,
     CancellationToken cancellationToken) =>
 {
-    try { return Results.Ok(await administration.GetDeliveryAttemptsAsync(id, cancellationToken)); }
+    try { return Results.Ok(await administration.GetDeliveryAttemptsAsync(id, cancellationToken, http.QueueScope())); }
     catch (KeyNotFoundException) { return Results.NotFound(); }
-}).RequirePermission(PermissionCodes.QueueList);
+}).RequireQueuePermission(PermissionCodes.QueueList, checkJobIds: false);
 
 api.MapPost("/queues/{id:long}/retry", async (
     long id,
@@ -2104,7 +2121,7 @@ api.MapPost("/queues/{id:long}/retry", async (
     }
     catch (KeyNotFoundException) { return Results.NotFound(); }
     catch (DeliveryStateConflictException) { return DeliveryConflict(http); }
-}).RequirePermission(PermissionCodes.QueueRetry);
+}).RequireQueuePermission(PermissionCodes.QueueRetry);
 
 api.MapPost("/queues/batch/retry", async (
     IdBatchRequest request, HttpContext http, AdminApplicationService administration, CancellationToken cancellationToken) =>
@@ -2114,14 +2131,14 @@ api.MapPost("/queues/batch/retry", async (
     try { return Results.Ok(await administration.BatchRetryDeliveriesAsync(request.Ids, Actor(http), cancellationToken,
         expectedAttempts: request.ExpectedAttempts)); }
     catch (ArgumentException exception) { return Results.Problem(statusCode: 400, title: "批量投递请求无效", detail: exception.Message, type: "https://mailserver.local/problems/invalid-delivery-batch", extensions: new Dictionary<string, object?> { ["traceId"] = http.TraceIdentifier }); }
-}).RequirePermission(PermissionCodes.QueueRetry);
+}).RequireQueuePermission(PermissionCodes.QueueRetry);
 
 api.MapPost("/queues/batch/delete", async (
     IdBatchRequest request, HttpContext http, AdminApplicationService administration, CancellationToken cancellationToken) =>
 {
     try { return Results.Ok(await administration.BatchDeleteDeliveriesAsync(request.Ids, Actor(http), cancellationToken)); }
     catch (ArgumentException exception) { return Results.Problem(statusCode: 400, title: "批量投递请求无效", detail: exception.Message, type: "https://mailserver.local/problems/invalid-delivery-batch", extensions: new Dictionary<string, object?> { ["traceId"] = http.TraceIdentifier }); }
-}).RequirePermission(PermissionCodes.QueueDelete);
+}).RequireQueuePermission(PermissionCodes.QueueDelete);
 
 api.MapDelete("/queues/{id:long}", async (
     long id,
@@ -2136,7 +2153,7 @@ api.MapDelete("/queues/{id:long}", async (
     }
     catch (KeyNotFoundException) { return Results.NotFound(); }
     catch (DeliveryStateConflictException) { return DeliveryConflict(http); }
-}).RequirePermission(PermissionCodes.QueueDelete);
+}).RequireQueuePermission(PermissionCodes.QueueDelete);
 
 api.MapGet("/delivery/tls-reports", async (
     string? search,
@@ -2151,7 +2168,7 @@ api.MapGet("/delivery/tls-reports", async (
         page ?? 1,
         pageSize ?? 20,
         cancellationToken)))
-    .RequirePermission(PermissionCodes.QueueList);
+    .RequireAllDomainsPermission(PermissionCodes.QueueList);
 
 api.MapGet("/delivery/tls-reports/{id:long}", async (
     long id,
@@ -2160,7 +2177,7 @@ api.MapGet("/delivery/tls-reports/{id:long}", async (
 {
     try { return Results.Ok(await administration.GetTlsReportDeliveryAsync(id, cancellationToken)); }
     catch (KeyNotFoundException) { return Results.NotFound(); }
-}).RequirePermission(PermissionCodes.QueueList);
+}).RequireAllDomainsPermission(PermissionCodes.QueueList);
 
 api.MapPost("/delivery/tls-reports/{id:long}/retry", async (
     long id,
@@ -2177,7 +2194,7 @@ api.MapPost("/delivery/tls-reports/{id:long}/retry", async (
     catch (KeyNotFoundException) { return Results.NotFound(); }
     catch (FormatException exception) { return Results.Problem(statusCode: 400, title: "TLS 报告重试请求无效", detail: exception.Message, type: "https://mailserver.local/problems/invalid-idempotency-key", extensions: new Dictionary<string, object?> { ["traceId"] = http.TraceIdentifier }); }
     catch (InvalidOperationException exception) { return Results.Problem(statusCode: 409, title: "TLS 报告当前不可重试", detail: exception.Message, type: "https://mailserver.local/problems/tls-report-retry-conflict", extensions: new Dictionary<string, object?> { ["traceId"] = http.TraceIdentifier }); }
-}).RequirePermission(PermissionCodes.QueueRetry);
+}).RequireAllDomainsPermission(PermissionCodes.QueueRetry);
 
 api.MapGet("/domains/{domainId:long}/queue", async (
     long domainId,
@@ -2349,6 +2366,76 @@ api.MapGet("/security/events", async (
     .RequirePermission(PermissionCodes.AuditList);
 api.MapGet("/security/events/trend", async (int? days, AuditLogService audit, CancellationToken ct) =>
     Results.Ok(await audit.SecurityTrendAsync(days ?? 1, ct))).RequirePermission(PermissionCodes.AuditList);
+
+api.MapGet("/settings/cache/runtime", (AccountLoginCache login, ICredentialService password,
+    ConfigurationSnapshotCache config, MessageFetchMetadataCache mime, IServiceProvider services) =>
+{
+    var stats = (password as CredentialService)?.Statistics;
+    var headers = services.GetService<WebmailMailbox>()?.HeaderStats;
+    var disk = services.GetService<MailDiskCache>();
+    return Results.Ok(new[]
+    {
+        new { name = "账号登录", hits = login.Hits, misses = login.Misses, errors = login.Errors, items = login.EntryCount },
+        new { name = "密码验证", hits = stats?.TotalHits ?? 0, misses = stats?.TotalMisses ?? 0, errors = 0L, items = stats?.CurrentEntryCount },
+        new { name = "邮件磁盘缓存", hits = disk?.Hits ?? 0, misses = disk?.Misses ?? 0, errors = disk?.Errors ?? 0, items = (long?)null },
+        new { name = "IMAP 元数据", hits = mime.Hits, misses = mime.Misses, errors = 0L, items = (long?)mime.Count },
+        new { name = "Webmail 邮件头", hits = headers?.TotalHits ?? 0, misses = headers?.TotalMisses ?? 0, errors = 0L, items = headers?.CurrentEntryCount },
+        new { name = "配置与路由", hits = config.Hits, misses = config.Misses, errors = config.ReloadFailures, items = (long?)config.EntryCount }
+    });
+}).RequirePermission(PermissionCodes.SettingsDetail);
+api.MapDelete("/settings/cache/authentication", async (AccountLoginCache login, ICredentialService password,
+    IDbContextFactory<MailDbContext> factory, HttpContext http, CancellationToken token) =>
+{
+    await login.ClearAsync(token);
+    (password as CredentialService)?.ClearVerified();
+    await using var db = await factory.CreateDbContextAsync(token);
+    db.AuditRecords.Add(new AuditRecord { Actor = Actor(http), Action = "cache.clear", Resource = "authentication", Detail = "{}" });
+    await db.SaveChangesAsync(token);
+    return Results.NoContent();
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+
+api.MapGet("/settings/webmail-sessions", async (IDbContextFactory<MailDbContext> factory, CancellationToken token,
+    int page = 1) =>
+{
+    await using var db = await factory.CreateDbContextAsync(token);
+    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    var rows = await (from row in db.MailInteractions.AsNoTracking()
+        join account in db.Accounts on row.AccountId equals account.Id
+        where row.Kind == WebmailSessions.Kind && row.Version > now && account.IsEnabled && account.Domain.IsActive
+        orderby row.Key
+        select new { row, address = account.LocalPart + "@" + account.Domain.Name })
+        .Skip((Math.Clamp(page, 1, 1000000) - 1) * 50).Take(51).ToListAsync(token);
+    return Results.Ok(new { more = rows.Count > 50, devices = rows.Take(50).Select(x =>
+    {
+        var state = WebmailSessions.Parse(x.row);
+        return new { x.address, accountId = x.row.AccountId.ToString(), state.Id, state.DeviceName,
+            state.Created, state.Active, expires = DateTimeOffset.FromUnixTimeMilliseconds(x.row.Version) };
+    }) });
+}).RequirePermission(PermissionCodes.SettingsDetail);
+
+api.MapDelete("/settings/webmail-sessions/{accountId:long}/{id}", async (long accountId, string id,
+    IDbContextFactory<MailDbContext> factory, HttpContext http, CancellationToken token) =>
+{
+    await using var db = await factory.CreateDbContextAsync(token);
+    var rows = await db.MailInteractions.AsNoTracking().Where(x => x.AccountId == accountId && x.Kind == WebmailSessions.Kind)
+        .ToListAsync(token);
+    var target = rows.FirstOrDefault(x => WebmailSessions.Parse(x).Id == id);
+    if (target == null) return Results.NotFound();
+    await db.MailInteractions.Where(x => x.Key == target.Key && x.Kind == WebmailSessions.Kind).ExecuteDeleteAsync(token);
+    db.AuditRecords.Add(new AuditRecord { Actor = Actor(http), Action = "webmail.session.revoke",
+        Resource = $"account:{accountId}", Detail = id });
+    await db.SaveChangesAsync(token);
+    return Results.NoContent();
+}).RequirePermission(PermissionCodes.SettingsUpdate);
+
+api.MapGet("/settings/cache/account-login", async (AccountLoginCacheSettingsService settings, CancellationToken token) =>
+    Results.Ok(await settings.ReadAsync(token))).RequirePermission(PermissionCodes.SettingsDetail);
+api.MapPut("/settings/cache/account-login", async (AccountLoginCacheSettings request,
+    AccountLoginCacheSettingsService settings, HttpContext http, CancellationToken token) =>
+{
+    try { return Results.Ok(await settings.SaveAsync(request, Actor(http), token)); }
+    catch (ArgumentOutOfRangeException error) { return Results.BadRequest(new { error = error.Message }); }
+}).RequirePermission(PermissionCodes.SettingsUpdate);
 
 api.MapGet("/settings/cache-status", async (
     ConfigurationVersionService configurationVersions,

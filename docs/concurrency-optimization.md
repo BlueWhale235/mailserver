@@ -4,7 +4,7 @@
 
 | 路径 | 行为 |
 | --- | --- |
-| MySQL 邮箱写入 | 使用 ReadCommitted，按 ID 顺序锁相关 mailbox 行。标记、同账号移动不再锁域配额行；入站与 Sent 操作为目标账号预锁已有文件夹，涵盖规则转发和 Sent 去重。账号、域配额在保存末尾用条件增减更新，超限时整个业务事务回滚。维护、重算与删除仍保留范围锁。 |
+| MySQL 邮箱写入 | 使用 ReadCommitted，按 ID 顺序锁相关 mailbox 行。标记、同账号移动不再锁域配额行；入站与 Sent 操作相关操作涵盖规则转发和 Sent 去重。入站按目标文件夹、INBOX 和 Sent 规划锁范围，缺失目标或重试时回退到账号范围，按主键分批锁定。账号、域配额在保存末尾用条件增减更新，超限时整个业务事务回滚。维护、重算与删除仍保留范围锁。 |
 | SQLite 写入 | 保留 Serializable，因为 SQLite 不提供 MySQL 式 ReadCommitted 行级锁。 |
 | IMAP 计数与 UID | MessageCount、UnseenCount 在同一事务内随新增、Flags、移动、软删除、恢复和删除变化。正常 UID 分配不再查询历史最高 UID；导入写入、迁移和显式修复维护 UIDNEXT 单调性。 |
 | IMAP FETCH | 从已授权选择中的 ContentKey 直接读取内容。ENVELOPE、BODY、BODYSTRUCTURE 和头/正文偏移首次访问后持久化，进程内缓存有界，按消息和解析版本识别；单条元数据超过512KiB时不持久化、不缓存。 |

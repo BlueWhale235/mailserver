@@ -21,7 +21,7 @@ public sealed class FileMessageContentStore(
             ValidateKey(descriptor.Key);
             if (descriptor.Size < 0 || descriptor.Size > _options.MaximumMessageBytes)
                 throw new InvalidDataException("Prepared message exceeds the configured size limit.");
-            await using var mutation = await ContentMutationLease.AcquireAsync(dbFactory, descriptor.Key, cancellationToken, allowLocal: true);
+            await using var mutation = await ContentMutationLease.AcquireAsync(dbFactory, descriptor.Key, cancellationToken);
             var finalDirectory = Path.Combine(root, descriptor.Key[..2], descriptor.Key[2..4]);
             Directory.CreateDirectory(finalDirectory);
             var destination = Path.Combine(finalDirectory, descriptor.Key + ".eml");
@@ -76,7 +76,7 @@ public sealed class FileMessageContentStore(
             }
 
             var key = Convert.ToHexStringLower(hash);
-            await using var mutation = await ContentMutationLease.AcquireAsync(dbFactory, key, cancellationToken, allowLocal: true);
+            await using var mutation = await ContentMutationLease.AcquireAsync(dbFactory, key, cancellationToken);
             var finalDirectory = Path.Combine(root, key[..2], key[2..4]);
             Directory.CreateDirectory(finalDirectory);
             var finalPath = Path.Combine(finalDirectory, $"{key}.eml");
@@ -126,7 +126,7 @@ public sealed class FileMessageContentStore(
     public async Task<bool> TryDeleteUnreferencedAsync(string key, DateTimeOffset olderThan, CancellationToken cancellationToken)
     {
         if (!IsValidKey(key)) return false;
-        await using var mutation = await ContentMutationLease.AcquireAsync(dbFactory, key, cancellationToken, allowLocal: true);
+        await using var mutation = await ContentMutationLease.AcquireAsync(dbFactory, key, cancellationToken);
         var path = GetPath(key);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         if (await db.Messages.AnyAsync(x => x.ContentKey == key, cancellationToken))
@@ -145,7 +145,7 @@ public sealed class FileMessageContentStore(
         return false;
     }
 
-    private string CheckRoot()
+    internal string CheckRoot()
     {
         var root = Path.GetFullPath(_options.RootPath);
         if (_options.RequireExistingRoot && !Directory.Exists(root)) throw new IOException("Shared message storage is not mounted.");

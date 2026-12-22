@@ -3,7 +3,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -14,17 +13,19 @@ namespace MailServer.Tests;
 
 public sealed class AdminSpaHostingTests
 {
-    [Fact]
-    public void ApiAssembly_EmbedsAdminIndexAndReferencedAssets()
+    [Theory]
+    [InlineData("admin")]
+    [InlineData("v2")]
+    public void ApiAssembly_EmbedsAdminIndexAndReferencedAssets(string entry)
     {
-        const string prefix = "MailServer.Api.StaticWebAssets/wwwroot/";
+        var prefix = $"MailServer.Api.StaticWebAssets/wwwroot/{entry}/";
         var assembly = typeof(StaticWebAssetExtraction).Assembly;
         var resources = assembly.GetManifestResourceNames()
             .Select(name => name.Replace('\\', '/'))
             .ToHashSet(StringComparer.Ordinal);
-        Assert.Contains(prefix + "admin/index.html", resources);
+        Assert.Contains(prefix + "index.html", resources);
 
-        using var stream = assembly.GetManifestResourceStream(prefix + "admin/index.html");
+        using var stream = assembly.GetManifestResourceStream(prefix + "index.html");
         Assert.NotNull(stream);
         using var reader = new StreamReader(stream);
         var html = reader.ReadToEnd();
@@ -33,27 +34,41 @@ public sealed class AdminSpaHostingTests
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         Assert.NotEmpty(assets);
-        Assert.All(assets, path => Assert.Contains(prefix + "admin/" + path[2..], resources));
+        Assert.All(assets, path => Assert.Contains(prefix + path[2..], resources));
     }
 
     [Fact]
     public void ValidateAdminBundle_AcceptsCompleteBundle()
     {
-        using var bundle = AdminBundle.Create(includeAssets: true);
+        using var bundle = AdminBundle.Create();
 
         StaticWebAssetExtraction.ValidateAdminBundle(bundle.WebRoot);
     }
 
-    [Fact]
-    public void ValidateAdminBundle_ReportsMissingReferencedAssets()
+    [Theory]
+    [InlineData("admin")]
+    [InlineData("v2")]
+    public void ValidateAdminBundle_ReportsMissingReferencedAssets(string entry)
     {
-        using var bundle = AdminBundle.Create(includeAssets: false);
+        using var bundle = AdminBundle.Create(missingAssets: entry);
 
         var exception = Assert.Throws<InvalidOperationException>(() =>
             StaticWebAssetExtraction.ValidateAdminBundle(bundle.WebRoot));
 
+        Assert.Contains(Path.Combine(bundle.WebRoot, entry), exception.Message, StringComparison.Ordinal);
         Assert.Contains("./assets/app.js", exception.Message, StringComparison.Ordinal);
         Assert.Contains("./assets/app.css", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("admin")]
+    [InlineData("v2")]
+    public void ValidateAdminBundle_ReportsMissingIndex(string entry)
+    {
+        using var bundle = AdminBundle.Create(missingIndex: entry);
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            StaticWebAssetExtraction.ValidateAdminBundle(bundle.WebRoot));
+        Assert.Contains(Path.Combine(bundle.WebRoot, entry, "index.html"), error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -61,7 +76,7 @@ public sealed class AdminSpaHostingTests
     [InlineData("/ops/test")]
     public async Task AdminSpaFallback_Returns404ForMissingFilesAndHtmlForClientRoutes(string prefix)
     {
-        using var bundle = AdminBundle.Create(includeAssets: true);
+        using var bundle = AdminBundle.Create();
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development
@@ -72,10 +87,7 @@ public sealed class AdminSpaHostingTests
         app.Environment.WebRootPath = bundle.WebRoot;
         app.Environment.WebRootFileProvider = new PhysicalFileProvider(bundle.WebRoot);
         app.UseAdminPathBase();
-        app.UseStaticFiles(new StaticFileOptions
-        {
-            FileProvider = app.Environment.WebRootFileProvider
-        });
+        app.UseAdminStaticFiles();
         app.UseRouting();
         AdminWebHosting.MapAdminSpaFallback(app);
         await app.StartAsync();
@@ -85,20 +97,30 @@ public sealed class AdminSpaHostingTests
         var address = Assert.Single(addresses!);
         using var client = new HttpClient { BaseAddress = new Uri(address) };
 
-        var script = await client.GetAsync(prefix + "/admin/assets/app.js");
-        var missingScript = await client.GetAsync(prefix + "/admin/assets/missing.js");
-        var clientRoute = await client.GetAsync(prefix + "/admin/domains/example.test");
-        Assert.Contains($"<base href=\"{prefix}/admin/\"", await clientRoute.Content.ReadAsStringAsync());
-        if (prefix.Length > 0)
+        foreach (var entry in new[] { "admin", "v2" })
         {
-            foreach (var path in new[] { "/admin/assets/app.js", "/admin/login", prefix + "x/admin/login" })
-                Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(path)).StatusCode);
-        }
+            var path = $"{prefix}/{entry}";
+            using var script = await client.GetAsync(path + "/assets/app.js");
+            Assert.Equal(System.Net.HttpStatusCode.OK, script.StatusCode);
+            Assert.Equal("text/javascript", script.Content.Headers.ContentType?.MediaType);
+            Assert.Contains(entry, await script.Content.ReadAsStringAsync());
+            using var missing = await client.GetAsync(path + "/assets/missing.js");
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
 
-        Assert.Equal(System.Net.HttpStatusCode.OK, script.StatusCode);
-        Assert.Equal("text/javascript", script.Content.Headers.ContentType?.MediaType);
-        Assert.Equal(System.Net.HttpStatusCode.NotFound, missingScript.StatusCode);
-        Assert.Equal("text/html", clientRoute.Content.Headers.ContentType?.MediaType);
+            foreach (var suffix in new[] { "", "/", "/index.html", "/login", "/domains/example.test", "/delivery?tab=history" })
+            {
+                using var page = await client.GetAsync(path + suffix);
+                Assert.Equal(System.Net.HttpStatusCode.OK, page.StatusCode);
+                Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
+                Assert.Contains($"<base href=\"{path}/\"", await page.Content.ReadAsStringAsync());
+            }
+            if (prefix.Length == 0) continue;
+            foreach (var wrong in new[] { $"/{entry}/assets/app.js", $"/{entry}/login", $"{prefix}x/{entry}/login" })
+            {
+                using var response = await client.GetAsync(wrong);
+                Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
+            }
+        }
         await app.StopAsync();
     }
 
@@ -108,25 +130,27 @@ public sealed class AdminSpaHostingTests
 
         public string WebRoot { get; }
 
-        public static AdminBundle Create(bool includeAssets)
+        public static AdminBundle Create(string? missingAssets = null, string? missingIndex = null)
         {
             var webRoot = Path.Combine(Path.GetTempPath(), $"mailserver-admin-bundle-{MailServer.Domain.SnowflakeIds.NewId()}", "wwwroot");
-            var adminRoot = Path.Combine(webRoot, "admin");
-            var assetsRoot = Path.Combine(adminRoot, "assets");
-            Directory.CreateDirectory(assetsRoot);
-            File.WriteAllText(
-                Path.Combine(adminRoot, "index.html"),
-                """
-                <!doctype html>
-                <base href="/admin/" />
-                <script type="module" src="./assets/app.js"></script>
-                <link rel="stylesheet" href="./assets/app.css">
-                """);
-
-            if (includeAssets)
+            foreach (var entry in new[] { "admin", "v2" })
             {
-                File.WriteAllText(Path.Combine(assetsRoot, "app.js"), "export {};");
-                File.WriteAllText(Path.Combine(assetsRoot, "app.css"), "body {}");
+                var root = Path.Combine(webRoot, entry);
+                var assets = Path.Combine(root, "assets");
+                Directory.CreateDirectory(assets);
+                if (entry != missingIndex)
+                {
+                    File.WriteAllText(Path.Combine(root, "index.html"),
+                        $"""
+                        <!doctype html>
+                        <base href="/{entry}/" />
+                        <script type="module" src="./assets/app.js"></script>
+                        <link rel="stylesheet" href="./assets/app.css">
+                        """);
+                }
+                if (entry == missingAssets) continue;
+                File.WriteAllText(Path.Combine(assets, "app.js"), $"export default '{entry}';");
+                File.WriteAllText(Path.Combine(assets, "app.css"), "body {}");
             }
 
             return new AdminBundle(webRoot);

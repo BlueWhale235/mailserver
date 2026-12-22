@@ -106,6 +106,7 @@ public sealed class SystemSettingsService(
         {
             BatchSize = settings.BatchSize,
             LeaseSeconds = settings.LeaseSeconds,
+            RetryLifetimeHours = _deliveryDefaults.RetryLifetimeHours,
             MaximumAttempts = settings.MaximumAttempts,
             PollIntervalSeconds = settings.PollIntervalSeconds
         };

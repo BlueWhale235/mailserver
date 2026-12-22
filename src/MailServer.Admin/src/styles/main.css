@@ -624,6 +624,4 @@ a { text-decoration: none; color: inherit; }
   .table-toolbar .v-input { flex: 1 1 140px; }
   .table-toolbar .v-spacer { display: none; }
   .readiness-alert .v-alert__append { grid-column: 2 / -1; margin: 6px 0 0; }
-  .topbar .topbar-title { white-space: nowrap; }
-  .topbar .topbar-search { max-width: 160px; min-width: 0; }
 }

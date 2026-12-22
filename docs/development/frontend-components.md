@@ -333,4 +333,6 @@ Queue detail dialogs lazy-load only RFC message headers after the `邮件头` ta
 
 Deleting a queue task is a hard delete. Once the stored message has no remaining delivery, mailbox, or sent-copy references, its database record and content-store file are removed. Shared messages stay available until their final reference is deleted.
 
-Queue status labels are localized as `待处理`, `处理中`, `已送达`, `延迟重试`, and `失败`. Domain queues use `domain.read` for viewing and `domain.manage` for retry/delete; system queues continue to use `queue.read` and `queue.manage`.
+Queue status labels are localized as `待处理`, `处理中`, `已送达`, `延迟重试`, and `失败`. Domain queues use `domain.read` for viewing and `domain.manage` for retry/delete. Delivery Center uses `queue.read` and `queue.manage` scoped by the job's `RouteDomainId`. For example, `{"permissionCode":"queue.read","resourceType":"domain","resourceKey":"42"}` grants access to domain 42. Use `"*"` only for all-domain access, which also covers jobs without a route domain and global TLS reports.
+
+Legacy queue grants with an empty resource key inherit the subject's existing `domain.read` and `domain.manage` scopes. Without either scope, the legacy grant gives no access. Review those grants on upgrade. The separate `operations.mail.read` permission allows global mail queries and should be excluded from single-domain accounts.

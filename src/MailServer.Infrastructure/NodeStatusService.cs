@@ -64,7 +64,7 @@ public sealed class NodeStatusService(IDbContextFactory<MailDbContext> factory, 
         row.LastSeenAt = DateTimeOffset.UtcNow;
         row.ResourceStatusJson = JsonSerializer.Serialize(new NodeRuntimeSnapshot(runtime.Snapshot(), process.WorkingSet64,
             GC.GetTotalMemory(false), Environment.ProcessId, configuration["Storage:Provider"] ?? "File", "node"));
-        row.EstimatedCacheBytes = cache.EstimatedBytes + fetchCache.EstimatedBytes + diagnostics.EstimatedBufferBytes;
+        row.EstimatedCacheBytes = runtime.CacheBudgets.AuxiliaryBytes + cache.EstimatedBytes + fetchCache.EstimatedBytes + diagnostics.EstimatedBufferBytes;
         var versions = cache.Versions;
         row.RulesVersion = versions.Rules; row.SettingsVersion = versions.Settings;
         row.FirewallVersion = versions.Firewall; row.RoutingVersion = versions.Routing;

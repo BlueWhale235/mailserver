@@ -20,7 +20,7 @@ using Xunit;
 
 namespace MailServer.Tests;
 
-public sealed class QuotaFailureTests
+public sealed partial class QuotaFailureTests
 {
     private const string Message = "From: sender@origin.test\r\nTo: alice@example.test\r\nSubject: quota\r\nMessage-ID: <quota@origin.test>\r\n\r\nhello\r\n";
     private static MemoryStream Content() => new(Encoding.UTF8.GetBytes(Message));
@@ -488,7 +488,7 @@ public sealed class QuotaFailureTests
         private readonly StreamWriter _writer = new(stream, new UTF8Encoding(false), 1024, true) { NewLine = "\r\n", AutoFlush = true };
 
         public static async Task<SmtpSession> ConnectAsync(Environment env, bool authenticated,
-            long maximumMessageBytes = 1_000_000, ResourceRuntime? resources = null)
+            long maximumMessageBytes = 1_000_000, ResourceRuntime? resources = null, string? postmaster = null)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -496,7 +496,7 @@ public sealed class QuotaFailureTests
             await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
             var peer = await listener.AcceptTcpClientAsync();
             var service = new SmtpServerService(env.Services.GetRequiredService<IServiceScopeFactory>(),
-                Options.Create(new SmtpServerOptions { MaximumMessageBytes = maximumMessageBytes, CommandTimeoutSeconds = 10 }),
+                Options.Create(new SmtpServerOptions { PostmasterAddress = postmaster, MaximumMessageBytes = maximumMessageBytes, CommandTimeoutSeconds = 10 }),
                 env.Services.GetRequiredService<DomainCertificateProvider>(), env.SmtpLog,
                 resources: resources);
             var endpoint = new SmtpEndpointOptions

@@ -1,0 +1,66 @@
+/* Shared editors retain their workflows and inherit V2 controls and spacing. */
+.editor-heading { margin-bottom: var(--gap); }
+.workspace .editor-heading > .row-actions { max-width: 55%; flex-wrap: wrap; }
+.workspace .security-panel > .editor-heading {
+  border: none !important; border-bottom: 1px solid var(--border) !important; border-radius: 0 !important;
+  padding: 0 0 12px; box-shadow: none !important;
+}
+.workspace .security-panel > .editor-heading .flow-art { height: 68px; }
+.workspace .domain-summary { margin: 0 0 var(--gap); border-color: var(--border-strong); }
+.workspace .domain-summary > div { padding: 11px 16px; gap: 2px; }
+.workspace .domain-summary span, .workspace .domain-summary small { font-size: 12px; }
+.workspace .domain-summary strong { font-size: 19px; }
+.workspace .domain-workspace { gap: var(--gap); }
+.workspace .readiness-list > div { min-height: 46px; gap: 10px; padding-block: 7px; }
+.workspace .domain-list-panel .directory-batch, .workspace .domain-list-panel .directory-footer { flex-wrap: wrap; gap: 6px; }
+.workspace .directory-panel .directory-filter { flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.workspace .directory-panel .directory-filter .v-input { flex: 1 1 175px; }
+.workspace .directory-panel .directory-footer { margin-bottom: 0; }
+.workspace .directory-panel .directory-batch span, .workspace .directory-panel .directory-footer span { font-size: 12px; }
+.workspace .v-table .text-error { color: var(--color-danger) !important; }
+.workspace .v-table .text-warning { color: var(--color-warning) !important; }
+.workspace .v-table .text-primary { color: var(--color-primary-strong) !important; }
+@media (max-width: 760px) {
+  .workspace .editor-heading > .row-actions { max-width: none; }
+  .workspace .directory-panel .directory-filter .v-input { max-width: none; }
+}
+.domain-list-panel, .security-panel { padding: 14px; }
+.domain-list-filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.domain-list-filters .v-input { flex: 1 1 160px; }
+.security-panel .v-table, .domain-list-panel .v-table { border-radius: 6px; border: 1px solid var(--border); }
+.domain-list-panel .table-footer, .security-panel .table-footer { padding-inline: 0; padding-bottom: 0; border: none; }
+
+.workspace .settings-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); }
+.workspace .delivery-workspace .delivery-table { min-width: 960px; }
+.workspace .delivery-workspace .delivery-workspace-head { padding-block: 9px; }
+.workspace .delivery-workspace-head p { display: none; }
+.workspace .delivery-workspace .delivery-filterbar { padding-block: 10px; }
+.workspace .delivery-table .route-cell { min-width: 220px; overflow-wrap: anywhere; }
+.workspace .delivery-table .route-cell b { display: inline; }
+.workspace .delivery-table .route-cell code { display: inline-block; padding: 0 3px; margin: 0 0 0 6px; vertical-align: middle; }
+.workspace .delivery-table .route-cell span { margin-top: 0; display: inline-block; }
+.workspace .delivery-table .route-cell span::before { content: ' '; white-space: pre; }
+.workspace .delivery-table .response-cell { width: 22%; }
+.workspace .delivery-table .actions-column { width: 145px; }
+.workspace .delivery-table .select-column { width: 42px; }
+.workspace .delivery-table tbody tr td { padding: 6px 10px; }
+.workspace .delivery-table tbody tr td small { margin-top: 0; }
+.workspace .delivery-table .delivery-empty-cell { height: 140px !important; }
+@media (max-width: 820px) { .workspace .settings-list { grid-template-columns: minmax(0,1fr); } }
+.workspace .diagnostic-layout { gap: var(--gap); }
+.workspace .diagnostic-layout > * { min-width: 0; }
+.workspace .diagnostic-welcome { padding: 24px 16px; min-height: 290px; }
+.workspace .diagnostic-layout .route-visual { width: min(100%, 400px); gap: 6px; }
+.workspace .route-visual i { flex: 1 1 0; }
+.workspace .route-visual span { width: clamp(42px, 12vw, 56px); height: auto; aspect-ratio: 1; flex-shrink: 0; font-size: 11px; }
+.workspace .diagnostic-result-head { flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
+@media (max-width: 1100px) {
+  .workspace .diagnostic-layout { grid-template-columns: minmax(0, 1fr); }
+  .workspace .diagnostic-welcome { min-height: 0; }
+  .workspace .diagnostic-welcome h2 { margin-top: 14px; font-size: 16px; }
+}
+@media (max-width: 560px) {
+  .workspace .diagnostic-layout .diagnostic-stages { padding-inline: 12px; }
+  .workspace .diagnostic-layout .diagnostic-stages article { grid-template-columns: 32px minmax(0, 1fr); gap: 6px 12px; padding: 10px 0; }
+  .workspace .diagnostic-layout .diagnostic-stages article > :last-child { grid-column: 2; justify-self: start; }
+}

@@ -91,6 +91,7 @@ createApp({
         const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
         const screen = ref('loading');
         const loading = ref(false);
+        const readerLoading = ref(false);
         const formBusy = ref(false);
         const collapsed = ref(sidebarPreference());
         const mailbox = shallowRef(null);
@@ -133,7 +134,7 @@ createApp({
             if (!sameAccount) {
                 positions.clear();
                 scroll = { list: 0, reader: 0, folderTop: 0, folderLeft: 0 };
-            } else if (showingMailbox) {
+            } else if (showingMailbox && !readerLoading.value) {
                 savePosition();
             }
             const sameList = showingMailbox && previous?.listUrl === data.listUrl && sameAccount;
@@ -148,6 +149,7 @@ createApp({
             csrfToken = data.csrfToken;
             notice.value = '';
             screen.value = 'mailbox';
+            readerLoading.value = false;
             historyUrl(url, options.mode);
             document.title = `${data.title} · MailServer 邮箱`;
             announcement.value = data.title;
@@ -181,10 +183,14 @@ createApp({
             if (options.mode === 'pop' && routeKey(url) === routeKey(renderedUrl)) {
                 pending = undefined;
                 loading.value = false;
+                readerLoading.value = false;
                 return;
             }
 
             const controller = new AbortController();
+            const opensAnotherMessage = isMailboxUrl(url) && url.pathname !== '/mail' && url.pathname !== renderedUrl.pathname;
+            if (opensAnotherMessage && screen.value === 'mailbox' && !readerLoading.value) savePosition();
+            readerLoading.value = opensAnotherMessage;
             pending = controller;
             loading.value = true;
             announcement.value = '';
@@ -218,6 +224,7 @@ createApp({
                 if (pending === controller) {
                     pending = undefined;
                     loading.value = false;
+                    readerLoading.value = false;
                 }
             }
         }
@@ -274,6 +281,7 @@ createApp({
 
         function onClick(event) {
             if (!(event.target instanceof Element)) return;
+            if (select('dialog[open]')) return;
             const advanced = select('.advanced-search');
             if (advanced?.open && !advanced.contains(event.target)) advanced.open = false;
             if (event.defaultPrevented || event.button !== 0 ||
@@ -291,6 +299,7 @@ createApp({
         }
 
         function onKeyDown(event) {
+            if (select('dialog[open]')) return;
             const advanced = select('.advanced-search');
             if (event.key === 'Escape' && advanced?.open) {
                 advanced.open = false;
@@ -324,7 +333,8 @@ createApp({
         function view() {
             if (screen.value === 'mailbox') {
                 return h(MailboxView, {
-                    key: mailbox.value.address, mailbox: mailbox.value, busy: loading.value, collapsed: collapsed.value,
+                    key: mailbox.value.address, mailbox: mailbox.value, busy: loading.value, readerLoading: readerLoading.value, collapsed: collapsed.value,
+                    reload: path => navigate(localUrl(path || window.location.href), { mode: 'replace' }),
                     toggleSidebar, shortcut, submitSearch: url => void navigate(url, { focus: 'list' }),
                     signOut, signingOut: formBusy.value
                 });

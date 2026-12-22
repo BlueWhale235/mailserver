@@ -3,6 +3,7 @@
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="MailServer.Tests" />
     <ProjectReference Include="../MailServer.Domain/MailServer.Domain.csproj" />
     <ProjectReference Include="../MailServer.Infrastructure/MailServer.Infrastructure.csproj" />
     <ProjectReference Include="../MailServer.Migrations.MySql/MailServer.Migrations.MySql.csproj" />

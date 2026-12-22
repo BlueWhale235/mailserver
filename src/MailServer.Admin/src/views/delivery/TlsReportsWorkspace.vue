@@ -28,7 +28,7 @@ const detail = ref<TlsReportDeliveryDetail | null>(null)
 let loadVersion = 0
 let detailVersion = 0
 
-const canManage = computed(() => can('queue.manage'))
+const canManage = computed(() => can('queue.manage', '*'))
 const pageCount = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSize)))
 const statusItems = [
   { title: '全部状态', value: null },

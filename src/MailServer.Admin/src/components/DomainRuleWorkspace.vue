@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useConfirmation } from '../lib/useConfirmation'
 import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import PageHeader from './PageHeader.vue'
@@ -43,27 +44,6 @@ interface RuleAction {
   values: string[]
 }
 
-interface PreviewOutcome {
-  name: string
-  matchMode: 'All' | 'Any'
-  isEnabled: boolean
-  matched: boolean
-  conditions: Array<RuleCondition & { matched: boolean }>
-  actions: RuleAction[]
-}
-
-interface RulePreview {
-  current: PreviewOutcome | null
-  draft: PreviewOutcome
-}
-
-interface PreviewSample {
-  id: string
-  internetMessageId: string | null
-  envelopeFrom: string
-  receivedAt: string
-}
-
 interface MailRule {
   id: string
   name: string
@@ -82,11 +62,11 @@ interface FolderCoverage {
   totalAccounts: number
 }
 
+const confirmAction = useConfirmation()
 const props = defineProps<{
   domainId: string
   domainName: string
   canManage: boolean
-  canPreview?: boolean
 }>()
 
 type SectionKey = 'incoming' | 'outgoing'
@@ -179,7 +159,7 @@ watch(() => editorDirty.value || saving.value, needsProtection => {
 
 function confirmDiscardDraft(message: string) {
   if (!editorDirty.value) return true
-  return globalThis.confirm(message)
+  return confirmAction(message)
 }
 
 /** 记录必须来自当前已加载的列表，避免用旧方向/旧域的对象发起写请求。 */
@@ -351,13 +331,13 @@ function closeEditor() {
   savedSnapshot = ''
 }
 
-function requestCloseEditor() {
+async function requestCloseEditor() {
   if (saving.value) return
   if (isCreatePage.value) {
     void router.replace(rulesLocation(activeSection.value))
     return
   }
-  if (!confirmDiscardDraft('当前规则还有未保存的修改，返回列表后将丢失。确定返回吗？')) return
+  if (!await confirmDiscardDraft('当前规则还有未保存的修改，返回列表后将丢失。确定返回吗？')) return
   closeEditor()
 }
 
@@ -411,8 +391,13 @@ function changeActionKind(action: RuleAction, kind: string) {
 
 const moveFolder = computed(() => actions.value.find(action => action.kind === 'MoveToFolder')?.values[0] ?? '')
 
-function editorPayload() {
-  return {
+async function save() {
+  if (!props.canManage || !editorValid.value || saving.value) return
+  // 请求开始时固定目标域、规则 ID、方向与文案，避免保存期间切换页面后串写。
+  const domainId = props.domainId
+  const ruleId = editingId.value
+  const sectionTitle = currentSection.value.title
+  const payload = {
     name: draft.value.name.trim(),
     direction: direction.value,
     matchMode: draft.value.matchMode,
@@ -421,78 +406,6 @@ function editorPayload() {
     conditions: conditions.value.map(condition => ({ field: condition.field, operator: condition.operator, values: [...condition.values] })),
     actions: actions.value.map(action => ({ kind: action.kind, values: [...action.values] })),
   }
-}
-
-const sampleId = ref('')
-const recentSamples = ref<PreviewSample[] | null>(null)
-const samplesLoading = ref(false)
-const samplesError = ref('')
-const sampleOptions = computed(() => recentSamples.value?.map(sample => ({
-  title: `${sample.internetMessageId || sample.id} · ${sample.envelopeFrom || '空信封发件人'}`,
-  subtitle: new Date(sample.receivedAt).toLocaleString(),
-  value: sample.id,
-})) ?? [])
-const preview = ref<RulePreview | null>(null)
-const previewError = ref('')
-const previewing = ref(false)
-const previewKey = computed(() => JSON.stringify([props.domainId, editingId.value, editorOpen.value, sampleId.value, editorPayload()]))
-watch(previewKey, () => {
-  preview.value = null
-  previewError.value = ''
-})
-let sampleRequest = 0
-watch(editorOpen, () => {
-  sampleId.value = ''
-  sampleRequest++
-  recentSamples.value = null
-  samplesError.value = ''
-  samplesLoading.value = false
-})
-
-async function loadRecentSamples() {
-  if (samplesLoading.value) return
-  const request = ++sampleRequest
-  samplesLoading.value = true
-  samplesError.value = ''
-  try {
-    const response = await api<{ items: PreviewSample[] }>('/operations/messages?page=1&pageSize=20')
-    if (!unmounted && request === sampleRequest) recentSamples.value = response.items
-  } catch (cause) {
-    if (!unmounted && request === sampleRequest)
-      samplesError.value = cause instanceof Error ? cause.message : '邮件列表加载失败'
-  } finally {
-    if (request === sampleRequest) samplesLoading.value = false
-  }
-}
-
-async function runPreview() {
-  const messageId = sampleId.value.trim()
-  if (!editorValid.value || previewing.value || !/^[1-9]\d{0,18}$/.test(messageId)) return
-  const key = previewKey.value
-  preview.value = null
-  previewError.value = ''
-  previewing.value = true
-  try {
-    const response = await api<RulePreview>(`/domains/${props.domainId}/rules/preview`, {
-      method: 'POST',
-      body: jsonBody({ messageId, ruleId: editingId.value || null, draft: editorPayload() }),
-    })
-    if (!unmounted && key === previewKey.value) preview.value = response
-  } catch (cause) {
-    if (!unmounted && key === previewKey.value)
-      previewError.value = cause instanceof Error ? cause.message : '规则试运行失败'
-  } finally {
-    previewing.value = false
-  }
-}
-
-async function save() {
-  if (!editorValid.value || saving.value) return
-  // 请求开始时固定目标域、规则 ID、方向与文案，避免保存期间切换页面后串写。
-  const domainId = props.domainId
-  const ruleId = editingId.value
-  const sectionTitle = currentSection.value.title
-  const payload = editorPayload()
   saving.value = true
   try {
     if (ruleId) await api(`/domains/${domainId}/rules/${ruleId}`, { method: 'PUT', body: jsonBody(payload) })
@@ -533,7 +446,7 @@ async function toggleRule(rule: MailRule) {
 
 async function removeRule(rule: MailRule) {
   if (saving.value || loading.value || !isRuleInCurrentList(rule)) return
-  if (!globalThis.confirm(`确认删除规则「${rule.name}」？该操作不可撤销。`)) return
+  if (!await confirmAction(`确认删除规则「${rule.name}」？该操作不可撤销。`, { title: '删除邮件规则', accept: '确认删除', cancel: '取消' })) return
   const domainId = props.domainId
   saving.value = true
   try {
@@ -782,45 +695,6 @@ watch([activeSection, () => props.domainId, isCreatePage], () => {
           <p v-if="actionRowError(index)" class="editor-hint is-error">动作 {{ index + 1 }}：{{ actionRowError(index) }}</p>
           </div>
           <p v-if="actionPairError()" class="editor-hint is-error">{{ actionPairError() }}</p>
-        </div>
-
-        <div v-if="canPreview" class="editor-group mt-4">
-          <h3>规则试运行</h3>
-          <p class="editor-hint">使用样本邮件保存时的信封和原文，只评估当前编辑的规则。</p>
-          <v-btn v-if="recentSamples === null" class="mb-2" variant="text" :loading="samplesLoading"
-            @click="loadRecentSamples">选择最近邮件</v-btn>
-          <v-select v-else-if="sampleOptions.length" :model-value="sampleOptions.some(item => item.value === sampleId) ? sampleId : null"
-            :items="sampleOptions" :item-props="item => ({ subtitle: item.subtitle })" label="最近邮件"
-            @update:model-value="value => { if (value) sampleId = value }" />
-          <p v-else class="editor-hint">暂无可选邮件</p>
-          <p v-if="samplesError" role="alert" class="editor-hint is-error">{{ samplesError }}</p>
-          <v-text-field v-model="sampleId" label="邮件记录 ID" inputmode="numeric" maxlength="19" hide-details />
-          <v-btn class="mt-2" variant="outlined" :loading="previewing"
-            :disabled="saving || !editorValid || !/^[1-9]\d{0,18}$/.test(sampleId.trim())"
-            @click="runPreview">试运行</v-btn>
-          <p v-if="previewError" role="alert" class="editor-hint is-error">{{ previewError }}</p>
-          <div v-if="preview" class="mt-3" aria-live="polite">
-            <template v-for="entry in [{ label: '已保存规则', result: preview.current }, { label: '草稿规则', result: preview.draft }]" :key="entry.label">
-              <section v-if="entry.result" class="mb-3">
-                <h4>{{ entry.label }} · {{ entry.result.name }}</h4>
-                <p>{{ entry.result.isEnabled ? '已启用' : '已停用' }} · {{ entry.result.matchMode === 'All' ? '匹配全部' : '匹配任一' }} · {{ entry.result.matched ? '条件命中' : '条件未命中' }}</p>
-                <ol class="ms-5">
-                  <li v-for="(condition, index) in entry.result.conditions" :key="index">
-                    {{ condition.matched ? '命中' : '未命中' }} · {{ ruleConditionSummary(condition) }}
-                  </li>
-                </ol>
-                <template v-if="entry.result.actions.length">
-                  <p>拟执行动作</p>
-                  <ol class="ms-5">
-                    <li v-for="(action, index) in entry.result.actions" :key="index">
-                      {{ ruleActionLabel(action.kind, direction) }}<template v-if="action.values.length"> · {{ action.values.join('、') }}</template>
-                    </li>
-                  </ol>
-                </template>
-                <p v-else>无拟执行动作</p>
-              </section>
-            </template>
-          </div>
         </div>
 
         <div class="editor-actions">

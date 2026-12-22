@@ -68,9 +68,28 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
         }
     }
 
-    public override void Dispose() { _logs?.Dispose(); _logs = null; AtomicQuotaUpdates = false; base.Dispose(); }
+    internal FileStream? LoginCacheLock { get; set; }
+    internal bool HoldLoginCacheLockForTransaction { get; set; }
+
+    internal void ReleaseLoginCacheLock()
+    {
+        LoginCacheLock?.Dispose();
+        LoginCacheLock = null;
+        HoldLoginCacheLockForTransaction = false;
+    }
+
+    public override void Dispose()
+    {
+        ReleaseLoginCacheLock();
+        _logs?.Dispose();
+        _logs = null;
+        AtomicQuotaUpdates = false;
+        base.Dispose();
+    }
+
     public override async ValueTask DisposeAsync()
     {
+        ReleaseLoginCacheLock();
         if (_logs is not null) await _logs.DisposeAsync();
         _logs = null;
         AtomicQuotaUpdates = false;
@@ -97,6 +116,19 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
                 {
                     if (entry.Entity is StoredMessage message) message.SourceTraceId ??= PerformanceTelemetry.TraceId;
                     if (entry.Entity is DeliveryJob job) job.SourceTraceId ??= PerformanceTelemetry.TraceId ?? job.Message?.SourceTraceId;
+                }
+                // Retire sessions in the same save, including when an account is disabled then re-enabled.
+                var revoked = entries.Where(e => e.Entity is MailAccount && e.State == EntityState.Modified &&
+                    new[] { "PasswordHash", "IsEnabled", "LocalPart", "DomainId", "DeletedAt" }.Any(p => e.Property(p).IsModified))
+                    .Select(e => ((MailAccount)e.Entity).Id).ToArray();
+                var domains = entries.Where(e => e.Entity is MailDomain && e.State == EntityState.Modified &&
+                    new[] { "Name", "IsActive", "DeletedAt" }.Any(p => e.Property(p).IsModified))
+                    .Select(e => ((MailDomain)e.Entity).Id).ToArray();
+                if (revoked.Length != 0 || domains.Length != 0)
+                {
+                    var targets = Accounts.IgnoreQueryFilters().Where(x => revoked.Contains(x.Id) || domains.Contains(x.DomainId)).Select(x => x.Id);
+                    MailInteractions.RemoveRange(await MailInteractions.Where(x => x.Kind == "webmail-session-v1" &&
+                        targets.Contains(x.AccountId)).ToListAsync(cancellationToken));
                 }
                 routingChanged = entries.Any(entry =>
                     entry.Entity switch
@@ -152,6 +184,7 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
     public DbSet<DomainCertificate> DomainCertificates => Set<DomainCertificate>();
     public DbSet<DomainDnsSettings> DomainDnsSettings => Set<DomainDnsSettings>();
     public DbSet<MailAccount> Accounts => Set<MailAccount>();
+    public DbSet<SharedMailboxMember> SharedMailboxMembers => Set<SharedMailboxMember>();
     public DbSet<MailAlias> Aliases => Set<MailAlias>();
     public DbSet<MailRule> MailRules => Set<MailRule>();
     public DbSet<MailRuleCondition> MailRuleConditions => Set<MailRuleCondition>();
@@ -165,6 +198,8 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
     public DbSet<MessageSearchRecord> MessageSearchRecords => Set<MessageSearchRecord>();
     public DbSet<MessageFetchMetadata> MessageFetchMetadata => Set<MessageFetchMetadata>();
     public DbSet<MailboxMessage> MailboxMessages => Set<MailboxMessage>();
+    public DbSet<AcceptedEvent> AcceptedEvents => Set<AcceptedEvent>();
+    public DbSet<MailInteraction> MailInteractions => Set<MailInteraction>();
     public DbSet<BounceNotification> BounceNotifications => Set<BounceNotification>();
     public DbSet<DeliveryJob> DeliveryJobs => Set<DeliveryJob>();
     public DbSet<DeliveryAttempt> DeliveryAttempts => Logs.Set<DeliveryAttempt>();
@@ -194,6 +229,23 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<AcceptedEvent>(entity =>
+        {
+            entity.ToTable("smtp_accepted_events");
+            entity.HasKey(x => x.MessageId);
+            entity.Property(x => x.MessageId).ValueGeneratedNever();
+            entity.HasIndex(x => new { x.Due, x.MessageId });
+        });
+        modelBuilder.Entity<MailInteraction>(entity =>
+        {
+            entity.ToTable("mail_interactions");
+            entity.HasKey(x => x.Key);
+            entity.Property(x => x.Key).HasMaxLength(64);
+            entity.Property(x => x.Version).IsConcurrencyToken();
+            entity.Property(x => x.Kind).HasMaxLength(32);
+            entity.HasIndex(x => new { x.AccountId, x.Kind });
+            entity.HasOne<MailAccount>().WithMany().HasForeignKey(x => x.AccountId).OnDelete(DeleteBehavior.Cascade);
+        });
         modelBuilder.Entity<StoredMessage>().Property(x => x.SourceTraceId).HasMaxLength(32);
         modelBuilder.Entity<DeliveryJob>().Property(x => x.SourceTraceId).HasMaxLength(32);
         if (Database.IsSqlite())
@@ -335,6 +387,19 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
             entity.HasIndex(x => x.DeletedAt);
             entity.HasOne(x => x.Domain).WithMany().HasForeignKey(x => x.DomainId).OnDelete(DeleteBehavior.Cascade);
             entity.HasQueryFilter(x => x.DeletedAt == null);
+        });
+
+        modelBuilder.Entity<SharedMailboxMember>(entity =>
+        {
+            entity.ToTable("shared_mailbox_members");
+            entity.HasKey(x => new { x.SharedAccountId, x.MemberAccountId });
+            entity.HasOne(x => x.SharedAccount).WithMany()
+                .HasForeignKey(x => new { x.SharedAccountId, x.DomainId })
+                .HasPrincipalKey(x => new { x.Id, x.DomainId }).OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne(x => x.MemberAccount).WithMany()
+                .HasForeignKey(x => new { x.MemberAccountId, x.DomainId })
+                .HasPrincipalKey(x => new { x.Id, x.DomainId }).OnDelete(DeleteBehavior.Cascade);
+            entity.HasQueryFilter(x => x.SharedAccount.DeletedAt == null && x.MemberAccount.DeletedAt == null);
         });
 
         modelBuilder.Entity<MailAlias>(entity =>
@@ -562,6 +627,9 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
             entity.HasIndex(x => new { x.MailboxId, x.Uid }).IsUnique();
             entity.HasIndex(x => x.DeletedAt);
             entity.HasIndex(x => x.ScheduledDeleteAt);
+            entity.HasIndex(x => new { x.MailboxId, x.DeletedAt, x.InternalDate, x.Id }).HasDatabaseName("ix_folder_page");
+            entity.HasIndex(x => new { x.MailboxId, x.DeletedAt, x.Uid }).HasDatabaseName("ix_folder_active_uid");
+            entity.HasIndex(x => new { x.MailboxId, x.ModSeq }).HasDatabaseName("ix_folder_changes");
             entity.Property(x => x.Flags).HasMaxLength(512);
             entity.HasOne(x => x.Mailbox).WithMany().HasForeignKey(x => x.MailboxId).OnDelete(DeleteBehavior.Cascade);
             entity.HasOne(x => x.Message).WithMany().HasForeignKey(x => x.MessageId).OnDelete(DeleteBehavior.Restrict);
@@ -583,7 +651,8 @@ public sealed class MailDbContext(DbContextOptions<MailDbContext> options, Local
             entity.ToTable("delivery_jobs");
             entity.HasKey(x => x.Id);
             entity.HasIndex(x => x.MessageId);
-            entity.HasIndex(x => new { x.Status, x.NextAttemptAt });
+            entity.HasIndex(x => new { x.Status, x.NextAttemptAt, x.CreatedAt }).HasDatabaseName("ix_delivery_ready");
+            entity.HasIndex(x => new { x.Status, x.LeaseUntil }).HasDatabaseName("ix_delivery_expired");
             entity.Property(x => x.Status).HasConversion<string>().HasMaxLength(32);
             entity.Property(x => x.Sender).HasMaxLength(320);
             entity.Property(x => x.Recipient).HasMaxLength(320);

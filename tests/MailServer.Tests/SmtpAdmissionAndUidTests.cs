@@ -15,6 +15,7 @@ using Xunit;
 
 namespace MailServer.Tests;
 
+[Collection("Shared MySQL acceptance database")]
 public sealed class SmtpAdmissionAndUidTests
 {
     [Fact]

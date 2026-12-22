@@ -15,7 +15,7 @@ public sealed class MessageSearchBackfillService(
     IOptions<MessageSearchOptions> options,
     ILogger<MessageSearchBackfillService> logger,
     ResourceRuntime? resources = null,
-    SearchBackfillWakeSignal? wake = null) : BackgroundService
+    SearchBackfillWakeSignal? wake = null, MailDiskCache? disk = null) : BackgroundService
 {
     public const int ParserVersion = 2;
     private const string CursorKey = "internal.search.backfill.cursor.v2";
@@ -103,6 +103,7 @@ public sealed class MessageSearchBackfillService(
                         if (!await db.MessageSearchRecords.AnyAsync(x => x.MessageId == record.MessageId, stoppingToken))
                             throw;
                     }
+                    disk?.TextIndex.Add(record, message.ContentKey);
                     if (message.FromScan)
                     {
                         // The record (including its retry state) is durable before advancing the cursor.
@@ -119,7 +120,14 @@ public sealed class MessageSearchBackfillService(
                     checkpoint = await db.SystemSettings.SingleOrDefaultAsync(x => x.Key == CursorKey, stoppingToken);
                     if (checkpoint is not null) { checkpoint.Value = ""; await db.SaveChangesAsync(stoppingToken); }
                 }
-                var delay = messages.Count == 0 ? TimeSpan.FromSeconds(30)
+                var warming = false;
+                if (messages.Count == 0 && disk != null)
+                {
+                    using var permit = resources?.LargeMime.TryAcquire();
+                    if (resources == null || permit != null)
+                        warming = await disk.TextIndex.WarmAsync(db, stoppingToken);
+                }
+                var delay = messages.Count == 0 && !warming ? TimeSpan.FromSeconds(30)
                     : TimeSpan.FromSeconds(Math.Clamp(options.Value.BackfillDelaySeconds, 1, 60));
                 // Only empty polling can be expedited; the nonempty batch pacing remains mandatory.
                 if (messages.Count == 0 && wake is not null) await wake.WaitForChangeAsync(observedWake, delay, stoppingToken);

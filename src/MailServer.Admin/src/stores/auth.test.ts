@@ -11,6 +11,18 @@ describe('permission scope', () => {
     expect(auth.can('queue.manage')).toBe(false)
     expect(auth.can('dashboard.read')).toBe(false)
   })
+  it('keeps queue management and global reports separate from scoped history', () => {
+    const auth = useAuthStore()
+    auth.permissions.domainPermissions = { 'queue.read': ['1'], 'queue.manage': ['2'] }
+    expect(auth.can('queue.read')).toBe(true)
+    expect(auth.can('queue.read', '2')).toBe(true)
+    expect(auth.can('queue.manage', '1')).toBe(false)
+    expect(auth.can('queue.read', '3')).toBe(false)
+    expect(auth.canAllDomains('queue.read')).toBe(false)
+    auth.permissions.allDomainPermissions = ['queue.manage']
+    expect(auth.canAllDomains('queue.read')).toBe(true)
+  })
+
   it('clearSession wipes the session and every permission without a network call', () => {
     const auth = useAuthStore()
     auth.session = { id: 'admin', userName: 'admin' }

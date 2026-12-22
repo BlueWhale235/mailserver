@@ -16,7 +16,7 @@
   "Storage": {
     "Provider": "File",
     "RootPath": "data/messages",
-    "MaximumMessageBytes": 52428800
+    "MaximumMessageBytes": 52430848
   },
   "SecurityAssets": {
     "RootPath": "security-assets"
@@ -35,6 +35,11 @@
     "SentCopyGraceSeconds": 60,
     "SentCopyDeduplicationMinutes": 15
   },
+  "MailCache": {
+    "MetadataSlots": 32768,
+    "FileSlots": 1024,
+    "SearchMiB": 128
+  },
   "ConfigurationCache": {
     "Enabled": true,
     "SizeLimitBytes": 4194304,
@@ -44,6 +49,14 @@
     "MaximumConcurrentLoads": 2,
     "RuleFallbackBatchSize": 64,
     "ProcessStaleSeconds": 90
+  },
+  "WebmailGrpc": {
+    "Enabled": false,
+    "CredentialMinutes": 15,
+    "IdleMinutes": 480,
+    "SessionDays": 7,
+    "RememberDays": 30,
+    "MaxSessions": 10
   },
   "AccountLoginCache": {
     "TtlSeconds": 30
@@ -90,6 +103,7 @@
     "MaximumWaitingMessages": 128,
     "HostName": "mail.localhost",
     "CommandTimeoutSeconds": 300,
+    "VerifyInboundAuthentication": true,
     "MaximumRecipients": 100,
     "MaximumMessageBytes": 52428800,
     "Endpoints": [
@@ -165,6 +179,7 @@
   "Delivery": {
     "BatchSize": 20,
     "LeaseSeconds": 120,
+    "RetryLifetimeHours": 120,
     "MaximumAttempts": 12,
     "PollIntervalSeconds": 5
   },

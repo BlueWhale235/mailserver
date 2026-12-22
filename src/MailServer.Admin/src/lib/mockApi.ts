@@ -1,4 +1,5 @@
 import { inspectFirewallInput } from './firewallInput'
+import { previewOperations, previewMessageDownload, previewTraffic, seedHistory } from './operationsMock'
 import type { DomainCertificateInspection } from './domainCertificate'
 import { domainNameError, normalizeDomainName } from './domainName'
 
@@ -302,11 +303,9 @@ interface MockPluginConfiguration {
   values: Array<{ key: string; value: string | number | boolean | string[] | null; hasSecret: boolean }>
 }
 
-const previewStorageKey = 'mailserver-admin-preview'
-let previewMode = import.meta.env.DEV && (
-  new globalThis.URLSearchParams(globalThis.location.search).get('preview') === '1'
-  || globalThis.sessionStorage.getItem(previewStorageKey) === '1')
-const now = new Date('2026-09-18T12:30:00Z')
+export { enablePreviewMode, isPreviewMode } from './previewMode'
+const now = new Date()
+const iso = (minutes: number) => new Date(now.getTime() + minutes * 60_000).toISOString()
 let previewSession = true
 let previewFirewall = [{ id: 'e548a192-5f60-4798-af3f-fae386ca52b1', cidr: '192.0.2.0/24', note: '演示拦截规则', isEnabled: true }]
 const previewPermissionCatalog = [
@@ -335,8 +334,8 @@ const previewPermissionCatalog = [
     { code: 'audit.read', name: '审计日志只读', description: '查看与导出全局审计日志。', groupKey: 'system', supportsDomainScope: false },
     { code: 'firewall.read', name: '防火墙只读', description: '查看防火墙规则。', groupKey: 'system', supportsDomainScope: false },
     { code: 'firewall.manage', name: '防火墙管理', description: '创建、编辑和删除防火墙规则。', groupKey: 'system', supportsDomainScope: false },
-    { code: 'queue.read', name: '投递队列只读', description: '查看外发投递队列与诊断。', groupKey: 'system', supportsDomainScope: false },
-    { code: 'queue.manage', name: '投递队列管理', description: '重试或删除投递任务。', groupKey: 'system', supportsDomainScope: false },
+    { code: 'queue.read', name: '投递队列只读', description: '查看外发投递队列与诊断。', groupKey: 'system', supportsDomainScope: true },
+    { code: 'queue.manage', name: '投递队列管理', description: '重试或删除投递任务。', groupKey: 'system', supportsDomainScope: true },
     { code: 'settings.read', name: '系统设置只读', description: '查看系统设置和通知模板。', groupKey: 'system', supportsDomainScope: false },
     { code: 'settings.manage', name: '系统设置管理', description: '修改系统设置和通知模板。', groupKey: 'system', supportsDomainScope: false },
     { code: 'dns.read', name: 'DNS 诊断只读', description: '执行并查看 DNS 诊断。', groupKey: 'system', supportsDomainScope: false },
@@ -358,7 +357,7 @@ const previewAdminGrants: Record<string, MockPermissionGrant[]> = {
   'd25d8438-3d40-4696-83da-101d142b2aa1': [{ permissionCode: '*', resourceType: '', resourceKey: '' }],
   '7c631894-68c7-4f18-bd67-31b38dc73002': [
     { permissionCode: 'domain.manage', resourceType: 'domain', resourceKey: '*' },
-    { permissionCode: 'queue.manage', resourceType: '', resourceKey: '' },
+    { permissionCode: 'queue.manage', resourceType: 'domain', resourceKey: '*' },
     { permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' },
   ],
   '3f4a48c5-bb90-485c-82c3-48b9dca3e903': [
@@ -396,7 +395,7 @@ let previewApiKeys: MockApiKey[] = [
 const previewApiKeyGrants: Record<string, MockPermissionGrant[]> = {
   'de90c87a-bc83-437a-86c4-61c1c28ccb01': [
     { permissionCode: 'dashboard.read', resourceType: '', resourceKey: '' },
-    { permissionCode: 'queue.read', resourceType: '', resourceKey: '' },
+    { permissionCode: 'queue.read', resourceType: 'domain', resourceKey: '*' },
   ],
   'de90c87a-bc83-437a-86c4-61c1c28ccb02': [
     { permissionCode: 'settings.read', resourceType: '', resourceKey: '' },
@@ -514,6 +513,7 @@ const previewSettings: Record<string, Record<string, unknown>> = {
     imap: { perMinute: 60, burst: 20, maximumConcurrent: 20 },
     maximumTrackedSources: 4096, tlsHandshakeSeconds: 10, preAuthenticationSeconds: 120,
   },
+  '/settings/cache/account-login': { ttlSeconds: 30, supported: true },
   '/settings/local-logs': { machine: '本机预览', path: 'data/logs.db', retentionDays: 30, failedWrites: 0, lastError: null },
   '/settings/delivery': { batchSize: 20, leaseSeconds: 120, maximumAttempts: 5, pollIntervalSeconds: 5 },
   '/settings/smtp': { commandTimeoutSeconds: 300 },
@@ -533,13 +533,12 @@ const previewSettings: Record<string, Record<string, unknown>> = {
     values: { cacheBytes: 8388608, entryBytes: 1048576, deliveryConcurrency: 2, smtpConnections: 16,
       imapConnections: 32, versionPollSeconds: 3, absoluteRefreshSeconds: 60, maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64 },
     profiles: [
-      { id: '512mb', label: '极小 · 512 MB', cacheBytes: 4194304, entryBytes: 524288, deliveryConcurrency: 1, smtpConnections: 8, imapConnections: 16 },
-      { id: '1gb', label: '小型 · 1 GB', cacheBytes: 8388608, entryBytes: 1048576, deliveryConcurrency: 2, smtpConnections: 16, imapConnections: 32 },
-      { id: '2gb', label: '轻量 · 2 GB', cacheBytes: 16777216, entryBytes: 2097152, deliveryConcurrency: 4, smtpConnections: 32, imapConnections: 64 },
-      { id: '4gb', label: '标准 · 4 GB', cacheBytes: 33554432, entryBytes: 4194304, deliveryConcurrency: 8, smtpConnections: 64, imapConnections: 128 },
-      { id: '8gb', label: '增强 · 8 GB', cacheBytes: 67108864, entryBytes: 8388608, deliveryConcurrency: 16, smtpConnections: 1024, imapConnections: 256 },
-      { id: '16gb', label: '大型 · 16 GB', cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 2048, imapConnections: 512 },
-      { id: '32gb', label: '超大型 · 32 GB', cacheBytes: 268435456, entryBytes: 33554432, deliveryConcurrency: 64, smtpConnections: 4096, imapConnections: 1024 },
+      { id: '512mb', label: '极小（512 MB）', cacheBytes: 4194304, entryBytes: 524288, deliveryConcurrency: 1, smtpConnections: 8, imapConnections: 16 },
+      { id: '1gb', label: '小型（1 GB）', cacheBytes: 8388608, entryBytes: 1048576, deliveryConcurrency: 2, smtpConnections: 16, imapConnections: 32 },
+      { id: '2gb', label: '轻量（2 GB）', cacheBytes: 16777216, entryBytes: 2097152, deliveryConcurrency: 4, smtpConnections: 32, imapConnections: 64 },
+      { id: '4gb', label: '标准（4 GB）', cacheBytes: 33554432, entryBytes: 4194304, deliveryConcurrency: 8, smtpConnections: 64, imapConnections: 128 },
+      { id: '8gb', label: '增强（8 GB）', cacheBytes: 67108864, entryBytes: 8388608, deliveryConcurrency: 16, smtpConnections: 128, imapConnections: 256 },
+      { id: '16gb', label: '大型（16 GB 以上）', cacheBytes: 134217728, entryBytes: 16777216, deliveryConcurrency: 32, smtpConnections: 256, imapConnections: 512 },
     ],
   },
   '/settings/message-templates': { senderDisplayName: '邮件投递系统', permanentFailureSubject: '邮件投递失败', permanentFailureBody: '<p>收件人：{recipient}</p><p>失败原因：{reason}</p>', retryExhaustedSubject: '邮件重试次数已用尽', retryExhaustedBody: '<p>向 {recipient} 投递已尝试 {attempts} 次。</p><p>{reason}</p>', quotaExceededSubject: '邮件投递失败：收件方容量超限', quotaExceededBody: '<p>收件人：{recipient}</p><p>{reason}</p><p>请您手动联系收件人，请其清理邮箱或增加容量后再重新发送邮件。</p>' },
@@ -618,35 +617,34 @@ let previewRecycle: MockRecycleBinItem[] = [
   {
     queueId: 'cf704ce9-cb1c-49ac-b4ec-01ac06aaf801', resourceType: 'MailboxMessage', resourceId: '60a9ad2c-9c08-4a9a-9a18-a8ebca920101',
     displayName: 'billing@northwind.cn / Sent / UID 48291', estimatedBytes: 18_874_368,
-    sender: 'orders@example.net', subject: '九月订单确认', receivedAt: '2026-09-17T08:20:00Z',
-    deletedAt: '2026-09-17T08:24:00Z', purgeAfter: '2026-09-19T08:24:00Z', status: 'Pending',
+    sender: 'orders@example.net', subject: '九月订单确认', receivedAt: iso(-94),
+    deletedAt: iso(-90), purgeAfter: iso(2 * 1440 - 90), status: 'Pending',
   },
   {
-    queueId: 'd23f11a8-8c67-47b1-90be-d22c62d7f802', resourceType: 'Domain', resourceId: '9e8fef40-335f-4d7a-a6c5-7379bb9aa404',
-    displayName: 'archive.example', estimatedBytes: 60_129_542_144,
-    deletedAt: '2026-09-12T03:18:00Z', purgeAfter: '2026-10-12T03:18:00Z', status: 'Pending',
+    queueId: 'd23f11a8-8c67-47b1-90be-d22c62d7f802', resourceType: 'Domain', resourceId: '9e8fef40-335f-4d7a-a6c5-7379bb9aa405',
+    displayName: 'legacy.example', estimatedBytes: 60_129_542_144,
+    deletedAt: iso(-6 * 1440), purgeAfter: iso(24 * 1440), status: 'Pending',
   },
   {
     queueId: 'a86c480b-3777-42bb-bbbd-8df202e2f803', resourceType: 'Account', resourceId: '60a9ad2c-9c08-4a9a-9a18-a8ebca920103',
     displayName: 'retired@northwind.cn', estimatedBytes: 4_294_967_296,
-    deletedAt: '2026-09-14T08:00:00Z', purgeAfter: '2026-10-14T08:00:00Z', status: 'Pending',
+    deletedAt: iso(-4 * 1440), purgeAfter: iso(26 * 1440), status: 'Pending',
   },
   {
     queueId: '531f102d-e2a7-4235-bff7-f522ea70f804', resourceType: 'Mailbox', resourceId: '60a9ad2c-9c08-4a9a-9a18-a8ebca920104',
     displayName: 'support@acme-mail.com / Archive', estimatedBytes: 805_306_368,
-    deletedAt: '2026-09-03T01:12:00Z', purgeAfter: '2026-10-03T01:12:00Z', status: 'Failed',
+    deletedAt: iso(-31 * 1440), purgeAfter: iso(-1440), status: 'Failed',
   },
   {
     queueId: '98be027a-4fa6-421f-a546-98a90b1bf805', resourceType: 'ContentFile', resourceId: null,
     displayName: 'sha256:b4e6…7a12.eml', estimatedBytes: 7_340_032,
-    deletedAt: '2026-08-16T13:42:00Z', purgeAfter: '2026-09-15T13:42:00Z', status: 'Failed',
+    deletedAt: iso(-33 * 1440), purgeAfter: iso(-3 * 1440), status: 'Failed',
   },
 ]
-const iso = (minutes: number) => new Date(now.getTime() + minutes * 60_000).toISOString()
 
 const domains: MockDomain[] = [
-  { id: '9e8fef40-335f-4d7a-a6c5-7379bb9aa401', name: 'northwind.cn', mailHostName: 'mail.northwind.cn', isActive: true, dnsStatus: 'Healthy', dnsCheckedAt: iso(-18), hasCertificate: true, certificateNotAfter: '2027-02-18T00:00:00Z', accountCount: 84, quotaBytes: 1099511627776, usedBytes: 421336088576, createdAt: '2026-02-12T08:00:00Z' },
-  { id: '9e8fef40-335f-4d7a-a6c5-7379bb9aa402', name: 'acme-mail.com', mailHostName: 'mx.acme-mail.com', isActive: true, dnsStatus: 'Unhealthy', dnsCheckedAt: iso(-43), hasCertificate: true, certificateNotAfter: '2026-09-19T00:00:00Z', accountCount: 126, quotaBytes: 2199023255552, usedBytes: 751619276800, createdAt: '2026-03-20T08:00:00Z' },
+  { id: '9e8fef40-335f-4d7a-a6c5-7379bb9aa401', name: 'northwind.cn', mailHostName: 'mail.northwind.cn', isActive: true, dnsStatus: 'Healthy', dnsCheckedAt: iso(-18), hasCertificate: true, certificateNotAfter: iso(76 * 1440), accountCount: 54, quotaBytes: 1099511627776, usedBytes: 421336088576, createdAt: '2026-02-12T08:00:00Z' },
+  { id: '9e8fef40-335f-4d7a-a6c5-7379bb9aa402', name: 'acme-mail.com', mailHostName: 'mx.acme-mail.com', isActive: true, dnsStatus: 'Unhealthy', dnsCheckedAt: iso(-43), hasCertificate: true, certificateNotAfter: iso(-3 * 1440), accountCount: 126, quotaBytes: 2199023255552, usedBytes: 751619276800, createdAt: '2026-03-20T08:00:00Z' },
   { id: '9e8fef40-335f-4d7a-a6c5-7379bb9aa403', name: 'studio.dev', mailHostName: 'mail.studio.dev', isActive: true, dnsStatus: 'PendingConfiguration', hasCertificate: false, accountCount: 38, quotaBytes: 536870912000, usedBytes: 192199786496, createdAt: '2026-07-01T08:00:00Z' },
   { id: '9e8fef40-335f-4d7a-a6c5-7379bb9aa404', name: 'archive.example', mailHostName: 'mail.archive.example', isActive: false, dnsStatus: 'PendingConfiguration', hasCertificate: false, accountCount: 12, quotaBytes: 214748364800, usedBytes: 60129542144, createdAt: '2025-11-08T08:00:00Z' },
 ]
@@ -702,6 +700,36 @@ for (let index = 1; index <= 50; index++) {
   })
   target.aliasCount++
 }
+
+// Keep drill-down totals and per-domain filters consistent across the demo.
+for (const [domainIndex, domain] of domains.entries()) {
+  const accounts = domainAccounts[domain.id] ??= []
+  for (let i = accounts.length; i < domain.accountCount; i++) {
+    const suffix = String(i + 1).padStart(3, '0')
+    const localPart = ['hello', 'support', 'finance', 'sales', 'postmaster', 'notice', 'reports'][i] ?? 'member' + suffix
+    accounts.push({
+      id: '92528013824001' + domainIndex + suffix, address: localPart + '@' + domain.name,
+      isEnabled: domain.isActive && i % 13 !== 12, quotaBytes: 10_737_418_240,
+      usedBytes: 385_000_000 + (i * 987_000_000) % 9_800_000_000, createdAt: iso(-(i + 1) * 790), aliasCount: 0,
+    })
+  }
+  domain.usedBytes = accounts.reduce((sum, account) => sum + account.usedBytes, 0)
+  for (const row of accounts) row.aliasCount = (domainAliases[domain.id] ?? []).filter(alias => alias.targetAccountId === row.id).length
+}
+
+const previewCacheStats = [
+  { name: '账号登录', hits: 18241, misses: 246, errors: 0, items: 132 },
+  { name: '密码验证', hits: 4390, misses: 127, errors: 0, items: 89 },
+  { name: 'IMAP 元数据', hits: 12340, misses: 981, errors: 1, items: 642 },
+  { name: 'Webmail 邮件头', hits: 28710, misses: 1563, errors: 0, items: 2417 },
+  { name: '配置与路由', hits: 9724, misses: 68, errors: 0, items: 39 },
+]
+const previewSessions = Object.values(domainAccounts).flat().filter(account => account.isEnabled)
+  .slice(0, 6).map((account, index) => ({
+    address: account.address, accountId: account.id, id: String(201 + index),
+    deviceName: ['Edge · Windows', 'Safari · iPhone', 'Chrome · macOS', 'Chrome · Android', 'Firefox · Linux', 'Safari · iPad'][index],
+    created: iso(-450 - 170 * index), active: iso(-2 - 9 * index), expires: iso(1440 * 7 - 450 - 170 * index),
+  }))
 
 const domainRules: Record<string, MockDomainRule[]> = {
   '9e8fef40-335f-4d7a-a6c5-7379bb9aa401': [
@@ -1048,6 +1076,8 @@ const deliveryAttempts: Record<string, MockDeliveryAttempt[]> = {
   ],
 }
 
+seedHistory(deliveryJobs, deliveryAttempts)
+
 const tlsReportDeliveries: MockTlsReportDelivery[] = [
   { id: '16f1837d-40bd-4d64-a4b8-6782adb6a2ee', policyDomain: 'outlook.com', reportUri: 'mailto:tlsrpt@outlook.com', periodStart: iso(-48 * 60), periodEnd: iso(-24 * 60), status: 'Completed', attempts: 0, nextAttemptAt: iso(-22 * 60), completedAt: iso(-22 * 60), reportJson: JSON.stringify({ 'organization-name': 'MailServer', 'date-range': { 'start-datetime': iso(-48 * 60), 'end-datetime': iso(-24 * 60) }, 'contact-info': 'postmaster@northwind.cn', 'report-id': 'preview-outlook-20260917', policies: [{ policy: { 'policy-type': 'sts', 'policy-domain': 'outlook.com', 'mx-host': ['*.protection.outlook.com'] }, summary: { 'total-successful-session-count': 842, 'total-failure-session-count': 3 }, 'failure-details': [{ 'result-type': 'certificate-host-mismatch', 'failed-session-count': 3 }] }] }, null, 2) },
   { id: '8ca24f14-df4f-432b-959a-34576f964d25', policyDomain: 'gmail.com', reportUri: 'https://tlsrpt.google.com/report', periodStart: iso(-48 * 60), periodEnd: iso(-24 * 60), status: 'Completed', attempts: 0, nextAttemptAt: iso(-21 * 60), completedAt: iso(-21 * 60), reportJson: JSON.stringify({ 'organization-name': 'MailServer', 'report-id': 'preview-gmail-20260917', policies: [{ policy: { 'policy-type': 'sts', 'policy-domain': 'gmail.com' }, summary: { 'total-successful-session-count': 1210, 'total-failure-session-count': 0 }, 'failure-details': [] }] }, null, 2) },
@@ -1057,11 +1087,15 @@ const tlsReportDeliveries: MockTlsReportDelivery[] = [
 ]
 const tlsReportRetryKeys = new Map<string, string>()
 
-export function enablePreviewMode() {
-  previewMode = true
-  if (import.meta.env.DEV) globalThis.sessionStorage.setItem(previewStorageKey, '1')
+function previewExpiry(notAfter?: string) {
+  if (!notAfter) return null
+  const days = (Date.parse(notAfter) - Date.now()) / 86400000
+  if (days < 0) return 'Expired'
+  if (days <= 7) return 'Within7Days'
+  if (days <= 30) return 'Within30Days'
+  if (days <= 60) return 'Within60Days'
+  return 'Later'
 }
-export function isPreviewMode() { return import.meta.env.DEV && previewMode }
 
 /** 与后端 MailRuleService.ValidateActions / ValidateCondition 对齐：值去重、移动动作唯一、拒绝与转发互斥。 */
 function normalizePreviewRuleInput(
@@ -1139,6 +1173,20 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   if (path.split('?')[0] === '/quarantine/domains') return domains.map(domain => ({ id: domain.id, name: domain.name })) as T
   const url = new globalThis.URL(path, 'http://preview.local')
   const method = (init.method || 'GET').toUpperCase()
+  if (url.pathname.startsWith('/operations/')) return structuredClone(previewOperations(url, init, deliveryJobs, deliveryAttempts)) as T
+  if (url.pathname === '/settings/cache/runtime' && method === 'GET') return structuredClone(previewCacheStats) as T
+  if (url.pathname === '/settings/cache/authentication' && method === 'DELETE') {
+    for (const cache of previewCacheStats.slice(0, 2)) cache.items = 0
+    return undefined as T
+  }
+  if (url.pathname === '/settings/webmail-sessions' && method === 'GET')
+    return { devices: structuredClone(previewSessions), more: false } as T
+  if (url.pathname.startsWith('/settings/webmail-sessions/') && method === 'DELETE') {
+    const index = previewSessions.findIndex(row => url.pathname === '/settings/webmail-sessions/' + row.accountId + '/' + row.id)
+    if (index < 0) throw new Error('会话已失效')
+    previewSessions.splice(index, 1)
+    return undefined as T
+  }
   if (url.pathname === '/settings/relay/status')
     return { connected: false, activeStreams: 0, lastConnected: null, lastError: null, processes: [] } as T
   if (url.pathname === '/settings/relay/test' && method === 'POST')
@@ -1542,7 +1590,10 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
         const numbers = [input.maximumTrackedSources, input.tlsHandshakeSeconds, input.preAuthenticationSeconds]
         for (const key of ['smtpLogin', 'imapLogin']) {
           const group = input[key] as Record<string, unknown>
-          numbers.push(group.windowMinutes, group.maximumFailures, group.blockMinutes)
+          numbers.push(group.windowMinutes, group.maximumFailures)
+          if (!Number.isSafeInteger(group.blockMinutes) || Number(group.blockMinutes) < 0 || Number(group.blockMinutes) > 10080)
+            throw new Error('连接防护参数无效')
+          if (input.enabled === false) group.blockMinutes = 0
         }
         for (const key of ['smtpInbound', 'smtpSubmission', 'imap']) {
           const group = input[key] as Record<string, unknown>
@@ -1551,7 +1602,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
         if (!numbers.every(value => Number.isSafeInteger(value) && Number(value) > 0)
           || Number(input.maximumTrackedSources) < 128 || Number(input.maximumTrackedSources) > 65536)
           throw new Error('连接防护参数无效')
-        previewSettings[url.pathname] = input
+        previewSettings[url.pathname] = { ...input, enabled: true }
       } else if (url.pathname === '/settings/message-templates') {
         const senderName = String(input.senderDisplayName ?? '').trim()
         const permanentSubject = String(input.permanentFailureSubject ?? '').trim()
@@ -1589,6 +1640,10 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
           cacheBytes: profile.cacheBytes, entryBytes: profile.entryBytes, deliveryConcurrency: profile.deliveryConcurrency,
           smtpConnections: profile.smtpConnections, imapConnections: profile.imapConnections,
           versionPollSeconds: 3, absoluteRefreshSeconds: 60, maximumConcurrentLoads: 2, ruleFallbackBatchSize: 64 } }
+      } else if (url.pathname === '/settings/cache/account-login') {
+        const ttlSeconds = Number(input.ttlSeconds)
+        if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 31536000) throw new Error('缓存时间须为 1 至 31536000 秒。')
+        previewSettings[url.pathname] = { supported: true, ttlSeconds }
       } else if (url.pathname === '/settings/local-logs') {
         const days = Number(input.retentionDays)
         if (!Number.isInteger(days) || days < 1 || days > 3650) throw new Error('日志保留天数必须为 1～3650 天。')
@@ -1753,6 +1808,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     if (!item) throw new Error('回收站项目不存在或已被处理')
     if ((restoring && method !== 'POST') || (!restoring && method !== 'DELETE')) throw new Error('不支持的回收站操作')
     if (restoring && (item.resourceType === 'ContentFile' || !item.resourceId)) throw new Error('该资源不支持恢复，只能永久清理')
+    if (restoring && Date.parse(item.purgeAfter) <= Date.now()) throw new Error('保留期已结束，无法恢复')
 
     previewRecycle = previewRecycle.filter(candidate => candidate.queueId !== queueId)
     addPreviewAudit({
@@ -1771,14 +1827,14 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     return {
       domains: domains.length,
       accounts: domains.reduce((total, domain) => total + domain.accountCount, 0),
-      aliases: 47,
+      aliases: Object.values(domainAliases).reduce((sum, aliases) => sum + aliases.length, 0),
       pendingDeliveries: deliveryJobs.filter(job => job.status === 'Pending' || job.status === 'Deferred').length,
       failedDeliveries: deliveryJobs.filter(job => job.status === 'Failed').length,
       storedBytes: domains.reduce((total, domain) => total + domain.usedBytes, 0),
       directMxHealthyDomains: domains.filter(domain => domain.isActive && domain.dnsStatus === 'Healthy').length,
       directMxAttentionDomains: domains.filter(domain => domain.isActive && domain.dnsStatus === 'Unhealthy').length,
       directMxUncheckedDomains: domains.filter(domain => domain.isActive && domain.dnsStatus === 'PendingConfiguration').length,
-      expiringCertificates: domains.filter(domain => domain.certificateNotAfter?.startsWith('2026-09')).length,
+      expiringCertificates: domains.filter(domain => ['Expired', 'Within7Days', 'Within30Days'].includes(previewExpiry(domain.certificateNotAfter) ?? '')).length,
       deliveredLast24Hours: deliveryJobs.filter(job => job.status === 'Delivered').length,
       failedLast24Hours: deliveryJobs.filter(job => job.status === 'Failed').length,
       oldestPendingDeliveryAt: pending.map(job => job.createdAt).sort()[0] ?? null,
@@ -1804,19 +1860,7 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
   }
   if (url.pathname === '/overview/traffic') {
     const days = Number(url.searchParams.get('days')) === 7 ? 7 : 1
-    const now = Date.now()
-    const bucketCount = days === 1 ? 96 : 168
-    const duration = days * 86400000 / bucketCount
-    const buckets = Array.from({ length: bucketCount }, (_, index) => {
-      const from = now - (bucketCount - index) * duration
-      const daily = (1 + Math.sin(from / 86400000 * 2 * Math.PI)) / 2
-      const spike = Math.pow(Math.max(0, Math.cos(index * 0.19)), 20)
-      const incoming = Math.round(12 + 40 * daily + 95 * spike)
-      return { from: new Date(from).toISOString(), to: new Date(from + duration).toISOString(),
-        storedMessages: incoming, delivered: Math.round(incoming * 0.83),
-        temporaryFailures: Math.round(7 * spike), permanentFailures: Math.round(2 * spike) }
-    })
-    return { days, generatedAt: new Date(now).toISOString(), p95DeliveryMilliseconds: 1842, buckets } as T
+    return previewTraffic(days, deliveryJobs, deliveryAttempts) as T
   }
 
   if (url.pathname === '/permissions/domains/resolve') {
@@ -1834,11 +1878,17 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
     const search = url.searchParams.get('search')?.toLowerCase()
     const active = url.searchParams.get('isActive')
     const dnsStatus = url.searchParams.get('dnsStatus')
+    const hasCertificate = url.searchParams.get('hasCertificate')
+    const expiry = url.searchParams.get('expiry')
     const filtered = domains.filter(domain =>
       (!search || domain.name.includes(search) || domain.mailHostName.includes(search))
       && (active === null || domain.isActive === (active === 'true'))
+      && (hasCertificate === null || domain.hasCertificate === (hasCertificate === 'true'))
+      && (!expiry || expiry === 'Any' || previewExpiry(domain.certificateNotAfter) === expiry)
       && (!dnsStatus || domain.dnsStatus === dnsStatus))
-    return page(filtered.sort(byCreatedAt), Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
+    return page(filtered.sort(byCreatedAt).map(domain => ({
+      ...domain, dkimSelector: previewDkim[domain.id]?.selector, certificateIssuer: previewCertificates[domain.id]?.issuer,
+    })), Number(url.searchParams.get('page') || 1), Number(url.searchParams.get('pageSize') || 20)) as T
   }
 
   if (url.pathname === '/domains' && method === 'POST') {
@@ -2828,6 +2878,8 @@ export async function mockApi<T>(path: string, init: RequestInit = {}): Promise<
 export async function mockApiDownload(path: string, init: RequestInit = {}) {
   const url = new globalThis.URL(path, 'http://preview.local')
   const method = (init.method || 'GET').toUpperCase()
+  const operation = url.pathname.match(/^\/operations\/messages\/([^/]+)\/raw$/)
+  if (operation && method === 'GET') return previewMessageDownload(deliveryJobs, operation[1]!)
   const quarantineDownloadMatch = url.pathname.match(/^\/domains\/([^/]+)\/quarantine\/([^/]+)\/raw\/download$/)
   if (quarantineDownloadMatch && method === 'GET') {
     const entry = (domainQuarantine[quarantineDownloadMatch[1]!] ?? [])

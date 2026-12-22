@@ -24,7 +24,7 @@ public sealed partial class MailboxService(
     MailboxFolderManagementService? folderManagement = null,
     MailboxChangeSignal? mailboxChanges = null,
     IOptions<MessageSearchOptions>? searchOptions = null,
-    ResourceRuntime? resources = null) : IMailboxService
+    ResourceRuntime? resources = null, MailDiskCache? disk = null) : IMailboxService
 {
     private static long _lastUidValidity = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     // 同一邮箱的写操作需要串行化，避免 UIDNEXT、序号和 MODSEQ 在并发 IMAP 命令下错乱。
@@ -154,6 +154,21 @@ public sealed partial class MailboxService(
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var mailbox = await FindMailboxAsync(db, accountId, MailboxNames.Normalize(mailboxName), cancellationToken);
         return mailbox is null ? null : await SummarizeAsync(db, mailbox, cancellationToken);
+    }
+
+    public async Task<long> GetMailboxSizeAsync(long mailboxId, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.MailboxMessages.Where(x => x.MailboxId == mailboxId)
+            .SumAsync(x => x.Message.Size, cancellationToken);
+    }
+
+    public async Task<long> CountFlaggedMessagesAsync(long mailboxId, string flag, CancellationToken cancellationToken)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var token = $" {flag.ToLowerInvariant()} ";
+        return await db.MailboxMessages.LongCountAsync(x => x.MailboxId == mailboxId
+            && (" " + x.Flags.ToLower() + " ").Contains(token), cancellationToken);
     }
 
     public async Task<MailboxSummary> CreateAsync(long accountId, string mailboxName, CancellationToken cancellationToken)
@@ -341,26 +356,53 @@ public sealed partial class MailboxService(
         using var performance = PerformanceTelemetry.Stage("mailbox.snapshot");
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
-        var snapshot = await CreateSelectionAsync(db, mailboxId, sequenceSet, useUid, cancellationToken);
-        try { await transaction.CommitAsync(cancellationToken); return snapshot; }
+        var pending = new List<(string Key, Anchor Value)>();
+        var snapshot = await CreateSelectionAsync(db, mailboxId, sequenceSet, useUid, cancellationToken, disk, pending);
+        try
+        {
+            await transaction.CommitAsync(cancellationToken);
+            foreach (var item in pending) disk?.Put(item.Key, item.Value);
+            return snapshot;
+        }
         catch { await snapshot.DisposeAsync(); throw; }
     }
 
+    private sealed record Anchor(long Value);
     private static async Task<IMailboxSelectionSnapshot> CreateSelectionAsync(
-        MailDbContext db, long mailboxId, string sequenceSet, bool useUid, CancellationToken cancellationToken)
+        MailDbContext db, long mailboxId, string sequenceSet, bool useUid, CancellationToken cancellationToken,
+        MailDiskCache? cache = null, List<(string Key, Anchor Value)>? pending = null)
     {
         var baseQuery = db.MailboxMessages.AsNoTracking().Where(x => x.MailboxId == mailboxId);
-        var maximumUid = await baseQuery.MaxAsync(x => (long?)x.Uid, cancellationToken) ?? 0;
-        var maximum = useUid ? maximumUid : await baseQuery.LongCountAsync(cancellationToken);
+        // Only read-only snapshots may use hints. STORE/MOVE/EXPUNGE always resolve against live rows.
+        var version = cache == null || !db.Database.IsRelational() ? null :
+            await db.Mailboxes.Where(m => m.Id == mailboxId)
+                .Select(m => new { m.UidValidity, m.UidNext, m.HighestModSeq, m.MessageCount,
+                    Maximum = db.MailboxMessages.Where(x => x.MailboxId == m.Id).Max(x => (long?)x.Uid) ?? 0 })
+                .SingleOrDefaultAsync(cancellationToken);
+        var maximumUid = version?.Maximum ?? await baseQuery.MaxAsync(x => (long?)x.Uid, cancellationToken) ?? 0;
+        var prefix = version == null || maximumUid < 256 ? null :
+            $"rank1:{db.Database.GetDbConnection().DataSource}:{db.Database.GetDbConnection().Database}:{mailboxId}:{version.UidValidity}:{version.UidNext}:{version.HighestModSeq}:{version.MessageCount}:{maximumUid}";
+        var maximum = useUid ? maximumUid : version?.MessageCount ?? await baseQuery.LongCountAsync(cancellationToken);
         var ranges = SequenceSet.MergeRanges(SequenceSet.ParseRanges(sequenceSet, maximum));
         var snapshot = new MailboxSelectionSnapshot();
         try
         {
             if (useUid)
             {
+                var ranks = prefix == null ? null : cache!.Read<Anchor>(ranges.Take(128).Select(r => $"{prefix}:u:{r.Start}"));
+                var populate = 8;
                 foreach (var (start, end) in ranges)
                 {
-                    var sequence = await baseQuery.LongCountAsync(x => x.Uid < start, cancellationToken);
+                    var key = $"{prefix}:u:{start}";
+                    long sequence;
+                    if (start <= 1) sequence = 0;
+                    else if (ranks?.GetValueOrDefault(key) is { } rank && rank.Value >= 0 && rank.Value <= version!.MessageCount)
+                        sequence = rank.Value;
+                    else
+                    {
+                        sequence = await baseQuery.LongCountAsync(x => x.Uid < start, cancellationToken);
+                        if (prefix != null && populate-- > 0) pending?.Add((key, new Anchor(sequence)));
+                    }
                     var lastUid = start == long.MinValue ? long.MinValue : start - 1;
                     while (true)
                     {
@@ -394,6 +436,19 @@ public sealed partial class MailboxService(
                 var lastUid = long.MinValue;
                 var maximumSequence = ranges[^1].End;
                 long sequence = 0;
+                var skip = (Math.Min(maximum, ranges[0].Start) - 1) / 256 * 256;
+                if (prefix != null && skip is >= 256 and <= int.MaxValue)
+                {
+                    var key = $"{prefix}:s:{skip}";
+                    var anchor = cache!.Read<Anchor>([key]).GetValueOrDefault(key);
+                    if (anchor is null || anchor.Value <= 0 || anchor.Value >= maximumUid)
+                    {
+                        anchor = new Anchor(await baseQuery.OrderBy(x => x.Uid).Skip((int)skip - 1)
+                            .Select(x => x.Uid).FirstOrDefaultAsync(cancellationToken));
+                        if (anchor.Value > 0) pending?.Add((key, anchor));
+                    }
+                    if (anchor.Value > 0) { lastUid = anchor.Value; sequence = skip; }
+                }
                 while (sequence < maximumSequence)
                 {
                     var page = await baseQuery.Where(x => x.Uid > lastUid && x.Uid <= maximumUid)
@@ -438,6 +493,17 @@ public sealed partial class MailboxService(
         CancellationToken cancellationToken)
     {
         var normalized = criteria.Trim().ToUpperInvariant();
+        var uidCriterion = normalized.StartsWith("UID ", StringComparison.Ordinal);
+        if (uidCriterion || (normalized.Length > 0 && (char.IsAsciiDigit(normalized[0]) || normalized[0] == '*')))
+        {
+            var set = uidCriterion ? normalized[4..].TrimStart() : normalized;
+            if (!IsSearchNumberSet(set)) throw new FormatException("Invalid SEARCH number set.");
+            await using var selection = await CreateFetchSnapshotAsync(mailboxId, set, uidCriterion, cancellationToken);
+            var numbers = new List<long>();
+            await foreach (var item in selection.ReadAsync(cancellationToken))
+                numbers.Add(useUid ? item.Uid : item.Sequence);
+            return numbers;
+        }
         if (TryParseFlagSearch(normalized, out var flag, out var hasFlag))
         {
             await using var searchDb = await dbFactory.CreateDbContextAsync(cancellationToken);
@@ -457,7 +523,8 @@ public sealed partial class MailboxService(
         var headerNeedle = string.Empty;
         var bodyNeedle = string.Empty;
         var headerSearch = !dateSearch && TryParseHeaderSearch(criteria, out charset, out headerName, out headerNeedle);
-        var textSearch = !dateSearch && !headerSearch && TryParseTextSearch(criteria, out charset, out bodyNeedle);
+        var includeHeaders = false;
+        var textSearch = !dateSearch && !headerSearch && TryParseTextSearch(criteria, out charset, out bodyNeedle, out includeHeaders);
         if ((headerSearch || textSearch) && !IsSupportedSearchCharset(charset))
             throw new InvalidOperationException($"Unsupported search charset: {charset}.");
         var tokens = criteria.Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
@@ -486,31 +553,38 @@ public sealed partial class MailboxService(
         var normalizedNeedle = headerSearch ? NormalizeSearchText(headerNeedle)
             : textSearch ? NormalizeSearchText(bodyNeedle) : string.Empty;
         var matches = new List<long>();
-        var batch = new List<MailboxItem>(32);
+        using var fullText = textSearch && searchOptions?.Value.Enabled == true ? disk?.TextIndex.Find(normalizedNeedle) : null;
+        var batchSize = textSearch ? 16 : 32;
+        var batch = new List<MailboxItem>(batchSize);
         await foreach (var item in snapshot.ReadAsync(cancellationToken))
         {
             batch.Add(item);
-            if (batch.Count == 32) await ProcessBatchAsync();
+            if (batch.Count == batchSize) await ProcessBatchAsync();
         }
         if (batch.Count > 0) await ProcessBatchAsync();
         return matches;
 
         async Task ProcessBatchAsync()
         {
+            var bodyHits = fullText?.Resolve(batch);
             Dictionary<long, MessageSearchRecord> indexed = [];
             if ((headerSearch || textSearch) && searchOptions?.Value.Enabled == true)
             {
-                await using var searchDb = await dbFactory.CreateDbContextAsync(cancellationToken);
-                var storedIds = batch.Select(x => x.MessageId).Distinct().ToArray();
-                var query = searchDb.MessageSearchRecords.AsNoTracking().WhereIdIn(x => x.MessageId, storedIds);
-                var rows = headerSearch
-                    ? await query.Select(x => new MessageSearchRecord { MessageId = x.MessageId,
-                        ParserVersion = x.ParserVersion, Status = x.Status, Complete = x.Complete,
-                        Subject = x.Subject, HeadersJson = x.HeadersJson }).ToDictionaryAsync(x => x.MessageId, cancellationToken)
-                    : await query.Select(x => new MessageSearchRecord { MessageId = x.MessageId,
-                        ParserVersion = x.ParserVersion, Status = x.Status, Complete = x.Complete,
-                        Body = x.Body }).ToDictionaryAsync(x => x.MessageId, cancellationToken);
-                indexed = batch.Where(x => rows.ContainsKey(x.MessageId)).ToDictionary(x => x.Id, x => rows[x.MessageId]);
+                var storedIds = batch.Select(x => x.MessageId).Distinct()
+                    .Where(id => bodyHits == null || !bodyHits.TryGetValue(id, out var hit) || (!hit && includeHeaders)).ToArray();
+                if (storedIds.Length > 0)
+                {
+                    await using var searchDb = await dbFactory.CreateDbContextAsync(cancellationToken);
+                    var query = searchDb.MessageSearchRecords.AsNoTracking().WhereIdIn(x => x.MessageId, storedIds);
+                    var headersOnly = headerSearch || (includeHeaders && bodyHits != null && storedIds.All(bodyHits.ContainsKey));
+                    indexed = headersOnly
+                        ? await query.Select(x => new MessageSearchRecord { MessageId = x.MessageId,
+                            ParserVersion = x.ParserVersion, Status = x.Status, Complete = x.Complete,
+                            Subject = x.Subject, HeadersJson = x.HeadersJson }).ToDictionaryAsync(x => x.MessageId, cancellationToken)
+                        : await query.Select(x => new MessageSearchRecord { MessageId = x.MessageId,
+                            ParserVersion = x.ParserVersion, Status = x.Status, Complete = x.Complete,
+                            Body = x.Body, HeadersJson = includeHeaders ? x.HeadersJson : "{}" }).ToDictionaryAsync(x => x.MessageId, cancellationToken);
+                }
             }
             foreach (var item in batch)
             {
@@ -528,9 +602,10 @@ public sealed partial class MailboxService(
                 }
                 else if (headerSearch || textSearch)
                 {
-                    var indexMatch = indexed.TryGetValue(item.Id, out var record)
+                    var indexMatch = bodyHits != null && bodyHits.TryGetValue(item.MessageId, out var hit) && (hit || !includeHeaders)
+                        ? hit : indexed.TryGetValue(item.MessageId, out var record)
                         ? MatchIndexed(record, headerSearch, headerName, normalizedNeedle,
-                            searchOptions?.Value.UseCompleteHeaders ?? true) : null;
+                            searchOptions?.Value.UseCompleteHeaders ?? true, includeHeaders) : null;
                     if (indexMatch is not null) selected = indexMatch.Value;
                     else
                     {
@@ -547,11 +622,13 @@ public sealed partial class MailboxService(
                             selected = values.Any(value => NormalizeSearchText(UnfoldHeaderValue(value))
                                 .Contains(normalizedNeedle, StringComparison.Ordinal));
                         }
-                        else selected = TryMatchAsciiBody(message, normalizedNeedle, cancellationToken)
+                        else selected = (includeHeaders && message.Headers.Any(h =>
+                            MatchesSearchHeaderLine(h.Field, NormalizeSearchText(UnfoldHeaderValue(h.Value)), normalizedNeedle)))
+                            || (TryMatchAsciiBody(message, normalizedNeedle, cancellationToken)
                             ?? NormalizeSearchText(ExtractSearchableBody(message,
                                 searchOptions?.Value.CacheDecodedSearchBodies ?? true),
                                 searchOptions?.Value.UseAsciiSearchNormalization ?? true)
-                                .Contains(normalizedNeedle, StringComparison.Ordinal);
+                                .Contains(normalizedNeedle, StringComparison.Ordinal));
                     }
                 }
                 else if (flag.Length > 0)
@@ -563,13 +640,14 @@ public sealed partial class MailboxService(
     }
 
     private static bool? MatchIndexed(MessageSearchRecord record, bool headerSearch, string headerName, string needle,
-        bool useCompleteHeaders)
+        bool useCompleteHeaders, bool includeHeaders)
     {
         if (record.ParserVersion != MessageSearchBackfillService.ParserVersion
             || record.Status is not ("Ready" or "Incomplete" or "HeadersReady")) return null;
         bool found;
-        if (!headerSearch) found = record.Body.Contains(needle, StringComparison.Ordinal);
-        else if (headerName.Equals("SUBJECT", StringComparison.OrdinalIgnoreCase))
+        if (!headerSearch && record.Body.Contains(needle, StringComparison.Ordinal)) return true;
+        if (!headerSearch && !includeHeaders) return record.Complete ? false : null;
+        if (headerSearch && headerName.Equals("SUBJECT", StringComparison.OrdinalIgnoreCase))
             found = record.Subject.Contains(needle, StringComparison.Ordinal);
         else
         {
@@ -577,8 +655,9 @@ public sealed partial class MailboxService(
             try { headers = JsonSerializer.Deserialize<Dictionary<string, string[]>>(record.HeadersJson); }
             catch (JsonException) { return null; }
             found = headers is not null && headers.Any(pair =>
-                pair.Key.Equals(headerName, StringComparison.OrdinalIgnoreCase)
-                && pair.Value.Any(value => value.Contains(needle, StringComparison.Ordinal)));
+                includeHeaders ? pair.Value.Any(value => MatchesSearchHeaderLine(pair.Key, value, needle))
+                : pair.Key.Equals(headerName, StringComparison.OrdinalIgnoreCase)
+                    && pair.Value.Any(value => value.Contains(needle, StringComparison.Ordinal)));
         }
         return found || record.Complete || (headerSearch && useCompleteHeaders && record.Status == "HeadersReady")
             ? found : null;
@@ -666,10 +745,19 @@ public sealed partial class MailboxService(
             "SEEN" => ("\\Seen", true), "UNSEEN" => ("\\Seen", false),
             "DELETED" => ("\\Deleted", true), "UNDELETED" => ("\\Deleted", false),
             "FLAGGED" => ("\\Flagged", true), "UNFLAGGED" => ("\\Flagged", false),
+            "DRAFT" => ("\\Draft", true), "UNDRAFT" => ("\\Draft", false),
             "ANSWERED" => ("\\Answered", true), "UNANSWERED" => ("\\Answered", false),
             _ => (string.Empty, false)
         };
-        return flag.Length > 0;
+        if (flag.Length != 0) return true;
+        var split = normalized.IndexOf(' ');
+        if (split < 0 || normalized[..split] is not ("KEYWORD" or "UNKEYWORD")) return false;
+        var keyword = normalized[(split + 1)..].TrimStart();
+        if (keyword.Length == 0 || keyword.Any(c => c <= ' ' || c >= '\u007f' || "(){%*\"\\]".Contains(c)))
+            throw new FormatException("Expected a keyword atom.");
+        flag = keyword;
+        hasFlag = normalized[..split] == "KEYWORD";
+        return true;
     }
 
     public async Task StoreFlagsAsync(
@@ -697,9 +785,13 @@ public sealed partial class MailboxService(
                 foreach (var message in messages)
                 {
                     var current = ParseFlags(message.Flags);
+                    var wasFlagged = current.Contains(@"\Flagged");
                     if (operation.StartsWith('+')) current.UnionWith(flags);
                     else if (operation.StartsWith('-')) current.ExceptWith(flags);
                     else current = new HashSet<string>(flags, StringComparer.OrdinalIgnoreCase);
+                    if (!current.Contains(@"\Flagged") && (wasFlagged ||
+                        operation.StartsWith('-') && flags.Contains(@"\Flagged", StringComparer.OrdinalIgnoreCase)))
+                        MailFlagColors.ClearBits(current);
                     message.Flags = string.Join(' ', current.Order(StringComparer.OrdinalIgnoreCase));
                     message.ModSeq = ++mailbox.HighestModSeq;
                 }
@@ -723,6 +815,13 @@ public sealed partial class MailboxService(
         }
     }
 
+    public Task SetFlagColorAsync(long mailboxId, IReadOnlyCollection<long> mailboxMessageIds, string color,
+        CancellationToken cancellationToken)
+    {
+        if (!MailFlagColors.IsValid(color)) throw new ArgumentOutOfRangeException(nameof(color));
+        return StoreFlagsForIdsAsync(mailboxId, mailboxMessageIds, flags => MailFlagColors.SetForWebmail(flags, color), cancellationToken);
+    }
+
     public async Task MarkSeenAsync(
         long mailboxId,
         IReadOnlyCollection<long> mailboxMessageIds,
@@ -733,20 +832,39 @@ public sealed partial class MailboxService(
             return;
         }
 
-        await StoreFlagsForIdsAsync(mailboxId, mailboxMessageIds, ["\\Seen"], cancellationToken);
+        await StoreFlagsForIdsAsync(mailboxId, mailboxMessageIds, flags => flags.Add(@"\Seen"), cancellationToken);
     }
 
-    public async Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeAsync(long mailboxId, CancellationToken cancellationToken)
+    public Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeAsync(long mailboxId, CancellationToken cancellationToken) =>
+        ExpungeAsync(mailboxId, null, cancellationToken);
+
+    public Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeUidAsync(long mailboxId, long uid, CancellationToken cancellationToken) =>
+        ExpungeUidSetAsync(mailboxId, uid.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken);
+
+    public Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeUidSetAsync(long mailboxId, string uidSet, CancellationToken cancellationToken) =>
+        ExpungeAsync(mailboxId, uidSet, cancellationToken);
+
+    public async Task PurgeWebmailAsync(long mailboxId, string uidSet, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(uidSet)) throw new ArgumentException("Missing UID set.");
+        await ExpungeAsync(mailboxId, uidSet, cancellationToken, permanent: true);
+    }
+
+    private async Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeAsync(long mailboxId, string? uidSet, CancellationToken cancellationToken, bool permanent = false)
     {
         var mailboxLock = await MailboxLocks.AcquireAsync(mailboxId, cancellationToken);
         try
         {
             await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
             await using var transaction = await MailboxWriteCoordinator.BeginForMailboxAsync(db, mailboxId, cancellationToken);
-            await using var selection = await CreateSelectionAsync(db, mailboxId, "1:*", false, cancellationToken);
+            await using var selection = await CreateSelectionAsync(db, mailboxId,
+                uidSet ?? "1:*", uidSet is not null, cancellationToken);
+            if (permanent && !await db.Mailboxes.AnyAsync(x => x.Id == mailboxId &&
+                    (x.Name == "Trash" || x.Name == "Junk" || x.Name == "Drafts"), cancellationToken))
+                throw new InvalidOperationException("Cannot permanently delete in this folder.");
             var expunged = new List<ExpungedMailboxItem>();
             var now = DateTimeOffset.UtcNow;
-            var purgeAfter = now.AddDays(Math.Clamp(maintenance?.Value.SoftDeleteRetentionDays ?? 30, 1, 3650));
+            var purgeAfter = permanent ? now : now.AddDays(Math.Clamp(maintenance?.Value.SoftDeleteRetentionDays ?? 30, 1, 3650));
             var batch = new List<long>(256);
             async Task ApplyBatchAsync()
             {
@@ -770,7 +888,7 @@ public sealed partial class MailboxService(
                 foreach (var message in deletedMessages)
                 {
                     message.DeletedAt = now;
-                    message.DeletedBy = "imap";
+                    message.DeletedBy = permanent ? "webmail-purge" : "imap";
                     message.PurgeAfter = purgeAfter;
                     if (!queuedByMessageId.TryGetValue(message.Id, out var queueId))
                     {
@@ -813,7 +931,7 @@ public sealed partial class MailboxService(
             }
             await foreach (var item in selection.ReadAsync(cancellationToken))
             {
-                if (!HasFlag(item.Flags, "\\Deleted")) continue;
+                if (!permanent && !HasFlag(item.Flags, "\\Deleted")) continue;
                 expunged.Add(new ExpungedMailboxItem(item.Sequence, item.Uid));
                 batch.Add(item.Id);
                 if (batch.Count == 256) await ApplyBatchAsync();
@@ -1150,7 +1268,7 @@ public sealed partial class MailboxService(
     private async Task StoreFlagsForIdsAsync(
         long mailboxId,
         IReadOnlyCollection<long> mailboxMessageIds,
-        IReadOnlyCollection<string> flags,
+        Action<HashSet<string>> update,
         CancellationToken cancellationToken)
     {
         var mailboxLock = await MailboxLocks.AcquireAsync(mailboxId, cancellationToken);
@@ -1166,11 +1284,11 @@ public sealed partial class MailboxService(
             foreach (var message in messages)
             {
                 var current = ParseFlags(message.Flags);
-                var before = current.Count;
-                current.UnionWith(flags);
-                if (current.Count != before)
+                update(current);
+                var updated = string.Join(' ', current.Order(StringComparer.OrdinalIgnoreCase));
+                if (updated != message.Flags)
                 {
-                    message.Flags = string.Join(' ', current.Order(StringComparer.OrdinalIgnoreCase));
+                    message.Flags = updated;
                     message.ModSeq = ++mailbox.HighestModSeq;
                 }
             }
@@ -1200,55 +1318,63 @@ public sealed partial class MailboxService(
                    out date);
     }
 
+    private static bool IsSearchNumberSet(string set)
+    {
+        foreach (var range in set.Split(','))
+        {
+            var bounds = range.Split(':');
+            if (bounds.Length > 2) return false;
+            foreach (var bound in bounds)
+            {
+                if (bound == "*") continue;
+                if (bound.Length == 0 || bound[0] == '0' || !bound.All(char.IsAsciiDigit)
+                    || !uint.TryParse(bound, NumberStyles.None, CultureInfo.InvariantCulture, out _)) return false;
+            }
+        }
+        return true;
+    }
+
     private static bool TryParseHeaderSearch(string criteria, out string charset, out string headerName, out string needle)
     {
-        var tokens = TokenizeSearchCriteria(criteria);
         charset = "UTF-8";
         headerName = "SUBJECT";
         needle = string.Empty;
-        if (tokens.Count == 2 && tokens[0].Equals("SUBJECT", StringComparison.OrdinalIgnoreCase))
-        {
-            needle = tokens[1];
-            return true;
-        }
-
-        if (tokens.Count == 3 && tokens[0].Equals("HEADER", StringComparison.OrdinalIgnoreCase))
-        {
-            headerName = tokens[1];
-            needle = tokens[2];
-            return true;
-        }
-
-        if (tokens.Count == 4
-            && tokens[0].Equals("CHARSET", StringComparison.OrdinalIgnoreCase)
-            && tokens[2].Equals("SUBJECT", StringComparison.OrdinalIgnoreCase))
+        var tokens = TokenizeSearchCriteria(criteria);
+        var offset = 0;
+        if (tokens.Count >= 3 && tokens[0].Equals("CHARSET", StringComparison.OrdinalIgnoreCase))
         {
             charset = tokens[1];
-            needle = tokens[3];
+            offset = 2;
+        }
+        if (tokens.Count - offset == 2 && tokens[offset].ToUpperInvariant() is "SUBJECT" or "FROM" or "TO" or "CC" or "BCC")
+        {
+            headerName = tokens[offset];
+            needle = tokens[offset + 1];
             return true;
         }
-
-        if (tokens.Count == 5
-            && tokens[0].Equals("CHARSET", StringComparison.OrdinalIgnoreCase)
-            && tokens[2].Equals("HEADER", StringComparison.OrdinalIgnoreCase))
+        if (tokens.Count - offset == 3 && tokens[offset].Equals("HEADER", StringComparison.OrdinalIgnoreCase))
         {
-            charset = tokens[1];
-            headerName = tokens[3];
-            needle = tokens[4];
+            headerName = tokens[offset + 1];
+            needle = tokens[offset + 2];
             return true;
         }
 
         return false;
     }
 
-    private static bool TryParseTextSearch(string criteria, out string charset, out string needle)
+    private static bool MatchesSearchHeaderLine(string name, string normalizedValue, string needle) =>
+        (NormalizeSearchText(name) + ": " + normalizedValue).Contains(needle, StringComparison.Ordinal);
+
+    private static bool TryParseTextSearch(string criteria, out string charset, out string needle, out bool includeHeaders)
     {
         var tokens = TokenizeSearchCriteria(criteria);
         charset = "UTF-8";
         needle = string.Empty;
+        includeHeaders = false;
         if (tokens.Count == 2 && (tokens[0].Equals("TEXT", StringComparison.OrdinalIgnoreCase)
                                   || tokens[0].Equals("BODY", StringComparison.OrdinalIgnoreCase)))
         {
+            includeHeaders = tokens[0].Equals("TEXT", StringComparison.OrdinalIgnoreCase);
             needle = tokens[1];
             return true;
         }
@@ -1259,6 +1385,7 @@ public sealed partial class MailboxService(
                 || tokens[2].Equals("BODY", StringComparison.OrdinalIgnoreCase)))
         {
             charset = tokens[1];
+            includeHeaders = tokens[2].Equals("TEXT", StringComparison.OrdinalIgnoreCase);
             needle = tokens[3];
             return true;
         }

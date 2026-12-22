@@ -6,7 +6,7 @@ namespace MailServer.Infrastructure;
 internal sealed class RecipientSmtpClient : SmtpClient
 {
     internal bool CollectRecipientFailures { get; set; }
-    internal Dictionary<string, SmtpResponse> Rejected { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, SmtpResponse> Rejected { get; } = new(StringComparer.Ordinal);
     protected override void OnRecipientNotAccepted(MimeMessage message, MailboxAddress mailbox, SmtpResponse response)
     {
         if (!CollectRecipientFailures) { base.OnRecipientNotAccepted(message, mailbox, response); return; }

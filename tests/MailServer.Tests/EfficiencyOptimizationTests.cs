@@ -91,6 +91,9 @@ public sealed class EfficiencyOptimizationTests
         Assert.Equal(new long[] { 1, 2, 3 }, await fixture.Service.SearchAsync(mailbox.Id, "BODY needle", true, CancellationToken.None));
         Assert.Equal(2, fixture.Store.Reads);
         fixture.Store.Reads = 0;
+        Assert.Equal(new long[] { 1, 2, 3 }, await fixture.Service.SearchAsync(mailbox.Id, "TEXT resume", true, CancellationToken.None));
+        Assert.Equal(1, fixture.Store.Reads);
+        fixture.Store.Reads = 0;
         Assert.Equal(new long[] { 1, 2, 3 }, await fixture.Service.SearchAsync(mailbox.Id, "SUBJECT resume", true, CancellationToken.None));
         Assert.Equal(1, fixture.Store.Reads);
         Assert.Equal(new long[] { 1, 2, 3 }, await fixture.Service.SearchAsync(mailbox.Id, "SUBJECT 中文", true, CancellationToken.None));
@@ -162,6 +165,10 @@ public sealed class EfficiencyOptimizationTests
             Assert.Equal(new long[] { 1 }, await fixture.Service.SearchAsync(mailbox.Id, criterion, true, CancellationToken.None));
             Assert.Equal(1, fixture.Store.Reads);
         }
+        fixture.Store.Reads = 0;
+        Assert.Equal(new long[] { 1 }, await fixture.Service.SearchAsync(mailbox.Id, "TEXT X-Test:", true, CancellationToken.None));
+        Assert.Equal(0, fixture.Store.Reads);
+        Assert.Empty(await fixture.Service.SearchAsync(mailbox.Id, "BODY X-Test:", true, CancellationToken.None));
         fixture.Store.Reads = 0;
         Assert.Empty(await fixture.Service.SearchAsync(mailbox.Id, "BODY absent", true, CancellationToken.None));
         Assert.Equal(1, fixture.Store.Reads);

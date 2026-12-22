@@ -1,0 +1,119 @@
+.quick-actions, .action-row, .editor header, .editor footer, .check {
+    display: flex;
+    align-items: center;
+    gap: .45rem;
+}
+.quick-actions { gap: .2rem; justify-content: space-between; }
+.quick-actions .quiet { padding-inline: .35rem; }
+.quick-actions .quiet span { display: none; }
+.quick-actions .primary { flex: 1; }
+.action-row { flex-wrap: wrap; }
+.action-row select { width: auto; max-width: 100%; min-height: 2rem; font-size: .82rem; }
+.mail-tools { margin-block: .85rem; gap: .25rem; }
+.mail-tools .button { padding-inline: .45rem; }
+.flagged { color: #f7ce6b; }
+.action-row :is([aria-label="加星标"], .flagged) { font-size: 1.25rem; padding-block: 0; }
+.feature-card, .quote-preview {
+    margin-block: .85rem;
+    padding: .8rem 1rem;
+    border-radius: .45rem;
+    border-left: 3px solid var(--accent);
+    font-size: .86rem;
+    line-height: 1.7;
+    color: var(--muted);
+    background: var(--raised);
+    overflow-wrap: anywhere;
+}
+.feature-card strong { color: var(--ink); font-size: .98rem; }
+.feature-card .action-row { margin-top: .6rem; }
+.quote-preview { margin: 0; }
+.quote-preview summary { cursor: pointer; }
+.quote-preview pre { white-space: pre-wrap; max-height: 13rem; overflow: auto; }
+.quote-preview iframe { border: 0; width: 100%; margin-top: 1rem; }
+.editor {
+    padding: 0;
+    background: var(--panel);
+    border: 1px solid #404044;
+    border-radius: 1rem;
+    box-shadow: 0 1rem 4rem #0007;
+    color: var(--ink);
+    width: min(49rem, 96vw);
+    max-height: 94dvh;
+    display: flex;
+    flex-direction: column;
+}
+.editor::backdrop { background: #060608b0; }
+.editor header, .editor footer { flex: none; padding: .75rem 1.15rem; }
+.editor header { border-bottom: 1px solid var(--line); justify-content: space-between; }
+.editor h2 { font-size: 1.04rem; }
+.editor header .button { font-size: 1.3rem; padding: 0 .55rem; }
+.editor footer { border-top: 1px solid var(--line); justify-content: end; }
+.editor footer .primary { min-width: 6rem; }
+.editor .editor-scroll {
+    display: grid;
+    grid-template-columns: minmax(0,1fr);
+    gap: .8rem;
+    min-width: 0;
+    min-height: 0;
+    grid-auto-rows: max-content;
+    padding: 1rem 1.15rem;
+    margin: 0;
+    border: none;
+    overflow: auto;
+}
+.editor-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .8rem; }
+.editor-field { display: grid; gap: .25rem; min-width: 0; }
+.editor label:not(.button, .toolbar-select), .editor small { font-size: .83rem; color: var(--muted); }
+.editor textarea {
+    font: inherit;
+    line-height: 1.7;
+    padding: .65rem;
+    background: var(--canvas);
+    border-radius: .45rem;
+    border: 1px solid var(--line);
+    resize: vertical;
+    color: var(--ink);
+    width: 100%;
+}
+.editor .editor-field :is(input,textarea) { font-size: .95rem; }
+.editor textarea:focus-visible { outline: 2px solid var(--accent); }
+.editor .check input[type=checkbox] { min-height: auto; width: 1rem; height: 1rem; }
+.add-files { position: relative; overflow: hidden; }
+.editor .add-files input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.add-files:focus-within { outline: 2px solid var(--accent); }
+.editor .file-chip { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.editor .notice { margin: .25rem 1rem; }
+.action-toast {
+    position: fixed;
+    bottom: 2rem;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10;
+    background: var(--ink);
+    color: var(--canvas);
+    padding: .7rem 1.25rem;
+    border-radius: .65rem;
+    font-size: .88rem;
+    box-shadow: 0 5px 20px #0004;
+}
+@media (width > 50rem) {
+    .sidebar { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+    .sidebar-collapsed .quick-actions { flex-direction: column; }
+    .sidebar-collapsed .quick-actions .button { width: 100%; padding-inline: 0; }
+    .sidebar-collapsed .quick-actions span { display: none; }
+}
+@media (50rem < width <= 65rem) {
+    .quick-actions .button { padding-inline: .2rem; gap: .18rem; }
+}
+@media (max-width: 50rem) {
+    .sidebar { grid-template-rows: auto auto auto; }
+    .quick-actions { grid-area: 2 / 1 / 3 / -1; }
+    .quick-actions .quiet span { display: inline; }
+    .folders { grid-row: 3; }
+}
+@media (max-width: 32rem) {
+    .editor-pair { grid-template-columns: minmax(0,1fr); }
+    .editor .editor-field :is(input,textarea) { font-size: 1rem; }
+    .quick-actions .quiet { gap: .15rem; padding-inline: .22rem; }
+    .quick-actions .primary svg { display: none; }
+}

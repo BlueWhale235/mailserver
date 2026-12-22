@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import PageHeader from '../components/PageHeader.vue'
+import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import { api } from '../lib/api'
 import { useAuthStore } from '../stores/auth'
 
@@ -13,6 +13,11 @@ interface Settings { enabled: boolean; sampleRate: number; apiMilliseconds: numb
 const root = '/operations/performance'
 const auth = useAuthStore()
 const tab = ref('operations'), busy = ref(false), error = ref(''), notice = ref('')
+const tabs = [
+  { value: 'operations', label: '慢操作' },
+  { value: 'rankings', label: '耗时排名' },
+  { value: 'settings', label: '采集设置' },
+]
 const rows = ref<Operation[]>([]), nextCursor = ref<string | null>(null), detail = ref<Detail | null>(null)
 const summary = ref<Summary | null>(null), settings = ref<Settings | null>(null), kind = ref('operation')
 const form = ref({ module: '', status: '', traceId: '', messageId: '', deliveryJobId: '', minimumMilliseconds: '', from: '', to: '', slowOnly: true })
@@ -66,13 +71,14 @@ onMounted(async () => { await search(); await run(async () => { settings.value =
 </script>
 
 <template>
-  <PageHeader title="性能分析" description="从一次操作追踪到各处理阶段与数据库查询" />
   <v-alert v-if="error" type="error" class="mb-4">{{ error }}</v-alert>
   <v-alert v-if="notice" type="success" class="mb-4">{{ notice }}</v-alert>
   <v-alert type="info" variant="tonal" class="mb-4">详情保留慢操作、错误及正常采样；排名使用已采集操作的分钟聚合，分位数为直方图近似值。上传、下载等待与队列等待单独统计。</v-alert>
   <v-alert v-if="summary?.processes.some(p => p.droppedOperations || p.droppedAggregates || p.storageUnavailable)" type="warning" class="mb-4">采集存在丢弃或存储故障，当前数据不完整，请查看采集状态。</v-alert>
-  <v-tabs v-model="tab" class="mb-4"><v-tab value="operations">慢操作</v-tab><v-tab value="rankings">耗时排名</v-tab><v-tab value="settings">采集设置</v-tab></v-tabs>
-  <v-card v-if="tab !== 'settings'" class="pa-4 mb-4">
+  <WorkspaceTabs v-model="tab" :items="tabs" label="性能分析工作区" />
+  <section v-if="tab !== 'settings'" class="panel table-panel mb-4">
+    <div class="panel-head"><h2>{{ tab === 'operations' ? '慢操作' : '耗时排名' }}</h2></div>
+    <form class="performance-filters" @submit.prevent="tab === 'operations' ? search() : loadSummary()">
     <div class="filters">
       <v-text-field v-model="form.from" type="datetime-local" label="开始时间（默认过去 24 小时）" />
       <v-text-field v-model="form.to" type="datetime-local" label="结束时间" />
@@ -85,20 +91,23 @@ onMounted(async () => { await search(); await run(async () => { settings.value =
       </template>
       <v-select v-else v-model="kind" :items="[{ title: '操作', value: 'operation' }, { title: '阶段', value: 'stage' }, { title: 'SQL', value: 'sql' }]" label="排名类型" />
     </div>
-    <v-btn :loading="busy" @click="tab === 'operations' ? search() : loadSummary()">查询</v-btn>
-  </v-card>
-  <v-card v-if="tab === 'operations'">
+      <v-btn type="submit" size="small" color="primary" :loading="busy">应用筛选</v-btn>
+    </form>
+  </section>
+  <section v-if="tab === 'operations'" class="panel table-panel">
     <v-table><thead><tr><th>时间 / 操作</th><th>状态</th><th>总耗时</th><th>处理耗时</th><th>SQL 次数 / 耗时</th><th>详情</th></tr></thead>
       <tbody><tr v-for="row in rows" :key="row.id"><td>{{ time(row.startedAt) }}<br>{{ row.module }} · {{ row.name }}</td><td>{{ row.status }}{{ row.truncated ? ' · 截断' : '' }}</td><td>{{ ms(row.durationMilliseconds) }}</td><td>{{ ms(row.processingMilliseconds) }}</td><td>{{ row.sqlCount }} / {{ ms(row.sqlMilliseconds) }}</td><td><v-btn variant="text" :disabled="busy" @click="open(row.id)">查看</v-btn></td></tr></tbody>
     </v-table><p v-if="!rows.length" class="pa-5">没有匹配的详情。正常操作可能未被采样，历史记录可能已清理。</p>
     <v-btn v-if="nextCursor" class="ma-4" :loading="busy" @click="search(true)">加载更多</v-btn>
-  </v-card>
-  <v-card v-if="tab === 'rankings' && summary">
+  </section>
+  <section v-if="tab === 'rankings' && summary" class="panel table-panel">
     <v-alert v-if="summary.truncated" type="warning">数据量超出本次查询上限，请缩小时间范围。</v-alert>
     <v-table><thead><tr><th>名称</th><th>次数 / 错误 / 慢</th><th>累计耗时</th><th>P50 ≈</th><th>P95 ≈</th><th>P99 ≈</th></tr></thead><tbody><tr v-for="row in summary.rankings" :key="row.module + row.name"><td class="name">{{ row.module }} · {{ row.name }}<pre v-if="kind === 'sql'">{{ summary.sql.find(s => s.fingerprint === row.name)?.template ?? '模板未保留' }}</pre></td><td>{{ row.count }} / {{ row.errors }} / {{ row.slow }}</td><td>{{ ms(row.totalMilliseconds) }}</td><td>{{ ms(row.p50) }}</td><td>{{ ms(row.p95) }}</td><td>{{ ms(row.p99) }}</td></tr></tbody></v-table>
     <p v-if="!summary.rankings.length" class="pa-5">暂无聚合数据。</p>
-  </v-card>
-  <v-card v-if="tab === 'settings' && settings" class="pa-5">
+  </section>
+  <section v-if="tab === 'settings' && settings" class="panel">
+    <div class="panel-head"><h2>采集设置</h2></div>
+    <div class="performance-filters">
     <v-switch v-model="settings.enabled" label="启用性能采集" :disabled="!canManage" />
     <div class="filters"><v-text-field v-for="field in fields" :key="field.key" :model-value="settings[field.key]" :label="field.label" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" :disabled="!canManage" @update:model-value="settings = { ...settings!, [field.key]: Number($event) }" /></div>
     <v-btn v-if="canManage" :loading="busy" class="mr-3" @click="save">保存设置</v-btn>
@@ -107,7 +116,8 @@ onMounted(async () => { await search(); await run(async () => { settings.value =
     <p class="mt-4">诊断到期时间：{{ settings.diagnosticUntil ? time(settings.diagnosticUntil) : '未开启' }}。启用诊断前请先保存采集设置。</p>
     <h3 class="mt-6">采集状态</h3>
     <p v-for="process in summary?.processes" :key="process.processId" class="mt-3 name">{{ process.processId }}<br>缓冲 {{ process.bufferBytes }} / {{ process.budgetBytes }} 字节 · 丢弃操作 {{ process.droppedOperations }} · 丢弃聚合 {{ process.droppedAggregates }} · 截断 {{ process.truncatedOperations }} · {{ process.storageUnavailable ? '存储故障' : '最近上报正常' }}</p>
-  </v-card>
+    </div>
+  </section>
   <v-dialog :model-value="!!detail" max-width="1200" @update:model-value="!$event && (detail = null)">
     <v-card v-if="detail" class="pa-5"><div class="d-flex justify-space-between"><h2>{{ detail.operation.module }} · {{ detail.operation.name }}</h2><v-btn variant="text" @click="detail = null">关闭</v-btn></div>
       <p class="name">追踪 ID：{{ detail.operation.traceId }}</p><p>总耗时 {{ ms(detail.operation.durationMilliseconds) }} · 处理 {{ ms(detail.operation.processingMilliseconds) }} · SQL {{ detail.operation.sqlCount }} 次 / {{ ms(detail.operation.sqlMilliseconds) }}</p>
@@ -123,7 +133,8 @@ onMounted(async () => { await search(); await run(async () => { settings.value =
 </template>
 
 <style scoped>
-.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.performance-filters { padding: 16px 18px; }
+.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
 .name { overflow-wrap: anywhere; max-width: 420px; } pre { white-space: pre-wrap; font-size: 12px; }
 .timeline { min-width: 230px; } .track { width: 100%; background: rgba(128,128,128,.12); height: 12px; overflow: hidden; border-radius: 3px; }
 .bar { height: 12px; background: #398571; } .bar.wait { background: #c68b30; } .bar.sql { background: #637db5; }

@@ -7,10 +7,10 @@ import { storageSize, type DirectoryAccount, type DirectoryContext, type Directo
 import PageHeader from '../components/PageHeader.vue'
 import DirectoryAliases from '../components/DirectoryAliases.vue'
 import { usePageDraftGuard } from '../composables/usePageDraftGuard'
-defineProps<{ embedded?: boolean }>()
+const props = defineProps<{ embedded?: boolean; selectedDomainId?: string }>()
 const emit = defineEmits<{ changed: [] }>()
 const route = useRoute(), router = useRouter()
-const domainId = computed(() => String(route.params.id))
+const domainId = computed(() => props.selectedDomainId ?? String(route.params.id))
 const context = ref<DirectoryContext | null>(null), rows = ref<DirectoryAccount[]>([]), total = ref(0)
 const query = ref(String(route.query.query ?? '')), enabled = ref(String(route.query.enabled ?? 'all'))
 const page = computed(() => Math.max(1, Number(route.query.page) || 1))
@@ -73,7 +73,8 @@ function detailRoute(row: DirectoryAccount) { return { name: 'account-settings',
     <v-btn v-else-if="context" variant="text" to="/account-domains">选择邮件域</v-btn>
     <v-btn v-if="context?.canManageAccounts" color="primary" :to="{ name: 'account-create', params: { id: domainId }, query: route.query }">新建账号</v-btn>
   </PageHeader>
-  <PageHeader v-else title="账号和别名">
+  <PageHeader v-else :title="selectedDomainId ? context?.domainName || '账号和别名' : '账号和别名'">
+    <v-btn v-if="selectedDomainId && context?.canReadDomain" variant="outlined" :to="'/domains/' + domainId">域详情</v-btn>
     <v-btn v-if="context?.canManageAccounts" color="primary" prepend-icon="mdi-plus" :to="{ name: 'account-create', params: { id: domainId }, query: route.query }">新建账号</v-btn>
   </PageHeader>
   <v-btn v-if="error" variant="text" @click="load">重试</v-btn>

@@ -57,7 +57,13 @@ public static partial class StaticWebAssetExtraction
 
     internal static void ValidateAdminBundle(string webRoot)
     {
-        var indexPath = Path.Combine(webRoot, "admin", "index.html");
+        ValidateAdminEntry(Path.Combine(webRoot, "admin"));
+        ValidateAdminEntry(Path.Combine(webRoot, "v2"));
+    }
+
+    private static void ValidateAdminEntry(string directory)
+    {
+        var indexPath = Path.Combine(directory, "index.html");
         if (!File.Exists(indexPath))
         {
             throw new InvalidOperationException(
@@ -70,14 +76,13 @@ public static partial class StaticWebAssetExtraction
             .Select(path => path.Split('?', '#')[0])
             .Distinct(StringComparer.Ordinal)
             .Where(path => !File.Exists(Path.Combine(
-                webRoot,
-                "admin", path[2..].Replace('/', Path.DirectorySeparatorChar))))
+                directory, path[2..].Replace('/', Path.DirectorySeparatorChar))))
             .ToArray();
 
         if (missingAssets.Length > 0)
         {
             throw new InvalidOperationException(
-                $"The Vue administration bundle is incomplete. Missing assets: {string.Join(", ", missingAssets)}. Rebuild and redeploy the complete package.");
+                $"The Vue administration bundle in '{directory}' is incomplete. Missing assets: {string.Join(", ", missingAssets)}. Rebuild and redeploy the complete package.");
         }
     }
 

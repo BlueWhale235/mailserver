@@ -137,6 +137,8 @@ public sealed record ContentDescriptor(string Key, long Size);
 /// <summary>
 /// 入站信封信息，来自 SMTP MAIL/RCPT/AUTH 阶段，不等同于 MIME 头部里的 From/To。
 /// </summary>
+internal sealed record InteractionWrite(long AccountId, string Kind, string Identifier, long ExpectedVersion, string Payload);
+
 public sealed record InboundEnvelope(
     string Sender,
     IReadOnlyList<string> Recipients,
@@ -146,6 +148,11 @@ public sealed record InboundEnvelope(
     long? AuthenticatedAccountId = null)
 {
     public string? SourceType { get; init; }
+    internal System.Net.IPAddress? SmtpPeer { get; init; }
+    internal bool NotifyAccepted { get; init; }
+    internal (string Key, long Version)? ScheduledClaim { get; init; }
+    internal InteractionWrite? Interaction { get; init; }
+    internal IReadOnlyDictionary<string, string>? DsnByRecipient { get; init; }
     internal (long Id, int Claim)? BounceClaim { get; init; }
 }
 
@@ -205,6 +212,7 @@ public sealed record DeliveryCompletion(
 /// 邮箱摘要，字段含义遵循 IMAP 计数、UIDVALIDITY、UIDNEXT 和 MODSEQ 语义。
 /// </summary>
 public sealed record MailboxSummary(long Id, string Name, long Exists, long Unseen, long UidValidity, long UidNext, long HighestModSeq);
+public sealed record SharedImapFolder(long OwnerId, string Path, MailboxSummary Folder);
 
 /// <summary>
 /// 单封邮箱内邮件的协议视图。
@@ -408,9 +416,14 @@ public interface IBatchOutboundTransport : IOutboundTransport
 /// </summary>
 public interface IMailboxService
 {
+    Task<IReadOnlyList<SharedImapFolder>> ListSharedImapFoldersAsync(long memberId, bool subscribedOnly, CancellationToken token);
+    Task<SharedImapFolder?> FindSharedImapFolderAsync(long memberId, string path, CancellationToken token);
+    Task SetSharedImapSubscriptionAsync(long memberId, string path, bool subscribed, CancellationToken token);
     Task<IReadOnlyList<MailboxSummary>> ListAsync(long accountId, CancellationToken cancellationToken);
     Task EnsureDefaultFoldersAsync(long accountId, CancellationToken cancellationToken);
     Task<MailboxSummary?> SelectAsync(long accountId, string mailboxName, CancellationToken cancellationToken);
+    Task<long> GetMailboxSizeAsync(long mailboxId, CancellationToken cancellationToken);
+    Task<long> CountFlaggedMessagesAsync(long mailboxId, string flag, CancellationToken cancellationToken);
     Task<MailboxSummary> CreateAsync(long accountId, string mailboxName, CancellationToken cancellationToken);
     Task DeleteAsync(long accountId, string mailboxName, CancellationToken cancellationToken);
     Task RenameAsync(long accountId, string existingMailboxName, string newMailboxName, CancellationToken cancellationToken);
@@ -422,8 +435,12 @@ public interface IMailboxService
         bool useUid, CancellationToken cancellationToken);
     Task<IReadOnlyList<long>> SearchAsync(long mailboxId, string criteria, bool useUid, CancellationToken cancellationToken);
     Task StoreFlagsAsync(long mailboxId, string sequenceSet, bool useUid, string operation, IReadOnlyCollection<string> flags, CancellationToken cancellationToken);
+    Task SetFlagColorAsync(long mailboxId, IReadOnlyCollection<long> mailboxMessageIds, string color, CancellationToken cancellationToken);
     Task MarkSeenAsync(long mailboxId, IReadOnlyCollection<long> mailboxMessageIds, CancellationToken cancellationToken);
     Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeAsync(long mailboxId, CancellationToken cancellationToken);
+    Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeUidAsync(long mailboxId, long uid, CancellationToken cancellationToken);
+    Task PurgeWebmailAsync(long mailboxId, string uidSet, CancellationToken cancellationToken);
+    Task<IReadOnlyList<ExpungedMailboxItem>> ExpungeUidSetAsync(long mailboxId, string uidSet, CancellationToken cancellationToken);
     Task<CopyMoveResult> CopyAsync(long mailboxId, string sequenceSet, bool useUid, string destination, bool move, CancellationToken cancellationToken);
     Task<AppendResult> AppendAsync(long accountId, string mailboxName, Stream content, IReadOnlyCollection<string> flags, DateTimeOffset? internalDate, CancellationToken cancellationToken);
     Task<Stream> OpenMessageAsync(long mailboxMessageId, CancellationToken cancellationToken);

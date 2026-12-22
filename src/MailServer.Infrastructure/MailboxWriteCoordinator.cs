@@ -42,6 +42,7 @@ internal static class MailboxWriteCoordinator
 
     public static async Task<IDbContextTransaction> BeginForAccountsAsync(MailDbContext db, IEnumerable<long> accounts, CancellationToken token)
     {
+        if (!UsesMailboxLocks(db)) return await BeginForMailboxesAsync(db, [], token);
         var ids = accounts.Distinct().ToArray();
         var mailboxIds = await db.Mailboxes.IgnoreQueryFilters().Where(x => ids.Contains(x.AccountId))
             .Select(x => x.Id).ToArrayAsync(token);
@@ -61,18 +62,29 @@ internal static class MailboxWriteCoordinator
         catch { await transaction.DisposeAsync(); throw; }
     }
 
+    internal static bool UsesMailboxLocks(MailDbContext db) =>
+        db.Database.ProviderName?.Contains("MySql", StringComparison.OrdinalIgnoreCase) == true;
+
     private static async Task LockMailboxesAsync(MailDbContext db, IEnumerable<long> ids, CancellationToken token)
     {
-        if (db.Database.ProviderName?.Contains("MySql", StringComparison.OrdinalIgnoreCase) != true) return;
-        foreach (var id in ids.Distinct().Order())
+        if (!UsesMailboxLocks(db)) return;
+        using var stage = PerformanceTelemetry.Stage("mailbox.lock");
+        var tracked = db.ChangeTracker.Entries<Mailbox>().ToDictionary(entry => entry.Entity.Id);
+        // Scan the primary index in the same order as single-folder writers. Only parameter
+        // placeholders are composed here. IDs are bound by EF, including for administrative jobs.
+        foreach (var batch in ids.Distinct().Order().Chunk(256))
         {
-            var current = (await db.Mailboxes.FromSqlInterpolated($"SELECT * FROM mailboxes WHERE Id = {id} FOR UPDATE")
-                .IgnoreQueryFilters().AsNoTracking().ToListAsync(token)).SingleOrDefault();
-            var entry = db.ChangeTracker.Entries<Mailbox>().SingleOrDefault(x => x.Entity.Id == id);
-            if (current is null || entry is null) continue;
-            entry.CurrentValues.SetValues(current);
-            entry.OriginalValues.SetValues(current);
-            entry.State = EntityState.Unchanged;
+            var placeholders = string.Join(",", Enumerable.Range(0, batch.Length).Select(index => "{" + index + "}"));
+            var sql = "SELECT * FROM mailboxes FORCE INDEX (PRIMARY) WHERE Id IN (" + placeholders + ") ORDER BY Id FOR UPDATE";
+            var rows = await db.Mailboxes.FromSqlRaw(sql, batch.Cast<object>().ToArray())
+                .IgnoreQueryFilters().AsNoTracking().ToListAsync(token);
+            foreach (var current in rows)
+            {
+                if (!tracked.TryGetValue(current.Id, out var entry)) continue;
+                entry.CurrentValues.SetValues(current);
+                entry.OriginalValues.SetValues(current);
+                entry.State = EntityState.Unchanged;
+            }
         }
     }
 

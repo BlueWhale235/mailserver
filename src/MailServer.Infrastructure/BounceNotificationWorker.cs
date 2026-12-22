@@ -7,6 +7,7 @@ namespace MailServer.Infrastructure;
 
 public sealed class BounceNotification
 {
+    public string? DsnOptions { get; set; }
     public long Id { get; set; } = SnowflakeIds.NewId();
     public long JobId { get; set; }
     public int DeliveryAttempt { get; set; }
@@ -14,7 +15,8 @@ public sealed class BounceNotification
     public required string Recipient { get; set; }
     public required string Reason { get; set; }
     public DeliveryNotificationKind Kind { get; set; }
-    public DateTimeOffset? AvailableAt { get; set; } = DateTimeOffset.UtcNow;
+    // The MySQL column stores whole seconds. An immediately eligible job must never round into the future.
+    public DateTimeOffset? AvailableAt { get; set; } = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
     public int Claims { get; set; }
     public string? LastError { get; set; }
 }
@@ -57,7 +59,7 @@ public sealed class BounceNotificationWorker(IDbContextFactory<MailDbContext> fa
         try
         {
             await notifications.SubmitAsync(pending.Sender, pending.Recipient, pending.Reason,
-                pending.JobId.ToString(), pending.DeliveryAttempt, pending.Kind, (pending.Id, claim), token);
+                pending.JobId.ToString(), pending.DeliveryAttempt, pending.Kind, (pending.Id, claim), token, pending.DsnOptions);
         }
         catch (BounceClaimLostException) { }
         catch (Exception error) when (error is not OperationCanceledException)

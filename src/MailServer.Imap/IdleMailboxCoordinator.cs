@@ -11,7 +11,7 @@ internal sealed class IdleMailboxCoordinator : IDisposable
     private readonly MailboxChangeSignal? _changes;
     private readonly ILogger _logger;
     private readonly object _gate = new();
-    private readonly Dictionary<(long Account, string Name), Entry> _entries = [];
+    private readonly Dictionary<(long Account, string Name, bool Shared), Entry> _entries = [];
 
     internal IdleMailboxCoordinator(IServiceScopeFactory scopes, MailboxChangeSignal? changes, ILogger logger)
     {
@@ -21,9 +21,9 @@ internal sealed class IdleMailboxCoordinator : IDisposable
         if (changes is not null) changes.Changed += OnChanged;
     }
 
-    internal Subscription Subscribe(long account, string mailbox, TimeSpan interval)
+    internal Subscription Subscribe(long account, string mailbox, TimeSpan interval, bool shared = false)
     {
-        var key = (account, mailbox.ToUpperInvariant());
+        var key = (account, mailbox, shared);
         lock (_gate)
         {
             if (!_entries.TryGetValue(key, out var entry))
@@ -47,7 +47,9 @@ internal sealed class IdleMailboxCoordinator : IDisposable
                 {
                     await using var scope = _scopes.CreateAsyncScope();
                     var service = scope.ServiceProvider.GetRequiredService<IMailboxService>();
-                    var summary = await service.SelectAsync(entry.Key.Account, entry.Key.Name, entry.Stop.Token);
+                    var summary = entry.Key.Shared
+                        ? (await service.FindSharedImapFolderAsync(entry.Key.Account, entry.Key.Name, entry.Stop.Token))?.Folder
+                        : await service.SelectAsync(entry.Key.Account, entry.Key.Name, entry.Stop.Token);
                     lock (entry.Gate)
                     {
                         entry.MailboxId = summary?.Id;
@@ -113,10 +115,10 @@ internal sealed class IdleMailboxCoordinator : IDisposable
     private static TaskCompletionSource NewSource() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    internal sealed class Entry((long Account, string Name) key, TimeSpan interval)
+    internal sealed class Entry((long Account, string Name, bool Shared) key, TimeSpan interval)
     {
         internal readonly object Gate = new();
-        internal readonly (long Account, string Name) Key = key;
+        internal readonly (long Account, string Name, bool Shared) Key = key;
         internal readonly TimeSpan Interval = interval;
         internal readonly CancellationTokenSource Stop = new();
         internal int Subscribers;

@@ -16,6 +16,12 @@ using System.Diagnostics;
 
 namespace MailServer.Infrastructure;
 
+public interface ILeaseAwareBatchTransport : IBatchOutboundTransport
+{
+    Task<IReadOnlyDictionary<long, DeliveryResult>> DeliverBatchAsync(
+        IReadOnlyList<DeliveryJob> jobs, Stream content, Func<long, bool> ownsLease, CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// 直接查询收件域 MX 并投递到 25 端口的传输实现，同时处理 MTA-STS、DANE 和 TLS-RPT 记录。
 /// </summary>
@@ -29,8 +35,22 @@ public sealed class DirectMxTransport(
     RelayRootService? relay = null,
     SmtpConnectionPool? connectionPool = null,
     ResourceRuntime? resources = null,
-    ConfigurationSnapshotCache? configurationCache = null) : IBatchOutboundTransport
+    ConfigurationSnapshotCache? configurationCache = null) : ILeaseAwareBatchTransport
 {
+    // A short-lived ordering hint only. Never bypass DNS, TLS policy or EHLO.
+    private readonly BudgetCache _mx = resources?.CacheBudgets.Peers ?? new(256 << 10);
+    private sealed record Peer(bool Secure, bool Pipelining);
+    private int Preference(string domain, string host) =>
+        _mx.TryGetValue((domain, host), out var value) && value is Peer p
+            ? (p.Secure ? 2 : 0) + (p.Pipelining ? 1 : 0) : 0;
+
+    internal static DeliveryResult? ClassifyMxResponse(DnsResponseCode code) => code switch
+    {
+        DnsResponseCode.NoError => null,
+        DnsResponseCode.NotExistentDomain => DeliveryResult.Permanent("550 5.1.2 Recipient domain does not exist."),
+        _ => DeliveryResult.Temporary($"451 4.4.3 DNS lookup failed: {code}")
+    };
+
     internal static string? ExtractEnhancedStatusCode(string response)
     {
         var match = System.Text.RegularExpressions.Regex.Match(response, @"(?<![\d.])[245]\.\d{1,3}\.\d{1,3}(?![\d.])",
@@ -47,10 +67,14 @@ public sealed class DirectMxTransport(
     internal const SecureSocketOptions DeliverySecurity = SecureSocketOptions.StartTlsWhenAvailable;
 
     public Task<DeliveryResult> DeliverAsync(DeliveryJob job, Stream content, CancellationToken cancellationToken) =>
-        DeliverCoreAsync(job, content, [job.Recipient], null, cancellationToken);
+        DeliverCoreAsync(job, content, () => [job.Recipient], null, cancellationToken);
+
+    public Task<IReadOnlyDictionary<long, DeliveryResult>> DeliverBatchAsync(
+        IReadOnlyList<DeliveryJob> jobs, Stream content, CancellationToken cancellationToken) =>
+        DeliverBatchAsync(jobs, content, _ => true, cancellationToken);
 
     public async Task<IReadOnlyDictionary<long, DeliveryResult>> DeliverBatchAsync(
-        IReadOnlyList<DeliveryJob> jobs, Stream content, CancellationToken cancellationToken)
+        IReadOnlyList<DeliveryJob> jobs, Stream content, Func<long, bool> ownsLease, CancellationToken cancellationToken)
     {
         if (jobs.Count == 0) return new Dictionary<long, DeliveryResult>();
         var first = jobs[0];
@@ -58,13 +82,20 @@ public sealed class DirectMxTransport(
         if (jobs.Any(x => x.MessageId != first.MessageId || x.Sender != first.Sender || x.RouteDomainId != first.RouteDomainId
             || x.OriginRuleId != first.OriginRuleId || x.ForwardDepth != first.ForwardDepth || Domain(x) != Domain(first)))
             throw new ArgumentException("Batch jobs must share content, sender, recipient domain, route and forwarding trace.", nameof(jobs));
-        var rejected = new Dictionary<string, DeliveryResult>(StringComparer.OrdinalIgnoreCase);
-        var result = await DeliverCoreAsync(first, content, jobs.Select(x => x.Recipient).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), rejected, cancellationToken);
-        return jobs.ToDictionary(x => x.Id, x => rejected.GetValueOrDefault(x.Recipient) ?? result);
+        var rejected = new Dictionary<string, DeliveryResult>(StringComparer.Ordinal);
+        var active = jobs;
+        string[] SelectRecipients()
+        {
+            // DNS, signing and connection setup can span several renewal intervals.
+            active = jobs.Where(x => ownsLease(x.Id)).ToArray();
+            return active.Select(x => x.Recipient).Distinct(StringComparer.Ordinal).ToArray();
+        }
+        var result = await DeliverCoreAsync(first, content, SelectRecipients, rejected, cancellationToken);
+        return active.ToDictionary(x => x.Id, x => rejected.GetValueOrDefault(x.Recipient) ?? result);
     }
 
     private async Task<DeliveryResult> DeliverCoreAsync(DeliveryJob job, Stream content,
-        IReadOnlyList<string> recipients, Dictionary<string, DeliveryResult>? rejected, CancellationToken cancellationToken)
+        Func<string[]> selectRecipients, Dictionary<string, DeliveryResult>? rejected, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
         if (!AddressParser.TrySplit(job.Recipient, out _, out var domain))
@@ -78,18 +109,19 @@ public sealed class DirectMxTransport(
         {
             // MX 解析失败通常是临时性 DNS 问题；没有 MX 时按 SMTP 标准回退到域名本身。
             var response = await PerformanceTelemetry.MeasureAsync("dns.mx", () => lookupClient.QueryAsync(domain, QueryType.MX, cancellationToken: cancellationToken));
+            if (ClassifyMxResponse((DnsResponseCode)response.Header.ResponseCode) is { } failure) return failure;
             mxDnssecAuthenticated = transportSecurity.IsTrustedDnssecResponse(response);
             var mxRecords = response.Answers.MxRecords().ToArray();
-            if (mxRecords.Any(x => x.Exchange.Value == "."))
+            if (mxRecords.Length == 1 && mxRecords[0].Preference == 0 && mxRecords[0].Exchange.Value == ".")
             {
                 return DeliveryResult.Permanent(
                     "Recipient domain publishes Null MX and does not accept email.",
                     diagnostic: new DeliveryDiagnostic("DNS", DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "null-mx"));
             }
-            hosts = mxRecords
+            hosts = mxRecords.Where(x => x.Exchange.Value != ".")
                 .GroupBy(x => x.Preference)
                 .OrderBy(group => group.Key)
-                .SelectMany(group => group.OrderBy(_ => Random.Shared.Next()))
+                .SelectMany(group => group.OrderByDescending(x => Preference(domain, x.Exchange.Value.TrimEnd('.'))).ThenBy(_ => Random.Shared.Next()))
                 .Select(x => x.Exchange.Value.TrimEnd('.'))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
@@ -100,6 +132,7 @@ public sealed class DirectMxTransport(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
+            if (exception is DnsResponseException dns && ClassifyMxResponse(dns.Code) is { } failure) return failure;
             logger.LogWarning(
                 exception,
                 "MX lookup failed for delivery job {JobId}: recipient={Recipient}, domain={Domain}.",
@@ -183,6 +216,7 @@ public sealed class DirectMxTransport(
             string? remoteAddress = null;
             string? tlsProtocol = null;
             string? tlsCipherSuite = null;
+            DeliveryResult? accepted = null;
             try
             {
                 var deliverySecurity = danePolicy is not null || stsPolicy?.Mode == "enforce"
@@ -265,11 +299,24 @@ public sealed class DirectMxTransport(
                     tlsProtocol = client.SslProtocol.ToString();
                     tlsCipherSuite = client.SslCipherSuite.ToString();
                 }
+                var peer = new Peer(client.IsSecure, client.Capabilities.HasFlag(MailKit.Net.Smtp.SmtpCapabilities.Pipelining));
                 string response;
+                var recipients = selectRecipients();
+                if (recipients.Length == 0) throw new OperationCanceledException("All recipient leases were lost.");
+                var sender = ParseEnvelopeSender(job.Sender);
+                var addresses = recipients.Select(MailboxAddress.Parse).ToArray();
                 try
                 {
                     response = await PerformanceTelemetry.MeasureAsync("smtp.send-and-peer-response", () => client.SendAsync(
-                        message, ParseEnvelopeSender(job.Sender), recipients.Select(MailboxAddress.Parse).ToArray(), cancellationToken));
+                        message, sender, addresses, cancellationToken));
+                    accepted = DeliveryResult.Success(response, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: "250", TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, SessionSummary: response));
+                }
+                catch (Exception error) when (error is not SmtpCommandException)
+                {
+                    logger.LogWarning(error, "Unconfirmed SMTP outcome for job {JobId} via {Host}. Suppressing immediate MX failover.", job.Id, host);
+                    return DeliveryResult.Temporary("451 4.4.2 SMTP outcome unknown. Delivery may have been accepted.",
+                        $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress,
+                            DurationMilliseconds: stopwatch.ElapsedMilliseconds, FailureCategory: "smtp-ambiguous"));
                 }
                 finally
                 {
@@ -284,6 +331,10 @@ public sealed class DirectMxTransport(
                                 ? DeliveryResult.Permanent(failure.Value.Response, host, diagnostic)
                                 : DeliveryResult.Temporary(failure.Value.Response, host, diagnostic);
                         }
+                }
+                if (!useRelay)
+                {
+                    _mx.Put((domain, host), peer, 320 + 2L * (domain.Length + host.Length), 120);
                 }
                 if (!allowConnectionReuse || connectionPool?.Enabled != true)
                     await client.DisconnectAsync(true, cancellationToken);
@@ -303,7 +354,12 @@ public sealed class DirectMxTransport(
                     job.Recipient,
                     response);
                 if (allowConnectionReuse && connectionPool?.Enabled == true) lease.MarkSuccessful(remoteAddress);
-                return DeliveryResult.Success(response, $"{host}:{DeliveryPort}", new DeliveryDiagnostic("SMTP", RemoteAddress: remoteAddress, SmtpStatusCode: "250", TlsProtocol: tlsProtocol, TlsCipherSuite: tlsCipherSuite, DurationMilliseconds: stopwatch.ElapsedMilliseconds, SessionSummary: response));
+                return accepted;
+            }
+            catch (Exception exception) when (accepted is not null)
+            {
+                logger.LogWarning(exception, "Post-acceptance cleanup failed for job {JobId} via {Host}. Retaining SMTP success.", job.Id, host);
+                return accepted;
             }
             catch (SmtpCommandException exception)
             {
@@ -362,7 +418,7 @@ public sealed class DirectMxTransport(
         foreach (var host in hosts)
         {
             var result = await deliverToHost(host);
-            if (result.Succeeded || result.PermanentFailure) return result;
+            if (result.Succeeded || result.PermanentFailure || result.Diagnostic?.FailureCategory == "smtp-ambiguous") return result;
             lastResult = result;
         }
         return lastResult ?? noHostsResult();
@@ -496,6 +552,7 @@ internal static class OutboundMessage
     {
         using var performance = PerformanceTelemetry.Stage("mime.parse-and-sign");
         var message = await MimeMessage.LoadAsync(content, persistent, cancellationToken);
+        message.Headers.RemoveAll(HeaderId.ReturnPath);
         if (message.MessageId is null && job?.Message?.InternetMessageId is { } storedMessageId)
             message.MessageId = storedMessageId;
         var hasSenderDomain = AddressParser.TrySplit(sender, out _, out var domainName);

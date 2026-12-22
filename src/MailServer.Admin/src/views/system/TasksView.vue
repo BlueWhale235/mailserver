@@ -23,7 +23,6 @@ interface ScheduledTask {
 
 interface TaskExecution {
   id: string
-  taskName?: string
   scheduledTaskId: string
   status: 'Running' | 'Succeeded' | 'Failed' | 'Cancelled'
   startedAt: string
@@ -242,7 +241,7 @@ function formatInterval(minutes: number) {
 }
 
 function executionTaskName(execution: TaskExecution) {
-  return tasks.value.find(task => task.id === execution.scheduledTaskId)?.name ?? execution.taskName ?? '未知任务'
+  return tasks.value.find(task => task.id === execution.scheduledTaskId)?.name ?? '未知任务'
 }
 
 function executionDuration(execution: TaskExecution) {
@@ -339,7 +338,7 @@ onMounted(loadTasks)
     </div>
   </v-card>
 
-  <v-dialog v-model="editOpen" max-width="560" persistent>
+  <v-dialog v-model="editOpen" max-width="560" persistent @request-close="requestCloseEdit">
     <v-card>
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-cog-outline</v-icon> 编辑任务：{{ editTarget?.name }}</v-card-title>
       <v-card-text class="task-edit-fields">

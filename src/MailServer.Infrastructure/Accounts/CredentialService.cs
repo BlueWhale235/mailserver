@@ -11,8 +11,11 @@ public sealed class CredentialService : ICredentialService, IDisposable
     private static readonly object User = new();
     private static readonly SemaphoreSlim VerificationSlots = new(Math.Max(1, Environment.ProcessorCount));
     private readonly Microsoft.Extensions.Caching.Memory.MemoryCache _verified = new(
-        new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 4096 });
+        new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 4096, TrackStatistics = true });
     private readonly byte[] _cacheKey = RandomNumberGenerator.GetBytes(32);
+
+    public Microsoft.Extensions.Caching.Memory.MemoryCacheStatistics? Statistics => _verified.GetCurrentStatistics();
+    public void ClearVerified() => _verified.Clear();
 
     public string HashPassword(string password) => _passwordHasher.HashPassword(User, password);
 

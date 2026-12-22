@@ -9,27 +9,95 @@ import "google/protobuf/empty.proto";
 // Login is anonymous. All other calls require authorization: Bearer <credential>.
 service Webmail {
   rpc Login(LoginRequest) returns (LoginResponse);
+  rpc RenewSession(RenewRequest) returns (LoginResponse);
+  rpc Devices(DeviceRequest) returns (DeviceList);
   rpc GetSession(google.protobuf.Empty) returns (Session);
   rpc ListFolders(google.protobuf.Empty) returns (ListFoldersResponse);
   rpc ListMessages(ListMessagesRequest) returns (MessagePage);
   rpc SearchMessages(SearchMessagesRequest) returns (MessagePage);
   rpc GetMessage(GetMessageRequest) returns (MessageDetail);
+  // Authenticated user is always the organizer or the responding attendee.
+  rpc SubmitMail(ComposeMail) returns (Submission);
+  rpc UpdateMail(MailChange) returns (google.protobuf.Empty);
+  rpc DeleteFolder(DeleteFolderRequest) returns (google.protobuf.Empty);
+  rpc CreateFolder(NewFolder) returns (google.protobuf.Empty);
+  rpc SaveMeeting(SaveMeetingRequest) returns (MeetingInfo);
+  rpc GetMeeting(MeetingKey) returns (MeetingInfo);
+  rpc ReplyMeeting(ReplyMeetingRequest) returns (MeetingInfo);
+  rpc RemindMeeting(RemindMeetingRequest) returns (MeetingInfo);
+  rpc CancelMeeting(CancelMeetingRequest) returns (MeetingInfo);
+  rpc GetMailPreferences(google.protobuf.Empty) returns (MailPreferenceSettings);
+  rpc SaveMailPreferences(MailPreferenceSettings) returns (google.protobuf.Empty);
+  rpc SendReadReceipt(MessageConsent) returns (ActionResult);
+  rpc Unsubscribe(MessageConsent) returns (ActionResult);
+  // Streams the stored message bytes in data frames, without MIME parsing.
+  rpc GetRawMessage(GetMessageRequest) returns (stream AttachmentChunk);
   rpc DownloadAttachment(DownloadAttachmentRequest) returns (stream AttachmentChunk);
+  rpc UpdateMessages(UpdateMessagesRequest) returns (google.protobuf.Empty);
+  rpc SubmitMessage(SubmitMessageRequest) returns (SubmitMessageResponse);
+}
+
+message UpdateMessagesRequest {
+  repeated int64 message_ids = 1;
+  string action = 2;
+  string flag_color = 3; // Required for action "color".
+}
+
+message SubmitMessageRequest {
+  string to = 1;
+  string cc = 2;
+  string bcc = 3;
+  string subject = 4;
+  string text_body = 5;
+  string html_body = 6;
+  repeated ComposeAttachment attachments = 7;
+  bool draft = 8;
+  bool separate = 9;
+  int64 draft_id = 10;
+  string from_address = 11;
+  int64 source = 12;
+  string mode = 13;
+  bool quote = 14;
+  bool plain_quote = 15;
+  bool receipt = 16;
+  bool urgent = 17;
+  google.protobuf.Timestamp send_at = 18;
+}
+
+message ComposeAttachment {
+  string filename = 1;
+  bytes data = 2;
+  int64 source_message_id = 3;
+  string source_attachment_id = 4;
+}
+
+message SubmitMessageResponse {
+  int32 sent_count = 1;
+  bool partially_sent = 2;
+  int64 draft_id = 3;
+  repeated Attachment attachments = 4;
 }
 
 message LoginRequest {
   string address = 1;
   string password = 2;
+  string device_name = 3;
+  bool remember = 4;
+  string device_id = 5;
 }
 
 message LoginResponse {
   string credential = 1;
   Session session = 2;
+  string refresh = 3;
+  int64 account_id = 4;
+  google.protobuf.Timestamp absolute_expiry = 5;
 }
 
 message Session {
   string address = 1;
   google.protobuf.Timestamp expires_at = 2;
+  repeated string shared_addresses = 3;
 }
 
 message Folder {
@@ -37,6 +105,7 @@ message Folder {
   string name = 2;
   int64 total_count = 3;
   int64 unread_count = 4;
+  bool can_delete = 5;
 }
 
 message ListFoldersResponse {
@@ -63,6 +132,7 @@ message SearchMessagesRequest {
   google.protobuf.Timestamp since = 6;
   google.protobuf.Timestamp before = 7;
   optional bool unread = 8;
+  bool starred = 11;
   int32 page_size = 9;
   string cursor = 10;
 }
@@ -86,6 +156,9 @@ message MessageSummary {
   google.protobuf.Timestamp internal_date = 8;
   bool unread = 9;
   int64 size = 10;
+  string mailbox_address = 11;
+  bool starred = 12;
+  string flag_color = 13; // RFC 9979 color, empty if unflagged or unassigned.
 }
 
 message GetMessageRequest {
@@ -99,12 +172,35 @@ message MessageDetail {
   string html_body = 3;
   repeated Attachment attachments = 4;
   bool body_truncated = 5;
+  string bcc = 6;
+  // CID image parts that have no filename or attachment disposition.
+  repeated Attachment inline_images = 7;
+  // MIME metadata is untrusted. Fetch authoritative state via GetMeeting before offering actions.
+  MeetingInfo invitation = 8;
+  repeated ContactCard contacts = 9;
+  bool receipt_requested = 10;
+  bool has_unsubscribe = 11;
+  string reply_address = 12;
+  repeated string reply_cc = 13;
+  bool starred = 14;
+  bool draft = 15;
+  string draft_bcc = 16;
+  string draft_body = 17;
+  string draft_source = 18;
+  string draft_mode = 19;
+  bool draft_quote = 20;
+  bool draft_receipt = 21;
+  bool draft_plain = 22;
+  bool draft_urgent = 23;
+  string draft_send_at = 24;
 }
 
 message Attachment {
   string id = 1;
   string file_name = 2;
   string content_type = 3;
+  optional int64 size = 4;
+  string content_id = 5;
 }
 
 message DownloadAttachmentRequest {
@@ -113,9 +209,127 @@ message DownloadAttachmentRequest {
 }
 
 message AttachmentChunk {
-  // The first frame carries metadata. Further frames contain decoded bytes.
+  // Attachment downloads begin with metadata, followed by decoded bytes.
+  // Raw message streams contain only data frames.
   oneof payload {
     Attachment attachment = 1;
     bytes data = 2;
   }
+}
+
+message ContactCard { string name = 1; repeated string emails = 2; repeated string phones = 3; }
+message MeetingKey { string uid = 1; string organizer = 2; }
+message RemindMeetingRequest { string uid = 1; int32 expected_sequence = 2; }
+message MeetingGuest {
+  string address = 1;
+  string status = 2;
+  string recurrence_id = 3;
+  string replied_at = 4;
+  string affiliation = 5;
+  int32 sequence = 6;
+}
+message MeetingInfo {
+  MeetingKey key = 1;
+  int32 sequence = 2;
+  string method = 3;
+  string title = 4;
+  string location = 5;
+  string description = 6;
+  // ISO 8601 UTC, floating local time, or calendar date with exclusive end.
+  string start = 7;
+  string end = 8;
+  string time_zone = 9;
+  bool all_day = 10;
+  repeated MeetingGuest attendees = 11;
+  string recurrence_id = 12;
+  bool cancelled = 13;
+  repeated string cancelled_instances = 14;
+  string recurrence_rule = 15;
+  repeated MeetingGuest instance_replies = 16;
+  repeated MeetingGuest history = 17;
+  string reminded_at = 18;
+}
+message SaveMeetingRequest {
+  // Stable client-generated UUID for idempotent creation and updates.
+  string request_id = 1;
+  // Empty on create. Supply both uid and expected_sequence when rescheduling.
+  string uid = 2;
+  int32 expected_sequence = 3;
+  string title = 4;
+  string location = 5;
+  string description = 6;
+  string start = 7;
+  string end = 8;
+  repeated string attendees = 9;
+  string recurrence_rule = 10;
+}
+message ReplyMeetingRequest {
+  MeetingKey key = 1;
+  int32 sequence = 2;
+  string status = 3; // ACCEPTED, TENTATIVE, DECLINED
+  string recurrence_id = 4;
+}
+message CancelMeetingRequest {
+  string uid = 1;
+  int32 expected_sequence = 2;
+  string recurrence_id = 3;
+}
+
+message MessageConsent { int64 message_id = 1; bool confirm = 2; }
+message ActionResult { bool sent = 1; }
+message InboxRule {
+  string name = 1;
+  string field = 2;
+  string op = 3;
+  repeated string values = 4;
+  string folder = 5;
+  bool enabled = 6;
+}
+
+message MailPreferenceSettings {
+  reserved 1;
+  repeated InboxRule rules = 8;
+  bool has_legacy_backup = 9;
+  int64 revision = 10;
+  string vacation_text = 2;
+  google.protobuf.Timestamp starts_at = 3;
+  google.protobuf.Timestamp ends_at = 4;
+  int32 interval_days = 5;
+  bool vacation_disabled = 6;
+  bool vacation_always = 7;
+}
+
+message Upload { string name = 1; bytes data = 2; }
+message ComposeMail {
+  string request_id = 1;
+  string to = 2;
+  string cc = 3;
+  string bcc = 4;
+  string subject = 5;
+  string text = 6;
+  string mode = 7;
+  int64 source = 8;
+  bool quote = 9;
+  bool receipt = 10;
+  bool draft = 11;
+  repeated Upload files = 12;
+  int64 draft_id = 13;
+  repeated string keep_attachments = 14;
+  bool plain_quote = 15;
+  string html = 16;
+}
+message Submission { string id = 1; bool draft = 2; }
+message MailChange { int64 message_id = 1; string action = 2; int64 folder_id = 3; }
+message DeleteFolderRequest { int64 folder_id = 1; }
+message NewFolder { string name = 1; }
+
+message RenewRequest { string refresh = 1; bool active = 2; }
+message DeviceRequest { string revoke = 1; }
+message DeviceList { repeated DeviceInfo items = 1; }
+message DeviceInfo {
+  string id = 1;
+  string device_name = 2;
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp last_active_at = 4;
+  bool current = 5;
 }

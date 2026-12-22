@@ -206,10 +206,14 @@ public sealed class ResourceRuntime(string role, IConfiguration configuration)
             if (settings.Values is { } values)
             {
                 values.Validate();
+                var budget = Role switch { "all" => values.CacheBytes, "smtp" => values.CacheBytes / 2,
+                    "imap" => values.CacheBytes / 4, "worker" => values.CacheBytes / 16 * 3,
+                    "api" => values.CacheBytes / 16, _ => 0 };
+                if (Node.Enabled) budget = values.CacheBytes;
                 if (AdaptiveOptions.Enabled)
                 {
                     HeavyBudget.Configure(true);
-                    var adaptiveBudget = CacheBudgets.Resize(Node.Enabled ? values.CacheBytes : 32L * 1024 * 1024, cache.Options.Enabled);
+                    var adaptiveBudget = CacheBudgets.Resize(budget, cache.Options.Enabled);
                     cache.Reconfigure(adaptiveBudget.ConfigurationBytes, Math.Min(values.EntryBytes, adaptiveBudget.ConfigurationBytes),
                         values.VersionPollSeconds, values.AbsoluteRefreshSeconds, values.MaximumConcurrentLoads, values.RuleFallbackBatchSize);
                     Smtp.Resize(128);
@@ -221,9 +225,6 @@ public sealed class ResourceRuntime(string role, IConfiguration configuration)
                     _profileId = settings.ProfileId; _configurationId = requestedConfigurationId; _applyFailed = false;
                     return;
                 }
-                var budget = Role switch { "all" => values.CacheBytes, "smtp" => values.CacheBytes / 2,
-                    "imap" or "worker" => values.CacheBytes / 4, _ => 0 };
-                if (Node.Enabled) budget = values.CacheBytes;
                 var allocation = CacheBudgets.Resize(budget, cache.Options.Enabled);
                 cache.Reconfigure(allocation.ConfigurationBytes, Math.Min(values.EntryBytes, allocation.ConfigurationBytes), values.VersionPollSeconds,
                     values.AbsoluteRefreshSeconds, values.MaximumConcurrentLoads, values.RuleFallbackBatchSize);
@@ -333,7 +334,7 @@ public sealed class ResourceSettingsService(IDbContextFactory<MailDbContext> fac
         if (state == "applied" && serviceStarting) state = "applying";
         var serviceIssue = roles.Any(role => usage.ServiceStates?.GetValueOrDefault(role) is "stopped" or "error");
         if (state == "applied" && serviceIssue) state = "failed";
-        var estimatedBytes = cache.EstimatedBytes + (fetchCache?.EstimatedBytes ?? 0) + (diagnostics?.EstimatedBufferBytes ?? 0);
+        var estimatedBytes = (runtime?.CacheBudgets.AuxiliaryBytes ?? 0) + cache.EstimatedBytes + (fetchCache?.EstimatedBytes ?? 0) + (diagnostics?.EstimatedBufferBytes ?? 0);
         var process = new ResourceProcessView(
             $"{Environment.MachineName}:{Environment.ProcessId}", Environment.MachineName, roles,
             DateTimeOffset.UtcNow, estimatedBytes, usage, state,

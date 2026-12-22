@@ -20,9 +20,10 @@ public static class DependencyInjection
     {
         services.TryAddSingleton(configuration);
         var database = configuration.GetSection(DatabaseOptions.SectionName).Get<DatabaseOptions>() ?? new DatabaseOptions();
-        if (database.Provider != DatabaseProvider.MySql && (configuration.GetValue("Node:Enabled", false)
-            || string.Equals(configuration["Storage:Provider"], "S3", StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("Node mode and S3 storage require a shared MySQL database.");
+        if (!string.Equals(configuration["Storage:Provider"] ?? "File", "File", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Storage:Provider must be File. Verify Storage:RootPath before starting.");
+        if (database.Provider != DatabaseProvider.MySql && configuration.GetValue("Node:Enabled", false))
+            throw new InvalidOperationException("Node mode requires a shared MySQL database.");
         if (database.ContextPoolSize is < 1 or > 4096)
             throw new ArgumentOutOfRangeException("Database:ContextPoolSize", "Context pool size must be between 1 and 4096.");
         var connectionString = configuration.GetConnectionString("MailDatabase")
@@ -65,6 +66,11 @@ public static class DependencyInjection
         services.AddSingleton<SmtpConnectionPool>();
         services.AddSingleton(provider => new LocalLogDatabase(configuration, provider.GetService<Microsoft.Extensions.Logging.ILogger<LocalLogDatabase>>() ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalLogDatabase>.Instance));
         services.AddSingleton<LocalLogWriter>();
+        services.AddSingleton<AccountLoginCache>();
+        services.AddSingleton<AccountLoginCacheSettingsService>();
+        if (runtime.Role == "all")
+            services.AddHostedService(provider => provider.GetRequiredService<AccountLoginCacheSettingsService>());
+        services.AddSingleton<AccountLoginCacheInvalidation>();
         services.AddSingleton<AuditStampInterceptor>();
         services.AddSingleton<PerformanceCollector>();
         services.AddSingleton<PerformanceSqlInterceptor>();
@@ -72,6 +78,7 @@ public static class DependencyInjection
         services.AddSingleton<PerformanceTransactionInterceptor>();
         services.AddPooledDbContextFactory<MailDbContext>((provider, options) =>
         {
+            options.AddInterceptors(provider.GetRequiredService<AccountLoginCacheInvalidation>(), AccountLoginCacheInvalidation.TransactionEnd.Instance);
             options.AddInterceptors(LocalLogCommitInterceptor.Instance, provider.GetRequiredService<AuditStampInterceptor>());
             options.AddInterceptors(provider.GetRequiredService<AdaptiveDatabaseLatencyInterceptor>());
             options.AddInterceptors(provider.GetRequiredService<PerformanceSqlInterceptor>());

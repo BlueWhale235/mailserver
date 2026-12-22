@@ -1,4 +1,6 @@
+import { useActions } from './actions.js';
 import { h, reactive } from './vendor/vue.runtime-3.5.42.js';
+import './mail-reader.js';
 
 export function mailLink(url, className, children, attributes = {}) {
     return h('a', { href: url, class: className, 'data-mail-link': '', ...attributes }, children);
@@ -22,7 +24,7 @@ function avatar(sender, className, unread = false) {
         [initial, unread ? h('span', { class: 'message-indicator' }) : null]);
 }
 
-function foldersView(mailbox, signingOut, signOut) {
+function foldersView(mailbox, signingOut, signOut, actions) {
     const management = new Set(['archive', 'junk', 'trash']);
     const groups = [
         ['文件夹', mailbox.folders.filter(folder => !management.has(folder.icon))],
@@ -33,6 +35,7 @@ function foldersView(mailbox, signingOut, signOut) {
             brand('MailServer', true),
             h('div', { class: 'account' }, h('span', { class: 'account-address', title: mailbox.address }, mailbox.address))
         ]),
+        actions.quick(),
         h('nav', { class: 'folders', 'aria-label': '邮件文件夹' }, groups.filter(([, items]) => items.length).map(([name, items]) =>
             h('div', { class: 'folder-group', key: name }, [
                 h('h2', name),
@@ -133,6 +136,7 @@ function messageRow(message, mailbox) {
         avatar(message.sender, 'message-avatar', message.unread),
         h('span', { class: 'message-copy' }, [
             h('span', { class: 'message-from', title: message.from }, [
+                message.starred ? h('span', { class: 'flagged', 'aria-label': '星标' }, '★ ') : null,
                 message.unread ? h('span', { class: 'sr-only' }, '未读：') : null, message.sender
             ]),
             h('span', { class: 'message-subject' }, message.subject || '（无主题）')
@@ -200,7 +204,7 @@ function utcTimestamp(value) {
     return value.slice(0, 10) + ' ' + value.slice(11, 16) + ' UTC';
 }
 
-function messageDetails(reader) {
+function messageDetails(reader, files) {
     const headers = [['发件人', reader.from || '未知发件人'], ['收件人', reader.to], ['抄送', reader.cc], ['邮件大小', reader.size]];
     return h('div', { class: 'envelope' }, [
         h('div', { class: 'envelope-row' }, [
@@ -217,16 +221,15 @@ function messageDetails(reader) {
                 h('dl', { class: 'envelope-fields' }, headers.filter(([, value]) => value)
                     .flatMap(([label, value]) => [h('dt', label), h('dd', value)]))
             ]),
-            reader.attachments.length ? h('a', { class: 'text-link attachment-jump', href: '#attachments' },
-                `${reader.attachments.length} 个附件`) : null
+            files.length ? h('a', { class: 'text-link attachment-jump', href: '#attachments' },
+                `${files.length} 个附件`) : null
         ])
     ]);
 }
 
 function readerBody(reader) {
     const body = reader.htmlDocument ? [
-        h('p', { class: 'privacy-note' }, '邮件中的远程图片已阻止。'),
-        h('iframe', { class: 'mail-html', title: '邮件正文', sandbox: '', srcdoc: reader.htmlDocument })
+        h('webmail-message-body', { key: reader.id, '.message': reader })
     ] : [reader.textBody.trim() ? h('pre', { class: 'mail-text' }, reader.textBody)
         : h('p', { class: 'empty-list' }, '此邮件没有可显示的正文。')];
     return h('div', { class: 'message-body' }, [
@@ -238,42 +241,66 @@ function readerBody(reader) {
 function attachments(items) {
     return items.length ? h('section', { class: 'attachments', id: 'attachments', 'aria-labelledby': 'attachments-heading' }, [
         h('h2', { id: 'attachments-heading' }, ['附件 ', h('span', items.length)]),
-        h('ul', items.map(file => h('li', { key: file.id }, h('a', {
-            href: file.url, class: 'attachment', download: '', title: file.name, 'aria-label': '下载 ' + file.name
-        }, [h('span', { class: 'attachment-icon', 'aria-hidden': 'true' }), h('span', { class: 'attachment-name' }, file.name)]))))
+        h('ul', items.map(file => h('li', { key: file.id, class: 'attachment' }, [
+            h('span', { class: 'attachment-icon', 'aria-hidden': 'true' }),
+            h('span', { class: 'attachment-name' }, [
+                file.name, file.sizeLabel ? h('small', { class: 'attachment-size' }, '（' + file.sizeLabel + '）') : null
+            ]),
+            file.previewUrl ? h('a', {
+                href: file.previewUrl, target: '_blank', rel: 'noopener noreferrer', 'aria-label': '预览 ' + file.name
+            }, '预览') : null,
+            h('a', { href: file.url, download: '', 'aria-label': '下载 ' + file.name }, '下载')
+        ])))
     ]) : null;
 }
 
-function readerPane(reader, key) {
+function readerPane(reader, key, actions) {
     if (!reader) return h('section', { class: 'reading-placeholder', 'aria-label': '阅读区' }, [
         h('div', { class: 'empty-mail', 'aria-hidden': 'true' }, icon('inbox')),
         h('h2', '选择一封邮件')
     ]);
+    const files = reader.attachments.filter(file => !file.inline);
     return h('section', { key, class: 'reader', 'aria-labelledby': 'reader-title', tabindex: -1 }, [
         h('div', { class: 'reader-toolbar' }, [
             mailLink(reader.returnUrl, 'button quiet reader-back', '返回邮件列表', { title: '返回邮件列表' }),
-            h('span', { class: 'reader-folder' }, reader.folder)
+            h('span', { class: 'reader-folder' }, reader.folder),
+            h('details', { class: 'reader-more' }, [
+                h('summary', { class: 'button quiet' }, '更多操作'),
+                h('a', {
+                    class: 'button quiet',
+                    href: '/api/webmail/mail/' + encodeURIComponent(reader.id) + '/raw',
+                    target: '_blank',
+                    rel: 'noopener noreferrer'
+                }, '查看原文')
+            ])
         ]),
         h('article', { class: 'reader-content' }, [
             h('h1', { id: 'reader-title' }, reader.subject || '（无主题）'),
-            messageDetails(reader),
+            messageDetails(reader, files),
+            actions.toolbar(reader),
+            ...actions.cards(reader),
             readerBody(reader),
-            attachments(reader.attachments)
+            attachments(files)
         ])
     ]);
 }
 
 export const MailboxView = {
-    props: ['mailbox', 'busy', 'collapsed', 'toggleSidebar', 'shortcut', 'submitSearch', 'signOut', 'signingOut'],
+    props: ['mailbox', 'busy', 'readerLoading', 'collapsed', 'toggleSidebar', 'shortcut', 'submitSearch', 'signOut', 'signingOut', 'reload'],
     setup(props) {
+        const actions = useActions(props);
         return () => {
             const mailbox = props.mailbox;
-            return h('div', { class: ['mail-shell', { 'has-reader': mailbox.reader, 'sidebar-collapsed': props.collapsed }] }, [
-                foldersView(mailbox, props.signingOut, props.signOut),
+            return h('div', { class: ['mail-shell', { 'has-reader': mailbox.reader || props.readerLoading, 'sidebar-collapsed': props.collapsed }] }, [
+                foldersView(mailbox, props.signingOut, props.signOut, actions),
                 h('main', { class: 'mail-desk', 'aria-busy': String(props.busy) }, [
                     messageList(mailbox, props),
-                    readerPane(mailbox.reader, mailbox.reader ? mailbox.reader.id + '|' + mailbox.listUrl : null)
-                ])
+                    props.readerLoading ? h('section', { class: 'reader reader-loading', 'aria-label': '阅读邮件' },
+                        h('div', { class: 'reader-loading-status', role: 'status' }, [
+                            h('span', { class: 'reader-spinner', 'aria-hidden': 'true' }), '正在加载邮件...'
+                        ]))
+                        : readerPane(mailbox.reader, mailbox.reader ? mailbox.reader.id + '|' + mailbox.listUrl : null, actions)
+                ]), actions.overlay()
             ]);
         };
     }

@@ -243,6 +243,9 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetime");
 
+                    b.Property<string>("DsnOptions")
+                        .HasColumnType("longtext");
+
                     b.Property<int>("ForwardDepth")
                         .HasColumnType("int");
 
@@ -298,7 +301,11 @@ namespace MailServer.Migrations.MySql.Migrations
 
                     b.HasIndex("RouteDomainId");
 
-                    b.HasIndex("Status", "NextAttemptAt");
+                    b.HasIndex("Status", "LeaseUntil")
+                        .HasDatabaseName("ix_delivery_expired");
+
+                    b.HasIndex("Status", "NextAttemptAt", "CreatedAt")
+                        .HasDatabaseName("ix_delivery_ready");
 
                     b.ToTable("delivery_jobs", (string)null);
                 });
@@ -980,8 +987,17 @@ namespace MailServer.Migrations.MySql.Migrations
 
                     b.HasIndex("ScheduledDeleteAt");
 
+                    b.HasIndex("MailboxId", "ModSeq")
+                        .HasDatabaseName("ix_folder_changes");
+
                     b.HasIndex("MailboxId", "Uid")
                         .IsUnique();
+
+                    b.HasIndex("MailboxId", "DeletedAt", "Uid")
+                        .HasDatabaseName("ix_folder_active_uid");
+
+                    b.HasIndex("MailboxId", "DeletedAt", "InternalDate", "Id")
+                        .HasDatabaseName("ix_folder_page");
 
                     b.ToTable("mailbox_messages", (string)null);
                 });
@@ -1367,6 +1383,26 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.ToTable("sent_copy_jobs", (string)null);
                 });
 
+            modelBuilder.Entity("MailServer.Domain.SharedMailboxMember", b =>
+                {
+                    b.Property<long>("SharedAccountId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("MemberAccountId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("DomainId")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("SharedAccountId", "MemberAccountId");
+
+                    b.HasIndex("MemberAccountId", "DomainId");
+
+                    b.HasIndex("SharedAccountId", "DomainId");
+
+                    b.ToTable("shared_mailbox_members", (string)null);
+                });
+
             modelBuilder.Entity("MailServer.Domain.SrsAddressMapping", b =>
                 {
                     b.Property<string>("Token")
@@ -1631,6 +1667,28 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.ToTable("tls_report_deliveries", (string)null);
                 });
 
+            modelBuilder.Entity("MailServer.Infrastructure.AcceptedEvent", b =>
+                {
+                    b.Property<long>("MessageId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("int");
+
+                    b.Property<long>("Due")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Payload")
+                        .IsRequired()
+                        .HasColumnType("longtext");
+
+                    b.HasKey("MessageId");
+
+                    b.HasIndex("Due", "MessageId");
+
+                    b.ToTable("smtp_accepted_events", (string)null);
+                });
+
             modelBuilder.Entity("MailServer.Infrastructure.BounceNotification", b =>
                 {
                     b.Property<long>("Id")
@@ -1644,6 +1702,9 @@ namespace MailServer.Migrations.MySql.Migrations
 
                     b.Property<int>("DeliveryAttempt")
                         .HasColumnType("int");
+
+                    b.Property<string>("DsnOptions")
+                        .HasColumnType("longtext");
 
                     b.Property<long>("JobId")
                         .HasColumnType("bigint");
@@ -1756,6 +1817,35 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.HasKey("DomainId");
 
                     b.ToTable("domain_delivery_probes", (string)null);
+                });
+
+            modelBuilder.Entity("MailServer.Infrastructure.MailInteraction", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(64)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<long>("AccountId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("varchar(32)");
+
+                    b.Property<string>("Payload")
+                        .IsRequired()
+                        .HasColumnType("longtext");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("AccountId", "Kind");
+
+                    b.ToTable("mail_interactions", (string)null);
                 });
 
             modelBuilder.Entity("MailServer.Domain.DeliveryJob", b =>
@@ -1980,6 +2070,27 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.Navigation("Rule");
                 });
 
+            modelBuilder.Entity("MailServer.Domain.SharedMailboxMember", b =>
+                {
+                    b.HasOne("MailServer.Domain.MailAccount", "MemberAccount")
+                        .WithMany()
+                        .HasForeignKey("MemberAccountId", "DomainId")
+                        .HasPrincipalKey("Id", "DomainId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("MailServer.Domain.MailAccount", "SharedAccount")
+                        .WithMany()
+                        .HasForeignKey("SharedAccountId", "DomainId")
+                        .HasPrincipalKey("Id", "DomainId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("MemberAccount");
+
+                    b.Navigation("SharedAccount");
+                });
+
             modelBuilder.Entity("MailServer.Domain.SrsAddressMapping", b =>
                 {
                     b.HasOne("MailServer.Domain.MailDomain", "Domain")
@@ -2007,6 +2118,15 @@ namespace MailServer.Migrations.MySql.Migrations
                     b.HasOne("MailServer.Domain.MailDomain", null)
                         .WithOne()
                         .HasForeignKey("MailServer.Infrastructure.DomainDeliveryProbe", "DomainId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("MailServer.Infrastructure.MailInteraction", b =>
+                {
+                    b.HasOne("MailServer.Domain.MailAccount", null)
+                        .WithMany()
+                        .HasForeignKey("AccountId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

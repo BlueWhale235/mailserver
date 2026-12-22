@@ -1,4 +1,4 @@
-import { isPreviewMode, mockApi, mockApiDownload } from './mockApi'
+import { isPreviewMode } from './previewMode'
 
 export interface ApiProblem {
   title?: string
@@ -103,7 +103,7 @@ function isMultipartBody(body: BodyInit | null | undefined): boolean {
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  if (isPreviewMode()) return mockApi<T>(path, init)
+  if (import.meta.env.DEV && isPreviewMode()) return (await import('./mockApi')).mockApi<T>(path, init)
   const method = (init.method || 'GET').toUpperCase()
   const headers = new Headers(init.headers)
   if (init.body && !isMultipartBody(init.body) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
@@ -129,7 +129,7 @@ export interface ApiDownload {
 }
 
 export async function apiDownload(path: string, init: RequestInit = {}): Promise<ApiDownload> {
-  if (isPreviewMode()) return mockApiDownload(path, init)
+  if (import.meta.env.DEV && isPreviewMode()) return (await import('./mockApi')).mockApiDownload(path, init)
   const method = (init.method || 'GET').toUpperCase()
   const headers = new Headers(init.headers)
   if (init.body && !isMultipartBody(init.body) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')

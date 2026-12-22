@@ -4,7 +4,7 @@
 
 MailServer 是一个基于 .NET 10 的自托管邮件服务器，提供 SMTP 收发、IMAP 邮箱访问、管理 API 和 Vue 管理后台。SMTP、IMAP、API 和投递 Worker 可以由 CLI 一起启动，也可以独立运行。
 
-[Webmail 网关](webmail_src/README.md)可独立构建和部署，通过 MailServer 的 gRPC 服务登录现有邮箱、查找邮件、阅读正文和下载附件。
+[Webmail 网关](webmail_src/README.md)可独立构建和部署，通过 MailServer 的 gRPC 服务收发邮件，支持富文本写信、HTML 引用、草稿、附件、搜索、整理邮件和会议邀请。
 
 ## 部署方式
 
@@ -26,7 +26,7 @@ chmod +x mailserver
 
 **Docker Compose。** 在源码目录参照 [mailserver.example.json](mailserver.example.json) 和 [.env.example](.env.example) 准备 `mailserver.json` 和 `.env`，按[部署指南](docs/deployment.md#docker)启动 MySQL、初始化数据库和管理员，再启动各服务。镜像构建会编译管理后台，需在 Dockerfile 的构建阶段提供 Node.js 和 npm。
 
-**分机部署。** 各节点使用同一 MySQL 业务库，邮件原文通过共享目录或 S3 兼容对象存储访问，配置见[分机部署指南](docs/distributed-deployment.md)。SQLite 适用于单机且只运行一个投递 Worker 的场景。
+**分机部署。** 各节点使用同一 MySQL 业务库，邮件原文通过共享文件目录访问，配置见[分机部署指南](docs/distributed-deployment.md)。SQLite 适用于单机且只运行一个投递 Worker 的场景。
 
 当前版本需要全新的业务数据库，旧版 GUID 数据库无法直接升级，详见[本机日志与雪花 ID](docs/local-logs-and-snowflake-ids.md)。域名、端口和证书配置见[服务配置](docs/configuration.md)。
 

@@ -16,6 +16,7 @@ public sealed class MySqlFactAttribute : FactAttribute
     }
 }
 
+[Collection("Shared MySQL acceptance database")]
 public sealed class MySqlAcceptanceTests
 {
     [Fact]

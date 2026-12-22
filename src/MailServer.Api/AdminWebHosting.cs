@@ -201,20 +201,35 @@ public static class AdminWebHosting
         });
     }
 
+    internal static void UseAdminStaticFiles(this WebApplication app)
+    {
+        // Direct index.html requests also need the configured PathBase in <base>.
+        app.UseWhen(ctx => !ctx.Request.Path.Equals("/admin/index.html", StringComparison.OrdinalIgnoreCase)
+            && !ctx.Request.Path.Equals("/v2/index.html", StringComparison.OrdinalIgnoreCase),
+            branch => branch.UseStaticFiles());
+    }
+
     internal static void MapAdminSpaFallback(WebApplication app)
+    {
+        MapAdminSpa(app, "admin");
+        MapAdminSpa(app, "v2");
+    }
+
+    private static void MapAdminSpa(WebApplication app, string directory)
     {
         // Existing files are served by StaticFileMiddleware. A missing Vite asset
         // must remain 404 instead of falling through to the SPA document.
-        app.MapGet("/admin/assets/{**path}", () => Results.NotFound()).AllowAnonymous();
+        app.MapGet($"/{directory}/assets/{{**path}}", () => Results.NotFound()).AllowAnonymous();
 
         // Do not use the :nonfile constraint here: domain routes can legitimately
         // end with values such as example.com and still belong to the Vue router.
-        app.MapGet("/admin/{**path}", async (HttpContext http, IWebHostEnvironment environment) =>
+        app.MapGet($"/{directory}/{{**path}}", async (HttpContext http, IWebHostEnvironment environment) =>
         {
-            var indexPath = Path.Combine(environment.WebRootPath, "admin", "index.html");
+            var indexPath = Path.Combine(environment.WebRootPath, directory, "index.html");
+            var pathBase = System.Text.Encodings.Web.HtmlEncoder.Default.Encode(http.Request.PathBase.ToUriComponent());
             return File.Exists(indexPath)
                 ? Results.Content((await File.ReadAllTextAsync(indexPath, http.RequestAborted))
-                    .Replace("<base href=\"/admin/\"", $"<base href=\"{System.Text.Encodings.Web.HtmlEncoder.Default.Encode(http.Request.PathBase.ToUriComponent())}/admin/\"", StringComparison.Ordinal),
+                    .Replace($"<base href=\"/{directory}/\"", $"<base href=\"{pathBase}/{directory}/\"", StringComparison.Ordinal),
                     "text/html; charset=utf-8")
                 : Results.Problem("The Vue administration bundle is not available.", statusCode: 503);
         }).AllowAnonymous();

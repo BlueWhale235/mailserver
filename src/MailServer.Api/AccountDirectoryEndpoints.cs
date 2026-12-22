@@ -1,4 +1,5 @@
 using MailServer.Infrastructure;
+using MailServer.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace MailServer.Api;
@@ -7,6 +8,38 @@ public static class AccountDirectoryEndpoints
 {
     public static void MapAccountDirectory(this RouteGroupBuilder api)
     {
+        var members = api.MapGroup("/domains/{id:long}/accounts/{accountId:long}/members");
+        members.MapGet("", async (long id, long accountId, MailDbContext db, CancellationToken ct) =>
+        {
+            if (!await db.Accounts.AnyAsync(x => x.DomainId == id && x.Id == accountId, ct)) return Results.NotFound();
+            var rows = await db.SharedMailboxMembers.AsNoTracking()
+                .Where(x => x.DomainId == id && x.SharedAccountId == accountId)
+                .OrderBy(x => x.MemberAccount.LocalPart)
+                .Select(x => new { x.MemberAccountId, address = x.MemberAccount.LocalPart + "@" + x.MemberAccount.Domain.Name })
+                .ToListAsync(ct);
+            return Results.Ok(rows);
+        }).RequireDomainPermission(PermissionCodes.DomainAccountRead);
+        members.MapPut("/{memberId:long}", async (long id, long accountId, long memberId, MailDbContext db, CancellationToken ct) =>
+        {
+            if (accountId == memberId) return Results.BadRequest(new { error = "共享邮箱不能添加自身为成员。" });
+            if (await db.Accounts.CountAsync(x => x.DomainId == id && (x.Id == accountId || x.Id == memberId), ct) != 2)
+                return Results.NotFound();
+            var membership = db.SharedMailboxMembers.Where(x => x.DomainId == id && x.SharedAccountId == accountId && x.MemberAccountId == memberId);
+            if (await membership.AnyAsync(ct)) return Results.NoContent();
+            db.SharedMailboxMembers.Add(new SharedMailboxMember { DomainId = id, SharedAccountId = accountId, MemberAccountId = memberId });
+            try { await db.SaveChangesAsync(ct); }
+            catch (DbUpdateException)
+            {
+                if (!await membership.AnyAsync(ct)) throw;
+            }
+            return Results.NoContent();
+        }).RequireDomainPermission(PermissionCodes.DomainAccountManage);
+        members.MapDelete("/{memberId:long}", async (long id, long accountId, long memberId, MailDbContext db, CancellationToken ct) =>
+        {
+            await db.SharedMailboxMembers.Where(x => x.DomainId == id && x.SharedAccountId == accountId && x.MemberAccountId == memberId)
+                .ExecuteDeleteAsync(ct);
+            return Results.NoContent();
+        }).RequireDomainPermission(PermissionCodes.DomainAccountManage);
         api.MapGet("/account-directories", async (string? query, int? page, HttpContext http,
             PermissionService permissions, AdminApplicationService administration, CancellationToken ct) =>
         {

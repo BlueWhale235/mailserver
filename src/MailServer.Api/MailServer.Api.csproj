@@ -15,6 +15,7 @@
     <PackageReference Include="Swashbuckle.AspNetCore" />
     <PackageReference Include="Google.Protobuf" />
     <PackageReference Include="Grpc.AspNetCore.Server" />
+    <PackageReference Include="AngleSharp" />
     <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
     <Protobuf Include="Protos/webmail.proto" GrpcServices="Server" />
   </ItemGroup>
@@ -32,12 +33,18 @@
     <Exec WorkingDirectory="../MailServer.Admin" Command="npm ci" Condition="'$(SkipAdminBuild)' != 'true' and !Exists('../MailServer.Admin/node_modules') and Exists('../MailServer.Admin/package-lock.json')" />
     <Exec WorkingDirectory="../MailServer.Admin" Command="npm install" Condition="'$(SkipAdminBuild)' != 'true' and !Exists('../MailServer.Admin/node_modules') and !Exists('../MailServer.Admin/package-lock.json')" />
     <Exec WorkingDirectory="../MailServer.Admin" Command="npm run build" Condition="'$(SkipAdminBuild)' != 'true'" />
-    <Error Condition="!Exists('../MailServer.Admin/dist/index.html')" Text="Build the Vue administration UI before building MailServer.Api with SkipAdminBuild=true." />
+    <Error Condition="!Exists('../MailServer.Admin/dist/index.html') or !Exists('../MailServer.Admin/dist/v2/index.html')" Text="Build both Vue administration UIs with npm run build before building MailServer.Api with SkipAdminBuild=true." />
     <ItemGroup>
-      <AdminSpaResource Include="..\MailServer.Admin\dist\**\*" />
+      <AdminSpaResource Include="..\MailServer.Admin\dist\**\*" Exclude="..\MailServer.Admin\dist\v2\**\*" />
       <EmbeddedResource Include="@(AdminSpaResource)">
         <LogicalName>MailServer.Api.StaticWebAssets/wwwroot/admin/%(AdminSpaResource.RecursiveDir)%(AdminSpaResource.Filename)%(AdminSpaResource.Extension)</LogicalName>
         <ManifestResourceName>MailServer.Api.StaticWebAssets/wwwroot/admin/%(AdminSpaResource.RecursiveDir)%(AdminSpaResource.Filename)%(AdminSpaResource.Extension)</ManifestResourceName>
+        <WithCulture>false</WithCulture>
+      </EmbeddedResource>
+      <AdminV2Resource Include="..\MailServer.Admin\dist\v2\**\*" />
+      <EmbeddedResource Include="@(AdminV2Resource)">
+        <LogicalName>MailServer.Api.StaticWebAssets/wwwroot/v2/%(AdminV2Resource.RecursiveDir)%(AdminV2Resource.Filename)%(AdminV2Resource.Extension)</LogicalName>
+        <ManifestResourceName>MailServer.Api.StaticWebAssets/wwwroot/v2/%(AdminV2Resource.RecursiveDir)%(AdminV2Resource.Filename)%(AdminV2Resource.Extension)</ManifestResourceName>
         <WithCulture>false</WithCulture>
       </EmbeddedResource>
     </ItemGroup>

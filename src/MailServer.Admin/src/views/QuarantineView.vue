@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useConfirmation } from '../lib/useConfirmation'
 import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
@@ -8,6 +9,7 @@ import { api, jsonBody } from '../lib/api'
 import { useAuthStore } from '../stores/auth'
 import { downloadQuarantineRaw, quarantineStatuses, type QuarantineDetail, type QuarantinePage, type QuarantineRecord, type QuarantineStatus } from '../lib/quarantine'
 
+const confirmAction = useConfirmation()
 const auth = useAuthStore()
 const domains = ref<Array<{ id: string; name: string }>>([])
 const domainId = ref<string | null>(null)
@@ -127,9 +129,9 @@ async function execute() {
     if (succeeded) { action.value = null; detailOpen.value = false; await load() }
   } finally { saving.value = false }
 }
-function cancelAction() {
+async function cancelAction() {
   if (saving.value) return
-  if (note.value.trim() && !globalThis.confirm('审核备注尚未提交，确定放弃？')) return
+  if (note.value.trim() && !await confirmAction('审核备注尚未提交，确定放弃？', { title: '放弃审核备注？', accept: '放弃备注' })) return
   action.value = null
 }
 watch(domainId, () => { detailOpen.value = false; rows.value = []; resetAndLoad() })
@@ -137,7 +139,7 @@ watch([status, days], resetAndLoad)
 watch(page, load)
 watch(search, () => { ++version; globalThis.clearTimeout(timer); timer = globalThis.setTimeout(resetAndLoad, 350) })
 watch(detailOpen, value => { if (!value) ++detailVersion })
-onBeforeRouteLeave(() => !saving.value && (!action.value || !note.value.trim() || globalThis.confirm('审核备注尚未提交，确定离开？')))
+onBeforeRouteLeave(() => !saving.value && (!action.value || !note.value.trim() || confirmAction('审核备注尚未提交，确定离开？')))
 onBeforeUnmount(() => { ++version; ++detailVersion; globalThis.clearTimeout(timer) })
 onMounted(() => { void loadDomains(); void load() })
 </script>
@@ -193,7 +195,7 @@ onMounted(() => { void loadDomains(); void load() })
       <v-card-actions><v-btn :disabled="saving || downloadLoading" @click="detailOpen = false">关闭</v-btn><v-btn prepend-icon="mdi-download" :loading="downloadLoading" :disabled="detailLoading || saving" @click="downloadRaw">下载完整 .eml</v-btn><template v-if="canManage && target.status === 'PendingReview'"><v-btn color="error" :disabled="detailLoading || saving || downloadLoading" @click="requestAction('delete')">删除</v-btn><v-btn color="primary" :disabled="!detail || detailLoading || saving || downloadLoading" @click="requestAction('release')">放行邮件</v-btn></template></v-card-actions>
     </v-card>
   </v-dialog>
-  <v-dialog :model-value="!!action" max-width="560" persistent>
+  <v-dialog :model-value="!!action" max-width="560" persistent @request-close="cancelAction">
     <v-card :title="`${actionLabel}隔离邮件`"><v-card-text>
       <p v-if="batchTargets.length" class="mb-2">已选 {{ batchTargets.length }} 封邮件</p>
       <p class="mb-4">{{ action === 'release' ? '放行将邮件投递到原收件人的收件箱；请确认内容安全。' : '删除后该记录不能再放行；审核记录仍会保留。' }}</p>

@@ -76,7 +76,7 @@ Linux 自包含发布不需要预装 .NET，但仍使用系统的 glibc、OpenSS
 
 ## 上线前
 
-SMTP、IMAP、API 分机、共享目录、S3 后端和节点资源预算配置见[分机部署](distributed-deployment.md)。
+SMTP、IMAP、API 分机、共享目录和节点资源预算配置见[分机部署](distributed-deployment.md)。
 
 - 完成 MX、A/AAAA、PTR、SPF、DKIM、DMARC 配置。
 - 使用受信任插件或隔离服务增加反垃圾与病毒扫描。

@@ -7,7 +7,32 @@ public sealed class PreparedMessageContent : Stream
 {
     private FileStream? _source;
     private string? _path;
-    public ContentDescriptor Descriptor { get; }
+    private int _offset;
+    public ContentDescriptor Descriptor { get; private set; }
+    internal PreparedMessageContent(string path, ContentDescriptor descriptor, int reserved) : this(path, descriptor)
+    {
+        _offset = reserved;
+        Position = 0;
+    }
+
+    // The reserved prefix is invisible to plugins and authentication. Publish it only after verification.
+    internal async Task<bool> FinishHeaderAsync(string header, CancellationToken token)
+    {
+        if (_offset == 0 || header.Length > _offset || !header.EndsWith("\r\n", StringComparison.Ordinal)) return false;
+        var bytes = System.Text.Encoding.ASCII.GetBytes(header[..^2].PadRight(_offset - 2) + "\r\n");
+        await _source!.DisposeAsync();
+        await using (var writer = new FileStream(_path!, FileMode.Open, FileAccess.Write, FileShare.None, 4096, true))
+        {
+            await writer.WriteAsync(bytes, token);
+            writer.Flush(true);
+        }
+        _offset = 0;
+        _source = Open(_path!);
+        var digest = await System.Security.Cryptography.SHA256.HashDataAsync(_source, token);
+        Descriptor = new ContentDescriptor(Convert.ToHexStringLower(digest), Length);
+        Position = 0;
+        return true;
+    }
     public PreparedMessageContent(string path, ContentDescriptor descriptor)
     {
         _path = Path.GetFullPath(path); Descriptor = descriptor; _source = Open(_path);
@@ -17,6 +42,7 @@ public sealed class PreparedMessageContent : Stream
     public bool TryTransferTo(string destination)
     {
         if (_path is null) throw new ObjectDisposedException(nameof(PreparedMessageContent));
+        if (_offset != 0) return false;
         var sourcePath = _path;
         // File.Move can silently copy across volumes. Only use it after proving
         // the Linux device identity; unsupported platforms retain the verified stream copy.
@@ -50,11 +76,19 @@ public sealed class PreparedMessageContent : Stream
     public override bool CanRead => _source?.CanRead == true;
     public override bool CanSeek => _source?.CanSeek == true;
     public override bool CanWrite => false;
-    public override long Length => _source!.Length;
-    public override long Position { get => _source!.Position; set => _source!.Position = value; }
+    public override long Length => _source!.Length - _offset;
+    public override long Position { get => _source!.Position - _offset; set => _source!.Position = value < 0 ? throw new IOException() : checked(value + _offset); }
     public override int Read(byte[] buffer, int offset, int count) => _source!.Read(buffer, offset, count);
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) => _source!.ReadAsync(buffer, token);
-    public override long Seek(long offset, SeekOrigin origin) => _source!.Seek(offset, origin);
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        Position = checked(offset + (origin switch
+        {
+            SeekOrigin.Begin => 0, SeekOrigin.Current => Position, SeekOrigin.End => Length,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin))
+        }));
+        return Position;
+    }
     public override void Flush() { }
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();

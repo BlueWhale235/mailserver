@@ -306,6 +306,9 @@ public sealed class CleanupQueueService(
                 if (restoredAccount?.DeletedAt is null) throw new RecycleBinConflictException("账号已恢复或被清理，请刷新回收站。");
                 if (!await db.Domains.IgnoreQueryFilters().AnyAsync(x => x.Id == restoredAccount.DomainId && x.DeletedAt == null, cancellationToken))
                     throw new RecycleBinConflictException("所属域尚未恢复，请先恢复域。");
+                if (await db.Aliases.AnyAsync(x => x.DomainId == restoredAccount.DomainId &&
+                        x.SourceLocalPart == restoredAccount.LocalPart, cancellationToken))
+                    throw new RecycleBinConflictException("该账号地址已被别名使用，请先修改或删除该别名。");
                 restoredAccount.DeletedAt = restoredAccount.PurgeAfter = null; restoredAccount.DeletedBy = null; restoredAccount.IsEnabled = true;
                 var accountMailboxes = await db.Mailboxes.IgnoreQueryFilters().Where(x => x.AccountId == id).ToListAsync(cancellationToken);
                 foreach (var accountMailbox in accountMailboxes)
@@ -605,12 +608,13 @@ public sealed class CacheCleanupTaskHandler(
     IDbContextFactory<MailDbContext> factory,
     IOptions<StorageOptions> storage,
     IOptions<MaintenanceOptions> maintenance,
-    IClock clock) : IScheduledTaskHandler
+    IClock clock, MailDiskCache? disk = null) : IScheduledTaskHandler
 {
     public string Type => "cache.cleanup";
     public async Task<ScheduledTaskRunResult> RunAsync(ScheduledTask task, CancellationToken cancellationToken)
     {
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
+        disk?.Trim();
         var expired = await db.MtaStsPolicyCaches.Where(x => x.ExpiresAt < clock.UtcNow).ToListAsync(cancellationToken);
         db.MtaStsPolicyCaches.RemoveRange(expired);
         var srs = await db.SrsAddressMappings.Where(x => x.ExpiresAt < clock.UtcNow).ToListAsync(cancellationToken);
@@ -625,6 +629,19 @@ public sealed class CacheCleanupTaskHandler(
             {
                 if (File.GetLastWriteTimeUtc(file) >= cutoff) continue;
                 File.Delete(file); removed++;
+            }
+        }
+        // Clean only abandoned spool names created by SmtpConnection in the managed directory.
+        var incoming = Path.Combine(Path.GetFullPath(storage.Value.RootPath), ".incoming");
+        if (storage.Value.InboundTemporaryPath == null && Directory.Exists(incoming))
+        {
+            var cutoff = clock.UtcNow.AddHours(-Math.Max(24, maintenance.Value.TemporaryFileRetentionHours)).UtcDateTime;
+            foreach (var file in Directory.EnumerateFiles(incoming, "mailserver-*.eml"))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!Guid.TryParse(Path.GetFileNameWithoutExtension(file)["mailserver-".Length..], out _) ||
+                    File.GetLastWriteTimeUtc(file) >= cutoff) continue;
+                try { File.Delete(file); removed++; } catch (IOException) { }
             }
         }
         return new ScheduledTaskRunResult(expired.Count + srs.Count + removed, 0);

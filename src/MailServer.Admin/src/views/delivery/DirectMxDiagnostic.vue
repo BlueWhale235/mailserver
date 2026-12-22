@@ -2,7 +2,7 @@
 import { showNotification } from '../../lib/notifications'
 import { computed, ref, watch } from 'vue'
 import { api } from '../../lib/api'
-import { isPreviewMode } from '../../lib/mockApi'
+import { isPreviewMode } from '../../lib/previewMode'
 import StatusPill from '../../components/StatusPill.vue'
 import type { DnsDiagnosticResult } from './types'
 

@@ -13,8 +13,33 @@ using Xunit;
 
 namespace MailServer.Tests;
 
+[Collection("Shared MySQL acceptance database")]
 public sealed class DeliveryCompletionRegressionTests
 {
+    [Fact]
+    public async Task ConcurrentCompletionKeepsLeaseFencesAndPerRecipientAttempts()
+    {
+        await using var env = await TestEnvironment.CreateAsync("Sqlite");
+        var queue = env.Services.GetRequiredService<IDeliveryQueue>();
+        var jobs = new List<DeliveryJob>();
+        for (var i = 0; i < 6; i++) jobs.Add(await env.SeedAsync(1));
+        var results = await Task.WhenAll(jobs.Select((job, i) => queue.CompleteAsync(
+            new DeliveryLease(job, i == 2 ? "stale" : job.LeaseOwner!, 1, job.LeaseUntil!.Value),
+            i < 4 ? DeliveryResult.Success("250 ok") : i == 4 ? DeliveryResult.Temporary("451 wait")
+                : DeliveryResult.Permanent("550 refused"), default)));
+        Assert.False(results[2].Applied);
+        Assert.Equal(5, results.Count(x => x.Applied));
+        await using var db = await env.Factory.CreateDbContextAsync();
+        Assert.Equal(3, await db.DeliveryJobs.CountAsync(x => x.Status == DeliveryStatus.Delivered));
+        Assert.Equal(1, await db.DeliveryJobs.CountAsync(x => x.Status == DeliveryStatus.Deferred));
+        Assert.Equal(1, await db.DeliveryJobs.CountAsync(x => x.Status == DeliveryStatus.Failed));
+        Assert.Equal(DeliveryStatus.Processing, (await db.DeliveryJobs.FindAsync(jobs[2].Id))!.Status);
+        Assert.Equal(5, await db.DeliveryAttempts.CountAsync());
+        Assert.Single(await db.BounceNotifications.ToListAsync());
+        jobs[4].Recipient = "x@other.example";
+        Assert.Equal(new[] { jobs[0], jobs[4], jobs[1] }, DeliveryQueue.FairShare(jobs, 3));
+    }
+
     public static IEnumerable<object[]> CompletionCases()
     {
         foreach (var provider in Providers())
@@ -127,7 +152,8 @@ public sealed class DeliveryCompletionRegressionTests
         using var worker = ActivatorUtilities.CreateInstance<BounceNotificationWorker>(env.Services);
         using var competingWorker = ActivatorUtilities.CreateInstance<BounceNotificationWorker>(env.Services);
         await Task.WhenAll(worker.ProcessNextAsync(default), competingWorker.ProcessNextAsync(default));
-        Assert.False(await verify.BounceNotifications.AnyAsync(x => x.JobId == job.Id));
+        var remaining = await verify.BounceNotifications.AsNoTracking().SingleOrDefaultAsync(x => x.JobId == job.Id);
+        Assert.True(remaining is null, $"Unconsumed notification: claims={remaining?.Claims}, error={remaining?.LastError}");
         var notifications = env.Services.GetRequiredService<DeliveryNotificationService>();
         await Assert.ThrowsAsync<BounceClaimLostException>(() => notifications.SubmitAsync(job.Sender, job.Recipient,
             pending.Reason, job.Id.ToString(), job.Attempts, pending.Kind, (pending.Id, 1), default));
@@ -152,9 +178,15 @@ public sealed class DeliveryCompletionRegressionTests
         var failing = new FailingNotificationStore();
         var notifications = ActivatorUtilities.CreateInstance<DeliveryNotificationService>(env.Services, failing);
         using var worker = ActivatorUtilities.CreateInstance<BounceNotificationWorker>(env.Services, notifications);
-        Assert.True(await worker.ProcessNextAsync(default));
         await using var db = await env.Factory.CreateDbContextAsync();
         var query = db.BounceNotifications.AsNoTracking().Where(x => x.JobId == job.Id);
+        // MySQL DATETIME can round the initial due time up to the next second.
+        // Use a known due notification for both attempts, independent of clock precision.
+        var initial = await query.SingleAsync();
+        Assert.NotNull(initial.AvailableAt);
+        Assert.True(initial.AvailableAt <= DateTimeOffset.UtcNow.AddSeconds(1));
+        await query.ExecuteUpdateAsync(set => set.SetProperty(x => x.AvailableAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        Assert.True(await worker.ProcessNextAsync(default));
         var retry = await query.SingleAsync();
         Assert.True(retry.AvailableAt > DateTimeOffset.UtcNow);
         Assert.Equal("Temporary store failure", retry.LastError);
@@ -229,7 +261,9 @@ public sealed class DeliveryCompletionRegressionTests
         {
             var root = Path.Combine(Path.GetTempPath(), "mailserver-completion-" + MailServer.Domain.SnowflakeIds.NewId().ToString());
             Directory.CreateDirectory(root);
-            var connection = provider == "MySql" ? Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")!
+            var connection = provider == "MySql"
+                ? Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_COMPLETION_CONNECTION")
+                    ?? Environment.GetEnvironmentVariable("MAILSERVER_TEST_MYSQL_CONNECTION")!
                 : "Data Source=" + Path.Combine(root, "test.db") + ";Pooling=False";
             if (provider == "MySql" && !connection.Contains("mailserver_acceptance", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("An isolated acceptance database is required.");

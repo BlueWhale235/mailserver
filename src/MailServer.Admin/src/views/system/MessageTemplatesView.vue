@@ -251,7 +251,7 @@ onBeforeUnmount(() => {
         <v-icon size="19">mdi-email-remove-outline</v-icon><span><b>永久失败</b><small>远端明确拒收，立即生成退信</small></span>
       </button>
       <button :class="{ active: activeTemplate === 'retry' }" role="tab" :aria-selected="activeTemplate === 'retry'" @click="activeTemplate = 'retry'">
-        <v-icon size="19">mdi-email-clock-outline</v-icon><span><b>重试耗尽</b><small>达到最大尝试次数后生成退信</small></span>
+        <v-icon size="19">mdi-clock-alert-outline</v-icon><span><b>重试耗尽</b><small>达到最大尝试次数后生成退信</small></span>
       </button>
       <button :class="{ active: activeTemplate === 'quota' }" role="tab" :aria-selected="activeTemplate === 'quota'" @click="activeTemplate = 'quota'">
         <v-icon size="19">mdi-email-alert-outline</v-icon><span><b>超限退信</b><small>收件方容量不足，提示手动联系收件人</small></span>

@@ -1,0 +1,23 @@
+.rich-editor { flex: 1; display: flex; flex-direction: column; min-height: 335px; }
+.insert-toolbar, .rich-toolbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; min-height: 44px; padding: 4px 6px; }
+.insert-toolbar { position: relative; z-index: 1; }
+.rich-toolbar { gap: 2px; border: 1px solid #edf0f3; border-radius: 6px; background: #f4f5f7; }
+.rich-toolbar select, .rich-tool { min-height: 29px; border: 1px solid transparent; border-radius: 4px; padding: 1px 5px; background: transparent; color: #263443; font: inherit; font-size: 13px; }
+.rich-toolbar select { cursor: pointer; }
+.rich-tool { min-width: 27px; }
+.rich-tool:hover, .rich-tool[aria-pressed='true'], .rich-toolbar select:hover { background: #e4effd; border-color: #d4e3f5; }
+.bold-icon { font-weight: 750; }
+.italic-icon { font-family: Georgia, serif; font-style: italic; }
+.underline-icon { text-decoration: underline; }
+.strike-icon { text-decoration: line-through; }
+.rich-canvas { flex: 1; min-height: 230px; padding: 13px 4px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; background: #fff; }
+
+.compose-pane { color-scheme: light; background: white; color: #263443; padding: 0 12px; border-radius: 6px; }
+.compose-pane .rich-editor { min-height: 254px; }
+.compose-pane .rich-canvas { min-height: 150px; font: 16px/1.65 "Microsoft YaHei",sans-serif; }
+.rich-canvas img { max-width: 100%; height: auto; vertical-align: middle; }
+.compose-pane button { cursor: pointer; }
+.compose-pane .insert-toolbar svg:not(.editor-icon) { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.compose-pane .toolbar-select { color: #263443; font-size: 13px; }
+.compose-pane .rich-toolbar select { color: #263443; background: white; }
+.compose-pane:focus-within { outline: 2px solid var(--accent); }

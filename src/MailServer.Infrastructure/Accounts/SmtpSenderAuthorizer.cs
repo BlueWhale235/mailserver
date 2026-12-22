@@ -17,9 +17,16 @@ public sealed class SmtpSenderAuthorizer(IDbContextFactory<MailDbContext> dbFact
 
         async Task<(Authorization Value, long Size)> LoadAsync(CancellationToken token) =>
             (new Authorization(await IsAuthorizedCoreAsync(accountId, senderLocalPart, senderDomain, token)), 256);
-        return cache is null ? (await LoadAsync(cancellationToken)).Value.Allowed
+        var personalSender = cache is null ? (await LoadAsync(cancellationToken)).Value.Allowed
             : (await cache.GetAsync($"sender:{accountId}:{senderLocalPart}@{senderDomain}",
                 ConfigurationScopes.Routing, LoadAsync, cancellationToken, TimeSpan.FromSeconds(10))).Allowed;
+        if (personalSender) return true;
+
+        // Read membership on every delegated send so revocation applies across nodes.
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.SharedMailboxMembers.AnyAsync(x => x.MemberAccountId == accountId
+            && x.MemberAccount.IsEnabled && x.SharedAccount.IsEnabled && x.SharedAccount.Domain.IsActive
+            && x.SharedAccount.Domain.Name == senderDomain && x.SharedAccount.LocalPart == senderLocalPart, cancellationToken);
     }
 
     private sealed record Authorization(bool Allowed);

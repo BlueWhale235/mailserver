@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import { useConfirmation } from '../lib/useConfirmation'
 import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { inspectFirewallLines } from '../lib/firewallInput'
 import PageHeader from '../components/PageHeader.vue'
+import StatusPill from '../components/StatusPill.vue'
 import { api, jsonBody } from '../lib/api'
 import { useAuthStore } from '../stores/auth'
 interface Rule { id: string; cidr: string; note?: string; isEnabled: boolean }
+const confirmAction = useConfirmation()
 const auth = useAuthStore()
 const rules = ref<Rule[]>([])
 const search = ref<string | null>('')
@@ -113,7 +116,7 @@ async function save() {
 function requestDelete(rule: Rule) { if (!auth.can('firewall.manage') || saving.value) return; removing.value = rule; }
 function cancelEdit() { if (saving.value) return; if (dirty.value) discardOpen.value = true; else editor.value = false }
 function beforeUnload(event: globalThis.BeforeUnloadEvent) { if (dirty.value || saving.value) { event.preventDefault(); event.returnValue = '' } }
-onBeforeRouteLeave(() => !saving.value && (!dirty.value || globalThis.confirm('防火墙规则尚未保存，确定离开？')))
+onBeforeRouteLeave(() => !saving.value && (!dirty.value || confirmAction('防火墙规则尚未保存，确定离开？')))
 onMounted(() => globalThis.addEventListener('beforeunload', beforeUnload))
 onBeforeUnmount(() => { loadToken += 1; if (searchTimer) globalThis.clearTimeout(searchTimer); globalThis.removeEventListener('beforeunload', beforeUnload) })
 async function remove() {
@@ -144,12 +147,8 @@ onMounted(() => void load())
     <div class="table-footer"><span>共 {{ totalCount }} 条规则</span><v-pagination v-model="page" :length="pageCount" density="compact"/></div>
   </section>
   <v-alert v-else type="info" variant="tonal">当前账号没有查看防火墙的权限。</v-alert>
-  <div class="d-flex ga-3 mt-5">
-    <v-btn v-if="auth.can('settings.read')" to="/system/plugins" variant="outlined">插件配置</v-btn>
-    <v-btn v-if="auth.can('audit.read')" to="/system/audit" variant="outlined">审计日志</v-btn>
-    <v-btn v-if="auth.can('settings.read')" to="/system/settings" variant="outlined">全局安全设置</v-btn>
-  </div>
-  <v-dialog v-model="editor" max-width="640" persistent scrollable><v-card :title="target ? '编辑防火墙规则' : '新建防火墙规则'"><v-form @submit.prevent="save"><v-card-text>
+
+  <v-dialog v-model="editor" max-width="640" persistent scrollable @request-close="cancelEdit"><v-card :title="target ? '编辑防火墙规则' : '新建防火墙规则'"><v-form @submit.prevent="save"><v-card-text>
     <v-text-field v-model="form.note" label="备注" placeholder="例如：异常连接来源" :readonly="saving" class="mb-6"/>
     <v-textarea v-model="form.cidr" label="IP / CIDR（一行一个）" :placeholder="'192.0.2.10\n198.51.100.0/24\n2001:db8::/64'" rows="7" :hide-details="false" :error-messages="form.cidr ? inputCheck.errors : []" :readonly="!!target || saving" class="mb-4"/>
     <p class="text-caption mb-4">{{ target ? '已有规则的地址不可修改；需要新增地址请创建新规则。' : `已识别 ${inputCheck.entries.length} 条地址；空行忽略，最多 100 条，共用上方备注。` }}不填写前缀时仅拦截单个地址。</p>

@@ -2046,6 +2046,26 @@ public sealed class CoreTests
         }
     }
 
+    [Theory]
+    [InlineData("red", "")]
+    [InlineData("orange", "$MailFlagBit0")]
+    [InlineData("yellow", "$MailFlagBit1")]
+    [InlineData("green", "$MailFlagBit0 $MailFlagBit1")]
+    [InlineData("blue", "$MailFlagBit2")]
+    [InlineData("purple", "$MailFlagBit0 $MailFlagBit2")]
+    [InlineData("gray", "$MailFlagBit1 $MailFlagBit2")]
+    public void W02_ColoredFlagsRoundTrip(string color, string keywords)
+    {
+        var flags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { @"\Answered", "$Custom", "$mailflagbit0", "$mailflagbit1", "$mailflagbit2" };
+        MailFlagColors.Set(flags, color);
+        Assert.True(flags.SetEquals((@"\Answered $Custom \Flagged " + keywords).Split(' ', StringSplitOptions.RemoveEmptyEntries)));
+        Assert.Equal(color, MailFlagColors.Read(string.Join(' ', flags).ToLowerInvariant()));
+        Assert.Empty(MailFlagColors.Read(keywords));
+        Assert.Empty(MailFlagColors.Read(@"\Flagged $MailFlagBit0 $MailFlagBit1 $MailFlagBit2"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MailFlagColors.Set(flags, "pink"));
+    }
+
     [Fact]
     public async Task MailboxServicePlusFlagsMergeWithoutReplacingExistingKeywords()
     {
@@ -2097,6 +2117,28 @@ public sealed class CoreTests
             Assert.Contains("\\Seen", item.Flags);
             Assert.Contains("$Forwarded", item.Flags);
             Assert.Contains("MyCustomFlag", item.Flags);
+
+            await service.StoreFlagsAsync(mailboxId, "1", true, "+FLAGS", [@"\Flagged"], default);
+            var plain = Assert.Single(await service.FetchAsync(mailboxId, "1", true, default));
+            Assert.Empty(MailFlagColors.ReadForWebmail(plain.Flags));
+            await service.SetFlagColorAsync(mailboxId, [item.Id], "red", default);
+            var red = Assert.Single(await service.FetchAsync(mailboxId, "1", true, default));
+            Assert.Equal("red", MailFlagColors.ReadForWebmail(red.Flags));
+            await service.SetFlagColorAsync(mailboxId, [item.Id], "orange", default);
+            var orange = Assert.Single(await service.FetchAsync(mailboxId, "1", true, default));
+            await service.SetFlagColorAsync(mailboxId, [item.Id], "blue", default);
+            var blue = Assert.Single(await service.FetchAsync(mailboxId, "1", true, default));
+            Assert.DoesNotContain("$WebmailRed", blue.Flags);
+            Assert.Equal("blue", MailFlagColors.Read(blue.Flags));
+            Assert.True(blue.ModSeq > orange.ModSeq);
+            Assert.Single(await service.SearchAsync(mailboxId, "KEYWORD $MailFlagBit2", true, default));
+            await service.StoreFlagsAsync(mailboxId, "1", true, "-FLAGS", [@"\flagged"], default);
+            var cleared = Assert.Single(await service.FetchAsync(mailboxId, "1", true, default));
+            Assert.DoesNotContain("$MailFlagBit", cleared.Flags);
+            Assert.DoesNotContain(@"\Flagged", cleared.Flags);
+            Assert.Contains(@"\Seen", cleared.Flags);
+            Assert.Contains("MyCustomFlag", cleared.Flags);
+            Assert.Contains("$Forwarded", cleared.Flags);
         }
         finally
         {

@@ -11,6 +11,7 @@
     --muted: #a5a5ad;
     --accent: #78adff;
     --blue: #006ffe;
+    --press-tint: rgb(151 185 255 / 20%);
     --radius: .7rem;
     font: 16px/1.5 "Geist", "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
     color: var(--ink);
@@ -57,9 +58,13 @@ a { color: var(--accent); }
 }
 .primary { color: white; background: #0864e0; }
 .primary:hover { background: #0758c8; }
+.primary:active:not(:disabled) { --press-tint: rgb(0 18 48 / 30%); }
 .secondary { color: var(--ink); background: var(--raised); border-color: var(--line); }
 .quiet { color: var(--muted); background: transparent; }
 :is(.quiet, .secondary):hover { color: var(--ink); background: var(--selected); }
+:is(button, a[href], summary, select):not(:disabled):active {
+    background-image: linear-gradient(var(--press-tint), var(--press-tint));
+}
 .text-link { font-size: .83rem; text-underline-offset: .19em; }
 label { display: grid; gap: .4rem; font-size: .84rem; font-weight: 590; }
 input:not([type="hidden"]), select {
@@ -402,6 +407,11 @@ input::placeholder { color: var(--muted); opacity: 1; }
 /* Reading */
 .reading-placeholder { display: grid; place-content: center; justify-items: center; gap: 1.15rem; padding: 1rem; text-align: center; }
 .reading-placeholder h2 { color: var(--muted); font-size: .96rem; font-weight: 570; }
+.reader-loading { display: grid; place-items: center; }
+.reader-loading-status { display: grid; justify-items: center; gap: .85rem; color: var(--muted); }
+.reader-spinner { width: 26px; height: 26px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: reader-spin .8s linear infinite; }
+@keyframes reader-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .reader-spinner { animation: none; } }
 .empty-mail {
     position: relative;
     isolation: isolate;
@@ -451,6 +461,17 @@ input::placeholder { color: var(--muted); opacity: 1; }
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.reader-more { position: relative; flex: none; }
+.reader-more summary { list-style: none; cursor: pointer; }
+.reader-more summary::-webkit-details-marker { display: none; }
+.reader-more a {
+    position: absolute;
+    top: calc(100% + .25rem);
+    right: 0;
+    white-space: nowrap;
+    background: var(--panel);
+    border: 1px solid var(--line);
+}
 .reader-content { width: min(100%, 56rem); margin: 0 auto; padding: 1.2rem clamp(1rem, 2.3vw, 1.8rem) 1.6rem; }
 .reader-content h1 { margin-bottom: .9rem; font-size: clamp(1.2rem, 2.1vw, 1.68rem); line-height: 1.3; font-weight: 630; overflow-wrap: anywhere; }
 .envelope { padding-block: .8rem; border-block: 1px solid var(--line); }
@@ -475,12 +496,11 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .envelope-fields dd { margin: 0; overflow-wrap: anywhere; }
 .message-body { padding-block: .95rem; }
 .message-body .notice { margin-bottom: .65rem; }
-.privacy-note { color: var(--muted); font-size: .8rem; }
 .mail-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.68; }
 .mail-html {
     display: block;
     width: 100%;
-    height: clamp(12rem, 26dvh, 24rem);
+    height: clamp(16rem, 44dvh, 36rem);
     margin-top: .6rem;
     border: 1px solid var(--line);
     border-radius: .5rem;
@@ -501,12 +521,13 @@ input::placeholder { color: var(--muted); opacity: 1; }
     border-radius: .45rem;
     color: var(--ink);
     background: var(--raised);
-    text-decoration: none;
 }
-.attachment:hover { border-color: #50617c; color: var(--accent); }
+.attachment a { flex: none; color: var(--accent); font-size: .82rem; text-decoration: none; }
+.attachment a:hover { text-decoration: underline; }
 .attachment-icon { position: relative; flex: none; width: .72rem; height: .91rem; border: 1.5px solid var(--accent); border-radius: .13rem; }
 .attachment-icon::after { content: ""; position: absolute; inset: .26rem .14rem auto; height: .22rem; border-block: 1px solid var(--accent); }
 .attachment-name { min-width: 0; overflow-wrap: anywhere; font-size: .82rem; }
+.attachment-size { color: var(--muted); white-space: nowrap; }
 
 @media (width > 50rem) {
     .sidebar-collapsed { --sidebar-width: 3.65rem; }

@@ -464,12 +464,12 @@ public sealed class PluginPipeline(
     public Task<PluginDecision> OnDeliveryAsync(DeliveryContext context, CancellationToken cancellationToken) =>
         RunAsync(Ordered(services.GetServices<IDeliveryMiddleware>(), cancellationToken), x => x.InvokeAsync(context, cancellationToken), cancellationToken);
 
-    public Task OnMessageAcceptedAsync(MessageAcceptedContext context, CancellationToken cancellationToken) =>
+    public Task OnMessageAcceptedAsync(MessageAcceptedContext context, CancellationToken cancellationToken, bool retryOnError = false) =>
         NotifyConfiguredAsync(
             services.GetServices<IMessageAcceptedMiddleware>(),
             (middleware, settings) => middleware.InvokeAsync(context with { Settings = settings }, cancellationToken),
             "message accepted",
-            cancellationToken);
+            cancellationToken, retryOnError);
 
     public Task OnDeliveryCompletedAsync(DeliveryCompletedContext context, CancellationToken cancellationToken) =>
         NotifyConfiguredAsync(
@@ -589,8 +589,9 @@ public sealed class PluginPipeline(
         IEnumerable<T> middlewares,
         Func<T, PluginSettingsSnapshot, Task> invoke,
         string eventName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool retryOnError = false)
     {
+        List<Exception>? errors = null;
         IReadOnlyList<T> ordered;
         try
         {
@@ -598,6 +599,7 @@ public sealed class PluginPipeline(
         }
         catch (Exception exception)
         {
+            if (retryOnError) throw;
             logger.LogError(exception, "Unable to prepare plugin notification {EventName}", eventName);
             return;
         }
@@ -620,8 +622,10 @@ public sealed class PluginPipeline(
                 PerformanceTelemetry.Fail(exception);
                 // 通知型插件不应影响主业务结果，异常只进入日志。
                 logger.LogError(exception, "Plugin notification {EventName} failed in {Plugin}", eventName, middleware?.GetType().FullName);
+                if (retryOnError) (errors ??= []).Add(exception);
             }
         }
+        if (errors is not null) throw new AggregateException(errors);
     }
 
     private async Task RecordDecisionAsync(

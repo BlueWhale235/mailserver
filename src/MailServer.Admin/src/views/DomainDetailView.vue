@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useConfirmation } from '../lib/useConfirmation'
 import { showNotification } from '../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter, type RouteLocationNormalized } from "vue-router";
@@ -14,7 +15,6 @@ import { validatePublishedDns, type DomainDnsCheck } from "../lib/domainDns";
 import { readDomainDnsCheck, rememberDomainDnsCheck } from "../lib/domainDnsCheckCache";
 import { usePermission } from "../composables/usePermission";
 import { api, jsonBody } from "../lib/api";
-import { isPreviewMode } from "../lib/mockApi";
 import { downloadQuarantineRaw } from "../lib/quarantine";
 import type { DomainCertificateModel } from "../lib/domainCertificate";
 
@@ -146,6 +146,7 @@ interface PagedQuarantineResult<T> {
   total: number;
 }
 
+const confirmAction = useConfirmation()
 const route = useRoute();
 const router = useRouter();
 const { can } = usePermission();
@@ -1297,7 +1298,7 @@ function guardEditorNavigation(to: RouteLocationNormalized) {
     return false;
   }
   if (!currentEditorDirty.value) return true;
-  return globalThis.confirm(`${currentEditorLabel.value}有未保存修改，确定要放弃并离开吗？`);
+  return confirmAction(`${currentEditorLabel.value}有未保存修改，确定要放弃并离开吗？`);
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
@@ -2013,7 +2014,6 @@ onMounted(() => {
       :domain-id="domainId"
       :domain-name="domain.name"
       :can-manage="can('domain.manage', domainId)"
-      :can-preview="!isPreviewMode() && can('operations.mail.read') && can('operations.mail.content.read')"
     />
 
     <section v-else-if="tab === 'quarantine'">

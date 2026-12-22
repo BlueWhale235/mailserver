@@ -434,7 +434,7 @@ onBeforeUnmount(() => {
     </div>
   </v-card>
 
-  <v-dialog :model-value="createOpen" max-width="920" persistent>
+  <v-dialog :model-value="createOpen" max-width="920" persistent @request-close="requestCloseCreate">
     <v-card class="grant-dialog-card">
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-key-plus</v-icon> 新建 API Key</v-card-title>
       <v-card-text class="grant-dialog-body">
@@ -466,7 +466,7 @@ onBeforeUnmount(() => {
     </v-card>
   </v-dialog>
 
-  <v-dialog :model-value="editGrantsOpen" max-width="920" persistent>
+  <v-dialog :model-value="editGrantsOpen" max-width="920" persistent @request-close="requestCloseEditGrants">
     <v-card class="grant-dialog-card">
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权：{{ editTarget?.name }}</v-card-title>
       <v-card-text class="grant-dialog-body">

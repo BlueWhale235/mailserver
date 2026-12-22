@@ -143,6 +143,8 @@ public sealed class ConfigurationCacheBypass : IDisposable
     public void Dispose() => Current.Value = _previous;
 }
 
+internal interface IRouteCacheEntry { bool IsLocal { get; } }
+
 public sealed class ConfigurationSnapshotCache : IDisposable
 {
     private sealed record CacheValue(object Value, long Version, DateTimeOffset LoadedAt, long Size);
@@ -160,6 +162,9 @@ public sealed class ConfigurationSnapshotCache : IDisposable
     private readonly Meter _meter = new("MailServer.ConfigurationCache", "1.0.0");
     private readonly Counter<long> _hitCounter, _missCounter, _evictionCounter, _failureCounter;
     private readonly Histogram<double> _loadDuration;
+    private readonly Dictionary<string, LinkedListNode<string>> _negative = new();
+    private readonly LinkedList<string> _negativeQueue = new();
+    private long _negativeBytes;
     private long _bytes, _hits, _misses, _reloadFailures;
     private bool _disposed;
     private string? _lastError;
@@ -213,6 +218,8 @@ public sealed class ConfigurationSnapshotCache : IDisposable
             Options.SizeLimitBytes = Math.Max(0, size);
             Options.MaximumEntryBytes = Math.Max(0, Math.Min(size, entrySize));
             foreach (var key in _entries.Where(x => x.Value.Size > Options.MaximumEntryBytes).Select(x => x.Key).ToArray()) Remove(key);
+            while (_negativeBytes > Options.SizeLimitBytes / 8 && _negativeQueue.First != null)
+                Remove(_negativeQueue.First.Value);
             while (_bytes > Options.SizeLimitBytes && _lru.First is not null) Remove(_lru.First.Value);
         }
     }
@@ -233,15 +240,48 @@ public sealed class ConfigurationSnapshotCache : IDisposable
     {
         if (!_entries.Remove(key, out var entry)) return;
         _bytes -= entry.Size;
+        if (_negative.Remove(key, out var negative))
+        {
+            _negativeQueue.Remove(negative);
+            _negativeBytes -= entry.Size;
+        }
         _lru.Remove(_nodes[key]);
         _nodes.Remove(key);
         _evictionCounter.Add(1);
     }
+    // RCPT is evaluated for every recipient. Avoid allocating a loader closure and
+    // async task for hits, while keeping the same version and expiration checks.
+    internal T? TryRoute<T>(string key) where T : class, IRouteCacheEntry
+    {
+        if (!Options.Enabled || ConfigurationCacheBypass.IsActive) return null;
+        lock (_sync)
+        {
+            if (!_entries.TryGetValue(key, out var entry) || entry.Value is not T value ||
+                entry.Version != _versions.GetValueOrDefault(ConfigurationScopes.Routing) ||
+                DateTimeOffset.UtcNow - entry.LoadedAt >= TimeSpan.FromSeconds(
+                    Math.Clamp(Options.AbsoluteRefreshSeconds, 1, value.IsLocal ? 10 : 5))) return null;
+            Touch(key);
+            return value;
+        }
+    }
+
+    private void Touch(string key)
+    {
+        var node = _nodes[key];
+        if (_lru.Last != node)
+        {
+            _lru.Remove(node);
+            _lru.AddLast(node);
+        }
+        Interlocked.Increment(ref _hits);
+        _hitCounter.Add(1);
+    }
+
     public async Task<T> GetAsync<T>(string key, string scope,
         Func<CancellationToken, Task<(T Value, long Size)>> loader, CancellationToken cancellationToken,
         TimeSpan? maximumAge = null) where T : class
     {
-        if (!Options.Enabled || ConfigurationCacheBypass.IsActive) return (await loader(cancellationToken)).Value;
+        if (!Options.Enabled || Options.SizeLimitBytes == 0 || ConfigurationCacheBypass.IsActive) return (await loader(cancellationToken)).Value;
         cancellationToken.ThrowIfCancellationRequested();
         CacheValue? stale;
         TaskCompletionSource<CacheValue> source;
@@ -252,15 +292,17 @@ public sealed class ConfigurationSnapshotCache : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             version = _versions.GetValueOrDefault(scope);
             _entries.TryGetValue(key, out stale);
-            if (stale is not null && stale.Version == version
-                && DateTimeOffset.UtcNow - stale.LoadedAt < (maximumAge is null
-                    ? TimeSpan.FromSeconds(Math.Max(1, Options.AbsoluteRefreshSeconds))
-                    : TimeSpan.FromSeconds(Math.Max(1, Math.Min(Options.AbsoluteRefreshSeconds, maximumAge.Value.TotalSeconds)))))
+            if (stale?.Value is IRouteCacheEntry route && (stale.Version != version ||
+                DateTimeOffset.UtcNow - stale.LoadedAt >= TimeSpan.FromSeconds(route.IsLocal ? 10 : 5)))
             {
-                _lru.Remove(_nodes[key]);
-                _lru.AddLast(_nodes[key]);
-                Interlocked.Increment(ref _hits);
-                _hitCounter.Add(1);
+                Remove(key);
+                stale = null;
+            }
+            var ttl = Math.Max(1, Math.Min(Options.AbsoluteRefreshSeconds, maximumAge?.TotalSeconds ?? double.MaxValue));
+            if (stale is not null && stale.Version == version
+                && DateTimeOffset.UtcNow - stale.LoadedAt < TimeSpan.FromSeconds(ttl))
+            {
+                Touch(key);
                 return (T)stale.Value;
             }
             if (_failures.TryGetValue(scope, out var failure) && DateTimeOffset.UtcNow < failure.RetryAt)
@@ -303,9 +345,18 @@ public sealed class ConfigurationSnapshotCache : IDisposable
             var value = new CacheValue(loaded.Value, version, DateTimeOffset.UtcNow, Math.Max(1, loaded.Size));
             lock (_sync)
             {
-                if (!_disposed && value.Size <= Options.MaximumEntryBytes && value.Size <= Options.SizeLimitBytes)
+                var negative = value.Value is IRouteCacheEntry { IsLocal: false };
+                if (!_disposed && version == _versions.GetValueOrDefault(scope) && (!negative || value.Size <= Options.SizeLimitBytes / 8)
+                    && value.Size <= Options.MaximumEntryBytes && value.Size <= Options.SizeLimitBytes)
                 {
                     Remove(key);
+                    if (negative)
+                    {
+                        while (_negativeBytes + value.Size > Options.SizeLimitBytes / 8 && _negativeQueue.First != null)
+                            Remove(_negativeQueue.First.Value);
+                        _negative[key] = _negativeQueue.AddLast(key);
+                        _negativeBytes += value.Size;
+                    }
                     while (_bytes + value.Size > Options.SizeLimitBytes && _lru.First is not null) Remove(_lru.First.Value);
                     _entries[key] = value;
                     _nodes[key] = _lru.AddLast(key);
@@ -343,7 +394,7 @@ public sealed class ConfigurationSnapshotCache : IDisposable
     }
     public void Dispose()
     {
-        lock (_sync) { _disposed = true; _entries.Clear(); _nodes.Clear(); _lru.Clear(); _bytes = 0; }
+        lock (_sync) { _disposed = true; _entries.Clear(); _nodes.Clear(); _lru.Clear(); _negative.Clear(); _negativeQueue.Clear(); _bytes = 0; }
         _lifetime.Cancel();
         // In-flight loads own their admission permits until they complete.
         _meter.Dispose();

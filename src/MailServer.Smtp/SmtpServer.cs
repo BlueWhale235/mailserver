@@ -24,6 +24,8 @@ public sealed class SmtpServerOptions
     public const int MaximumHeaderBytes = 256 * 1024;
     public const int MaximumReceivedHeaders = 100;
     public string HostName { get; set; } = "mail.localhost";
+    public bool VerifyInboundAuthentication { get; set; }
+    public string? PostmasterAddress { get; set; }
     public int CommandTimeoutSeconds { get; set; } = 300;
     public int MaximumConnections { get; set; } = 200;
     public int MaximumActiveMessages { get; set; } = 4;
@@ -89,6 +91,9 @@ public sealed class SmtpServerService(
     IOptions<StorageOptions>? storageOptions = null) : BackgroundService
 {
     private readonly SmtpServerOptions _options = options.Value;
+    // Leave room for locally generated Return-Path, Received and Authentication-Results.
+    private readonly long _wireLimit = storageOptions is null ? options.Value.MaximumMessageBytes :
+        Math.Min(options.Value.MaximumMessageBytes, Math.Max(1, storageOptions.Value.MaximumMessageBytes - 2048));
     private readonly List<TcpListener> _listeners = [];
     private readonly List<Task> _acceptLoops = [];
     private AdjustableConcurrencyLimit _connectionLimit = null!;
@@ -309,10 +314,11 @@ public sealed class SmtpServerService(
                 await using var connection = new SmtpConnection(
                     stream,
                     TimeSpan.FromSeconds(smtpSettings.CommandTimeoutSeconds),
-                    _options.MaximumMessageBytes,
+                    _wireLimit,
                     storageOptions?.Value.PreparedInboundEnabled == true
                         ? Path.GetFullPath(storageOptions.Value.InboundTemporaryPath
-                            ?? Path.Combine(storageOptions.Value.RootPath, ".incoming")) : null);
+                            ?? Path.Combine(storageOptions.Value.RootPath, ".incoming")) : null,
+                    _options.HostName);
                 using (var scope = scopeFactory.CreateScope())
                 {
                     var pipeline = scope.ServiceProvider.GetService<PluginPipeline>();
@@ -391,6 +397,9 @@ public sealed class SmtpServerService(
                                 remote,
                                 state.HeloName);
                             await connection.ReplyAsync($"250 {_options.HostName}", serverCancellationToken);
+                            break;
+                        case "HELP":
+                            await connection.ReplyAsync("214 2.0.0 HELO EHLO MAIL RCPT DATA RSET NOOP VRFY HELP QUIT", serverCancellationToken);
                             break;
                         case "NOOP":
                             await connection.ReplyAsync("250 2.0.0 OK", serverCancellationToken);
@@ -548,11 +557,33 @@ public sealed class SmtpServerService(
                                 await connection.ReplyAsync("501 5.5.4 Invalid RCPT TO", serverCancellationToken);
                                 break;
                             }
-                            if (rcptParameters.Length != 0)
+                            if (recipient == "postmaster")
+                            {
+                                recipient = _options.PostmasterAddress ?? $"postmaster@{_options.HostName}";
+                                using var postmasterScope = scopeFactory.CreateScope();
+                                if (!await postmasterScope.ServiceProvider.GetRequiredService<IInboundMessageService>()
+                                    .IsLocalRecipientAsync(recipient, serverCancellationToken))
+                                {
+                                    await connection.ReplyAsync("550 5.1.1 Local postmaster mailbox unavailable", serverCancellationToken);
+                                    break;
+                                }
+                            }
+                            var notify = Parameter(rcptParameters, "NOTIFY")?.ToUpperInvariant();
+                            var original = Parameter(rcptParameters, "ORCPT");
+                            if (rcptParameters.Length > 0 && (!state.Extended || !endpoint.RequireAuthentication ||
+                                rcptParameters.Length != (notify is null ? 0 : 1) + (original is null ? 0 : 1)))
                             {
                                 await connection.ReplyAsync("555 5.5.4 Unsupported RCPT TO parameter", serverCancellationToken);
                                 break;
                             }
+                            if ((notify != null && !DsnRequest.ValidNotify(notify)) ||
+                                (original != null && (!original.StartsWith("rfc822;", StringComparison.OrdinalIgnoreCase)
+                                || !IsValidXtext(original[7..]))))
+                            {
+                                await connection.ReplyAsync("501 5.5.4 Invalid DSN parameter", serverCancellationToken);
+                                break;
+                            }
+                            bool localRecipient;
                             using (var scope = scopeFactory.CreateScope())
                             {
                                 // RCPT 阶段先给插件机会拦截，再做本地收件人/中继判断，便于实现黑名单或灰名单。
@@ -583,8 +614,8 @@ public sealed class SmtpServerService(
                             {
                                 var inbound = scope.ServiceProvider.GetRequiredService<IInboundMessageService>();
                                 // 未认证客户端只能投递到本地域名，防止服务器变成开放中继。
-                                if (state.AuthenticatedUser is null
-                                    && !await inbound.IsLocalRecipientAsync(recipient, serverCancellationToken))
+                                localRecipient = await inbound.IsLocalRecipientAsync(recipient, serverCancellationToken);
+                                if (state.AuthenticatedUser is null && !localRecipient)
                                 {
                                     logger.LogInformation(
                                         "SMTP RCPT TO from {Remote} rejected recipient={Recipient}, sender={Sender}: unauthenticated relay denied or local recipient not found.",
@@ -612,6 +643,9 @@ public sealed class SmtpServerService(
                                 break;
                             }
 
+                            state.HasLocalRecipient |= localRecipient;
+                            if (state.EnvelopeId != null || state.Return != null || original != null || notify != null)
+                                state.Dsn[recipient] = new DsnRequest(state.EnvelopeId, state.Return, original, notify).Encode();
                             logger.LogInformation(
                                 "SMTP RCPT TO accepted from {Remote}: recipient={Recipient}, sender={Sender}, recipientCount={RecipientCount}.",
                                 remote,
@@ -650,11 +684,16 @@ public sealed class SmtpServerService(
                             try
                             {
                                 // ReadDataAsync 会做点号透明处理、大小限制和头部安全检查。
-                                data = await connection.ReadDataAsync(serverCancellationToken);
+                                data = await connection.ReadDataAsync(serverCancellationToken,
+                                    TraceHeaders(state, remote, _options.HostName, isTls),
+                                    _options.VerifyInboundAuthentication && state.AuthenticatedUser is null);
                             }
                             catch (InvalidDataException exception)
                             {
                                 state.ResetTransaction();
+                                // Never dispatch residual message bytes as commands.
+                                if (exception.Message.StartsWith("Protocol line exceeds", StringComparison.Ordinal)) return;
+                                if (!await connection.DiscardDataAsync(serverCancellationToken)) return;
                                 logger.LogInformation(exception, "SMTP DATA from {Remote} was rejected.", remote);
                                 await connection.ReplyAsync(
                                     exception.Message.Contains("header", StringComparison.OrdinalIgnoreCase)
@@ -770,6 +809,10 @@ public sealed class SmtpServerService(
                                 }
 
                                 var inbound = scope.ServiceProvider.GetRequiredService<IInboundMessageService>();
+                                await using var verified = _options.VerifyInboundAuthentication && state.AuthenticatedUser is null
+                                    ? await AuthenticateIncomingAsync(data, state, remote,
+                                        scope.ServiceProvider.GetRequiredService<InboundAuthentication>(), serverCancellationToken)
+                                    : null;
                                 InboundAcceptance accepted;
                                 try
                                 {
@@ -780,8 +823,10 @@ public sealed class SmtpServerService(
                                             state.AuthenticatedUser,
                                             remote,
                                             state.HeloName ?? "unknown",
-                                            state.AuthenticatedAccountId),
-                                        data,
+                                            state.AuthenticatedAccountId) { DsnByRecipient = state.Dsn,
+                                                SmtpPeer = state.AuthenticatedUser is null ? IpFirewallRules.TryParseRemoteAddress(remote) : null,
+                                                NotifyAccepted = pipeline is not null && scope.ServiceProvider.GetServices<IMessageAcceptedMiddleware>().Any() },
+                                        verified ?? data,
                                         serverCancellationToken);
                                 }
                                 catch (Exception exception) when (exception is MailboxQuotaExceededException or DomainQuotaExceededException)
@@ -791,6 +836,7 @@ public sealed class SmtpServerService(
                                     var recipients = state.Recipients.ToArray();
                                     var quotaRecipient = exception is MailboxQuotaExceededException mailboxQuota
                                         ? mailboxQuota.Address : ((DomainQuotaExceededException)exception).Address;
+                                    var notifyFailure = DsnRequest.Read(state.Dsn.GetValueOrDefault(quotaRecipient)).Wants("FAILURE");
                                     var quotaType = exception is MailboxQuotaExceededException ? "mailbox" : "domain";
                                     var response = exception is MailboxQuotaExceededException
                                         ? "552 5.2.2 Mailbox full; please contact the recipient manually"
@@ -799,7 +845,7 @@ public sealed class SmtpServerService(
                                         remote, quotaType, quotaRecipient);
                                     await connection.ReplyAsync(response, serverCancellationToken);
                                     state.ResetTransaction();
-                                    if (authenticatedAccountId is not null && !string.IsNullOrWhiteSpace(sender))
+                                    if (notifyFailure && authenticatedAccountId is not null && !string.IsNullOrWhiteSpace(sender))
                                     {
                                         var notifications = scope.ServiceProvider.GetRequiredService<DeliveryNotificationService>();
                                         await notifications.CreateAsync(sender, string.Join(", ", recipients),
@@ -835,15 +881,6 @@ public sealed class SmtpServerService(
                                     state.Recipients.Count,
                                     accepted.LocalDeliveries,
                                     accepted.QueuedDeliveries);
-                                if (pipeline is not null)
-                                    await pipeline.OnMessageAcceptedAsync(
-                                        new MessageAcceptedContext(
-                                            accepted.MessageId,
-                                            state.Sender,
-                                            state.Recipients,
-                                            remote,
-                                            state.AuthenticatedUser),
-                                        serverCancellationToken);
                                 await connection.ReplyAsync($"250 2.0.0 Queued as {accepted.MessageId}", serverCancellationToken);
                             }
 
@@ -941,6 +978,42 @@ public sealed class SmtpServerService(
             return;
         }
 
+        if (!state.Extended && parameters.Length > 0)
+        {
+            await connection.ReplyAsync("555 5.5.4 MAIL parameters require EHLO", cancellationToken);
+            return;
+        }
+        var auth = parameters.Where(p => p.StartsWith("AUTH=", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (auth.Length > 0)
+        {
+            if (!endpoint.RequireAuthentication || state.AuthenticatedAccountId is null)
+            {
+                await connection.ReplyAsync("555 5.5.4 AUTH parameter unavailable", cancellationToken);
+                return;
+            }
+            if (auth.Length != 1 || !IsValidXtext(auth[0][5..]))
+            {
+                await connection.ReplyAsync("501 5.5.4 Invalid AUTH parameter", cancellationToken);
+                return;
+            }
+            // The submitted identity never grants sender privileges.
+            parameters = parameters.Where(p => p != auth[0]).ToArray();
+        }
+        var envelopeId = Parameter(parameters, "ENVID");
+        var ret = Parameter(parameters, "RET")?.ToUpperInvariant();
+        if (endpoint.RequireAuthentication && (ret != null || envelopeId != null))
+        {
+            if (ret is not (null or "FULL" or "HDRS") ||
+                envelopeId != null && (envelopeId.Length > 100 || !IsValidXtext(envelopeId)) ||
+                parameters.Count(p => p.StartsWith("RET=", StringComparison.OrdinalIgnoreCase)) > 1 ||
+                parameters.Count(p => p.StartsWith("ENVID=", StringComparison.OrdinalIgnoreCase)) > 1)
+            {
+                await connection.ReplyAsync("501 5.5.4 Invalid DSN parameter", cancellationToken);
+                return;
+            }
+            parameters = parameters.Where(p => !p.StartsWith("RET=", StringComparison.OrdinalIgnoreCase)
+                && !p.StartsWith("ENVID=", StringComparison.OrdinalIgnoreCase)).ToArray();
+        }
         var sizeParameter = parameters.FirstOrDefault(x => x.StartsWith("SIZE=", StringComparison.OrdinalIgnoreCase));
         if (parameters.Count(x => x.StartsWith("SIZE=", StringComparison.OrdinalIgnoreCase)) > 1
             || parameters.Count(x => x.StartsWith("BODY=", StringComparison.OrdinalIgnoreCase)) > 1)
@@ -955,7 +1028,7 @@ public sealed class SmtpServerService(
             return;
         }
         if (sizeParameter is not null
-            && long.Parse(sizeParameter.AsSpan(5)) > _options.MaximumMessageBytes)
+            && long.Parse(sizeParameter.AsSpan(5)) > _wireLimit)
         {
             await connection.ReplyAsync("552 5.3.4 Message size exceeds fixed maximum", cancellationToken);
             return;
@@ -1009,6 +1082,8 @@ public sealed class SmtpServerService(
             }
         }
 
+        state.EnvelopeId = envelopeId;
+        state.Return = ret;
         state.Sender = sender;
         state.BodyType = parameters.FirstOrDefault(x => x.StartsWith("BODY=", StringComparison.OrdinalIgnoreCase))?[5..]
                          ?? "7BIT";
@@ -1412,7 +1487,7 @@ public sealed class SmtpServerService(
         {
             $"250-{_options.HostName}",
             "250-PIPELINING",
-            $"250-SIZE {_options.MaximumMessageBytes}",
+            $"250-SIZE {_wireLimit}",
             "250-8BITMIME",
             "250-ENHANCEDSTATUSCODES"
         };
@@ -1424,6 +1499,7 @@ public sealed class SmtpServerService(
             logger.LogDebug("SMTP STARTTLS advertised on port {Port}.", endpoint.Port);
         }
 
+        if (endpoint.RequireAuthentication) lines.Add("250-DSN");
         if (isTls && endpoint.RequireAuthentication)
         {
             var mechanisms = new List<string>();
@@ -1465,6 +1541,65 @@ public sealed class SmtpServerService(
             state: null,
             cancellationToken);
         return ssl;
+    }
+
+    private async Task<Stream?> AuthenticateIncomingAsync(Stream data, SmtpSessionState state, string remote,
+        InboundAuthentication service, CancellationToken token)
+    {
+        var address = IPEndPoint.TryParse(remote, out var ep) ? ep.Address :
+            IPAddress.TryParse(remote, out var ip) ? ip : null;
+        if (address == null || !TryValidateHelo(_options.HostName, out var host)) return null;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(15));
+        AuthResult result;
+        try
+        {
+            Rewind(data);
+            using var message = await MimeMessage.LoadAsync(data, persistent: true, cancellationToken: limit.Token);
+            result = await service.EvaluateAsync(message, address, state.Sender!, state.HeloName!, limit.Token);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            result = new AuthResult("temperror", "temperror", "temperror");
+        }
+        catch (FormatException) { return null; }
+        finally { Rewind(data); }
+        if (data is PreparedMessageContent prepared && await prepared.FinishHeaderAsync(result.Header(host), token))
+        {
+            MailRuleService.InvalidateParsedMessage(data);
+            return null;
+        }
+        var stream = new MimeKit.IO.ChainedStream();
+        stream.Add(new MemoryStream(Encoding.ASCII.GetBytes(result.Header(host))), false);
+        stream.Add(data, true);
+        return stream;
+    }
+
+    internal static string TraceHeaders(SmtpSessionState state, string remote, string host, bool tls)
+    {
+        var address = IPEndPoint.TryParse(remote, out var ep) ? ep.Address :
+            IPAddress.TryParse(remote, out var ip) ? ip : null;
+        var source = address is null ? "" : $" ([{(address.AddressFamily == AddressFamily.InterNetworkV6 ? "IPv6:" : "")}{address}])";
+        var protocol = (state.Extended ? "ESMTP" : "SMTP") + (tls ? "S" : "") + (state.AuthenticatedAccountId.HasValue ? "A" : "");
+        var date = DateTimeOffset.UtcNow.ToString("ddd, dd MMM yyyy HH:mm:ss +0000", System.Globalization.CultureInfo.InvariantCulture);
+        if (!TryValidateHelo(host, out var local)) local = "localhost";
+        var path = state.HasLocalRecipient ? $"Return-Path: <{state.Sender}>\r\n" : "";
+        return $"{path}Received: from {state.HeloName}{source}\r\n\tby {local} with {protocol} id {Guid.NewGuid():N}; {date}\r\n";
+    }
+
+    private static string? Parameter(string[] values, string key) =>
+        values.FirstOrDefault(p => p.StartsWith(key + "=", StringComparison.OrdinalIgnoreCase))?[(key.Length + 1)..];
+
+    internal static bool IsValidXtext(string value)
+    {
+        if (value.Length is 0 or > 500) return false;
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (value[i] is < '!' or > '~' or '=') return false;
+            if (value[i] == '+' && (i + 2 >= value.Length || !char.IsAsciiHexDigitUpper(value[++i])
+                || !char.IsAsciiHexDigitUpper(value[++i]))) return false;
+        }
+        return true;
     }
 
     internal static bool TryValidateHelo(string value, out string result)
@@ -1528,10 +1663,14 @@ public sealed class SmtpServerService(
         var end = FindPathEnd(remainder);
         if (end < 1) return false;
 
-        path = remainder[1..end].Trim().ToLowerInvariant();
+        path = remainder[1..end].Trim();
+        var at = path.LastIndexOf('@');
+        if (at > 0) path = path[..at] + path[at..].ToLowerInvariant();
+        if (prefix.Equals("TO:", StringComparison.OrdinalIgnoreCase) && path.Equals("postmaster", StringComparison.OrdinalIgnoreCase))
+            path = "postmaster";
         parameters = remainder[(end + 1)..]
             .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return allowEmpty && path.Length == 0 || AddressParserForSmtp.IsValid(path);
+        return allowEmpty && path.Length == 0 || prefix == "TO:" && path == "postmaster" || AddressParserForSmtp.IsValid(path);
     }
 
     private static int FindPathEnd(string value)
@@ -1597,6 +1736,10 @@ internal sealed class SmtpSessionState
     public long? AuthenticatedAccountId { get; set; }
     public string? AuthenticatedUser { get; set; }
     public string? Sender { get; set; }
+    public bool HasLocalRecipient { get; set; }
+    public string? EnvelopeId { get; set; }
+    public string? Return { get; set; }
+    public Dictionary<string, string> Dsn { get; } = new(StringComparer.Ordinal);
     public string BodyType { get; set; } = "7BIT";
     public List<string> Recipients { get; } = [];
 
@@ -1605,11 +1748,14 @@ internal sealed class SmtpSessionState
         Sender = null;
         BodyType = "7BIT";
         Recipients.Clear();
+        HasLocalRecipient = false;
+        EnvelopeId = Return = null;
+        Dsn.Clear();
     }
 
     public RecipientAddResult TryAddRecipient(string recipient, int maximumRecipients)
     {
-        if (Recipients.Contains(recipient, StringComparer.OrdinalIgnoreCase))
+        if (Recipients.Contains(recipient, StringComparer.Ordinal))
             return RecipientAddResult.Duplicate;
         if (Recipients.Count >= maximumRecipients)
             return RecipientAddResult.LimitExceeded;
@@ -1691,7 +1837,8 @@ internal static class AddressParserForSmtp
     }
 }
 
-internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maximumMessageBytes, string? preparedDirectory = null) : IAsyncDisposable
+internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maximumMessageBytes, string? preparedDirectory = null,
+    string? authenticationServiceId = null) : IAsyncDisposable
 {
     private static readonly byte[] CrLf = "\r\n"u8.ToArray();
     private Stream _stream = stream;
@@ -1714,9 +1861,10 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
         return line is null ? null : Encoding.UTF8.GetString(line.Value.Span);
     }
 
-    public async Task<Stream> ReadDataAsync(CancellationToken cancellationToken)
+    public async Task<Stream> ReadDataAsync(CancellationToken cancellationToken, string? trace = null, bool reserveAuthentication = false)
     {
         using var performance = PerformanceTelemetry.Stage("smtp.upload", "wait");
+        var reserved = preparedDirectory != null && reserveAuthentication ? 128 : 0;
         var directory = preparedDirectory ?? Path.GetTempPath();
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, $"mailserver-{System.Guid.NewGuid()}.eml");
@@ -1728,20 +1876,47 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
         {
             await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             {
+                output.Position = reserved;
+                long inputSize = 0;
+                var omitHeader = false;
+                if (trace is not null)
+                {
+                    var prefix = Encoding.ASCII.GetBytes(trace);
+                    await output.WriteAsync(prefix, cancellationToken);
+                    if (preparedDirectory is not null) hash.AppendData(prefix);
+                    size += prefix.Length;
+                }
                 var headerBytes = 0;
                 var inHeaders = true;
                 var hasHeader = false;
                 var receivedHeaders = 0;
+                using var authField = new MemoryStream();
                 while (true)
                 {
+                    if (!inHeaders)
+                    {
+                        var block = _reader.TakeBodyBlock(maximumMessageBytes - inputSize);
+                        if (!block.IsEmpty)
+                        {
+                            inputSize += block.Length;
+                            size += block.Length;
+                            await WriteBytesAsync(block);
+                        }
+                    }
                     var line = await ReadDataLineAsync(cancellationToken)
                         ?? throw new EndOfStreamException("SMTP DATA ended before the terminator.");
-                    if (line.Span.SequenceEqual("."u8)) break;
-                    if (line.Length >= 2 && line.Span[0] == (byte)'.' && line.Span[1] == (byte)'.')
+                    if (line.Span.SequenceEqual("."u8))
+                    {
+                        await FlushAuthFieldAsync();
+                        break;
+                    }
+                    if (line.Length > 0 && line.Span[0] == (byte)'.')
                     {
                         line = line[1..];
                     }
 
+                    var collectAuthField = false;
+                    var fieldName = ReadOnlyMemory<byte>.Empty;
                     if (inHeaders)
                     {
                         if (line.Length == 0)
@@ -1750,7 +1925,7 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
                         }
                         else
                         {
-                            if (!TryValidateHeaderLine(line, hasHeader, out var fieldName))
+                            if (!TryValidateHeaderLine(line, hasHeader, out fieldName))
                             {
                                 if (!hasHeader && line.Span[0] is not ((byte)' ' or (byte)'\t'))
                                 {
@@ -1764,9 +1939,12 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
                             else
                             {
                                 hasHeader = true;
+                                collectAuthField = authenticationServiceId is not null &&
+                                    (System.Text.Ascii.EqualsIgnoreCase(fieldName.Span, "Authentication-Results"u8)
+                                     || (fieldName.Length == 0 && authField.Length != 0));
                                 if (line.Length > SmtpServerOptions.MaximumHeaderLineBytes)
                                     throw new InvalidDataException("SMTP header line exceeds the configured limit.");
-                                if (fieldName.Equals("Received", StringComparison.OrdinalIgnoreCase)
+                                if (System.Text.Ascii.EqualsIgnoreCase(fieldName.Span, "Received"u8)
                                     && ++receivedHeaders > SmtpServerOptions.MaximumReceivedHeaders)
                                     throw new InvalidDataException("SMTP Received header count exceeds the configured limit.");
                             }
@@ -1780,27 +1958,38 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
                         }
                     }
 
-                    size += line.Length + 2;
-                    if (size > maximumMessageBytes)
+                    inputSize += line.Length + 2;
+                    if (inputSize > maximumMessageBytes)
                     {
                         throw new InvalidDataException($"Message exceeds the {maximumMessageBytes} byte limit.");
                     }
-                    if (buffered + line.Length + CrLf.Length > writeBuffer.Length && buffered > 0)
+                    if (authField.Length != 0 && (line.IsEmpty || line.Span[0] is not ((byte)' ' or (byte)'\t')))
+                        await FlushAuthFieldAsync();
+                    if (trace is not null && inHeaders)
                     {
-                        if (preparedDirectory is not null) hash.AppendData(writeBuffer, 0, buffered);
-                        await output.WriteAsync(writeBuffer.AsMemory(0, buffered), cancellationToken);
-                        buffered = 0;
+                        if (line.Span[0] is not ((byte)' ' or (byte)'\t'))
+                            omitHeader = System.Text.Ascii.EqualsIgnoreCase(fieldName.Span, "Return-Path"u8) ||
+                                authenticationServiceId is null && System.Text.Ascii.EqualsIgnoreCase(fieldName.Span, "Authentication-Results"u8);
+                        if (omitHeader) continue;
                     }
-                    if (line.Length + CrLf.Length > writeBuffer.Length)
+                    size += line.Length + 2;
+                    if (collectAuthField)
                     {
-                        if (preparedDirectory is not null) { hash.AppendData(line.Span); hash.AppendData(CrLf); }
-                        await output.WriteAsync(line, cancellationToken);
-                        await output.WriteAsync(CrLf, cancellationToken);
+                        authField.Write(line.Span);
+                        authField.Write(CrLf);
+                        continue;
+                    }
+                    if (line.Length + CrLf.Length <= writeBuffer.Length - buffered)
+                    {
+                        line.Span.CopyTo(writeBuffer.AsSpan(buffered));
+                        buffered += line.Length;
+                        CrLf.CopyTo(writeBuffer, buffered);
+                        buffered += CrLf.Length;
                     }
                     else
                     {
-                        line.Span.CopyTo(writeBuffer.AsSpan(buffered)); buffered += line.Length;
-                        CrLf.CopyTo(writeBuffer, buffered); buffered += CrLf.Length;
+                        await WriteBytesAsync(line);
+                        await WriteBytesAsync(CrLf);
                     }
                 }
                 if (buffered > 0)
@@ -1808,10 +1997,48 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
                     if (preparedDirectory is not null) hash.AppendData(writeBuffer, 0, buffered);
                     await output.WriteAsync(writeBuffer.AsMemory(0, buffered), cancellationToken);
                 }
+
+                if (preparedDirectory != null && reserved == 0) output.Flush(true);
+
+                async ValueTask WriteBytesAsync(ReadOnlyMemory<byte> bytes)
+                {
+                    if (bytes.Length > writeBuffer.Length - buffered && buffered > 0)
+                    {
+                        if (preparedDirectory is not null) hash.AppendData(writeBuffer, 0, buffered);
+                        await output.WriteAsync(writeBuffer.AsMemory(0, buffered), cancellationToken);
+                        buffered = 0;
+                    }
+                    if (bytes.Length > writeBuffer.Length)
+                    {
+                        if (preparedDirectory is not null) hash.AppendData(bytes.Span);
+                        await output.WriteAsync(bytes, cancellationToken);
+                        return;
+                    }
+                    bytes.Span.CopyTo(writeBuffer.AsSpan(buffered));
+                    buffered += bytes.Length;
+                }
+
+                async ValueTask FlushAuthFieldAsync()
+                {
+                    if (authField.Length == 0) return;
+                    var length = checked((int)authField.Length);
+                    var bytes = authField.GetBuffer();
+                    var valueOffset = "Authentication-Results:"u8.Length;
+                    if (!bytes.AsSpan(valueOffset, length - valueOffset).Contains((byte)';')
+                        || !MimeKit.Cryptography.AuthenticationResults.TryParse(bytes, valueOffset, length - valueOffset, out var result)
+                        || result.Version > 1 || result.AuthenticationServiceIdentifier is not { } claimed
+                        || SameAuthenticationService(claimed, authenticationServiceId!))
+                    {
+                        // Keep the original assertion available for diagnostics without presenting it as a local verdict.
+                        "X-Reported-Auth-Result"u8.CopyTo(bytes);
+                    }
+                    await WriteBytesAsync(bytes.AsMemory(0, length));
+                    authField.SetLength(0);
+                }
             }
 
             return preparedDirectory is null ? new DeleteOnDisposeFileStream(path)
-                : new PreparedMessageContent(path, new ContentDescriptor(Convert.ToHexStringLower(hash.GetHashAndReset()), size));
+                : new PreparedMessageContent(path, new ContentDescriptor(Convert.ToHexStringLower(hash.GetHashAndReset()), size), reserved);
         }
         catch
         {
@@ -1821,17 +2048,48 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
         finally { System.Buffers.ArrayPool<byte>.Shared.Return(writeBuffer); }
     }
 
+    internal async Task<bool> DiscardDataAsync(CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            for (int left = 1024 * 1024; left > 0;)
+            {
+                var line = await ReadDataLineAsync(deadline.Token);
+                if (line is null) return false;
+                if (line.Value.Span.SequenceEqual("."u8)) return true;
+                left -= line.Value.Length + 2;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or TimeoutException or OperationCanceledException) { }
+        return false;
+    }
+
     private ValueTask<ReadOnlyMemory<byte>?> ReadDataLineAsync(CancellationToken cancellationToken) =>
         _reader.ReadLineAsync(65_536, true, timeout, cancellationToken);
 
-    private static bool TryValidateHeaderLine(ReadOnlyMemory<byte> line, bool hasHeader, out string fieldName)
+    private static bool SameAuthenticationService(string claimed, string local)
     {
-        fieldName = string.Empty;
+        var idn = new System.Globalization.IdnMapping();
+        try
+        {
+            return idn.GetAscii(claimed.TrimEnd('.')).Equals(idn.GetAscii(local.TrimEnd('.')), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+    }
+
+    private static bool TryValidateHeaderLine(ReadOnlyMemory<byte> line, bool hasHeader, out ReadOnlyMemory<byte> fieldName)
+    {
+        fieldName = default;
         if (line.Span[0] is (byte)' ' or (byte)'\t')
         {
             if (!hasHeader)
                 return false;
-            fieldName = string.Empty;
+            fieldName = default;
             return true;
         }
 
@@ -1841,7 +2099,7 @@ internal sealed class SmtpConnection(Stream stream, TimeSpan timeout, long maxim
         {
             return false;
         }
-        fieldName = Encoding.ASCII.GetString(line.Span[..colon]);
+        fieldName = line[..colon];
         return true;
     }
 

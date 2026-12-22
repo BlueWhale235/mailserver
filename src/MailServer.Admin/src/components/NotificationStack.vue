@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { inject } from 'vue'
 import { activeNotifications, dismissNotification, pauseNotification, resumeNotification } from '../lib/notifications'
 
+const animate = inject('admin.animateNotices', false)
 const presentation = {
   success: { title: '成功', icon: 'mdi-check-circle-outline' },
   error: { title: '错误', icon: 'mdi-close-circle-outline' },
@@ -11,7 +13,7 @@ const presentation = {
 
 <template>
   <Teleport to="body">
-    <section v-show="activeNotifications.length" class="notification-stack" aria-label="操作通知">
+    <TransitionGroup tag="section" name="notice-slide" :css="animate" class="notification-stack" aria-label="操作通知">
       <article
         v-for="item in activeNotifications"
         :key="item.id"
@@ -31,11 +33,12 @@ const presentation = {
           <v-icon icon="mdi-close" size="18" aria-hidden="true" />
         </button>
       </article>
-    </section>
+    </TransitionGroup>
   </Teleport>
 </template>
 
 <style scoped>
+.notification-stack:empty { display: none; }
 .notification-stack {
   position: fixed;
   z-index: 4000;

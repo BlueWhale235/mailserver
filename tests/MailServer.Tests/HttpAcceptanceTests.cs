@@ -20,6 +20,112 @@ namespace MailServer.Tests;
 public sealed class HttpAcceptanceTests
 {
     [Fact]
+    public async Task DeliveryCenterScopesHistoryAndActionsForKeysAndLegacyAdmins()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        var a = new MailDomain { Name = "allowed.example" };
+        var b = new MailDomain { Name = "private.example" };
+        DeliveryJob Job(long? domain, string label) => new()
+        {
+            RouteDomainId = domain, Sender = "shared@allowed.example", Recipient = $"{label}@remote.example",
+            Status = DeliveryStatus.Delivered, Attempts = 1,
+            Message = new StoredMessage { ContentKey = new string('b', 64), EnvelopeFrom = "shared@allowed.example" }
+        };
+        var own = Job(a.Id, "own");
+        var other = Job(b.Id, "hidden");
+        var orphan = Job(null, "orphan");
+        var pending = Job(a.Id, "pending");
+        pending.Status = DeliveryStatus.Pending;
+        var failed = Job(b.Id, "failed");
+        failed.Status = DeliveryStatus.Failed;
+        await using (var db = await host.Factory.CreateDbContextAsync())
+        {
+            db.AddRange(a, b, own, other, orphan, pending, failed);
+            await db.SaveChangesAsync();
+        }
+        var grant = new { permissionCode = "queue.manage", resourceType = "domain", resourceKey = a.Id.ToString() };
+        var key = await host.JsonAsync(HttpMethod.Post, "/api/v1/api-keys", new { name = "single-domain", grants = new[] { grant } });
+        using var client = new HttpClient { BaseAddress = host.Anonymous.BaseAddress };
+        client.DefaultRequestHeaders.Add("X-Api-Key", key.GetProperty("apiKey").GetString());
+        const string path = "/api/v1/queues";
+        var history = await client.GetFromJsonAsync<JsonElement>(path + "?scope=History");
+        Assert.Equal(1, history.GetProperty("totalCount").GetInt32());
+        Assert.Equal(own.Id, Assert.Single(history.GetProperty("items").EnumerateArray()).GetProperty("id").GetSnowflakeId());
+        foreach (var query in new[] { "?scope=History&search=hidden", "?search=" + other.Id, "?scope=Failed", "?search=orphan" })
+            Assert.Equal(0, (await client.GetFromJsonAsync<JsonElement>(path + query)).GetProperty("totalCount").GetInt32());
+        var summary = await client.GetFromJsonAsync<JsonElement>(path + "/summary");
+        Assert.Equal(1, summary.GetProperty("deliveredLast24Hours").GetInt32());
+        Assert.Equal(1, summary.GetProperty("pending").GetInt32());
+        Assert.Equal(0, summary.GetProperty("failed").GetInt32());
+        Assert.True(!summary.TryGetProperty("averageAttemptMillisecondsLast24Hours", out var avg) || avg.ValueKind == JsonValueKind.Null);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"{path}/{own.Id}/attempts")).StatusCode);
+        foreach (var suffix in new[] { "attempts", "raw", "raw?headersOnly=true" })
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"{path}/{other.Id}/{suffix}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync($"{path}/{other.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync($"{path}/{failed.Id}/retry", new { expectedAttempts = 1 })).StatusCode);
+        foreach (var action in new[] { "delete", "retry" })
+            Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync($"{path}/batch/{action}",
+                new { ids = new[] { pending.Id.ToString(), failed.Id.ToString() },
+                    expectedAttempts = new Dictionary<long,int> { [pending.Id] = 1, [failed.Id] = 1 } })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/v1/delivery/tls-reports")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/v1/operations/deliveries")).StatusCode);
+        var admin = await host.JsonAsync(HttpMethod.Post, "/api/v1/admins", new { userName = "legacy-queue",
+            password = AcceptanceHost.Password, isEnabled = true, grants = new[] { grant with { permissionCode = "domain.read" } } }, 201);
+        var adminId = admin.GetProperty("id").GetSnowflakeId();
+        await using (var db = await host.Factory.CreateDbContextAsync())
+        {
+            db.PermissionGrants.Add(new PermissionGrant { SubjectType = PermissionSubjectType.AdminUser, SubjectId = adminId,
+                PermissionCode = PermissionCodes.QueueRead, ResourceKey = "", ResourceType = "" });
+            await db.SaveChangesAsync();
+            Assert.Equal(5, await db.DeliveryJobs.CountAsync());
+        }
+        using var legacy = await host.LoginAsync("legacy-queue");
+        Assert.Equal(1, (await legacy.GetFromJsonAsync<JsonElement>(path + "?scope=History")).GetProperty("totalCount").GetInt32());
+        Assert.Equal(HttpStatusCode.Forbidden, (await legacy.DeleteAsync($"{path}/{own.Id}")).StatusCode);
+        await using (var db = await host.Factory.CreateDbContextAsync())
+            await db.PermissionGrants.Where(x => x.SubjectId == adminId && x.PermissionCode == PermissionCodes.DomainRead).ExecuteDeleteAsync();
+        Assert.Equal(HttpStatusCode.Forbidden, (await legacy.GetAsync(path + "?scope=History")).StatusCode);
+        Assert.Equal(3, (await host.JsonAsync(HttpMethod.Get, path + "?scope=History")).GetProperty("totalCount").GetInt32());
+        await host.JsonAsync(HttpMethod.Put, $"/api/v1/api-keys/{key.GetProperty("id").GetSnowflakeId()}/grants",
+            new { grants = new[] { grant with { resourceKey = b.Id.ToString(), permissionCode = "queue.read" } } });
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"{path}/{own.Id}/attempts")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"{path}/{other.Id}/attempts")).StatusCode);
+    }
+
+    [Fact]
+    public async Task SharedMailboxMembershipControlsDelegatedSenderAndRevocation()
+    {
+        await using var host = await AcceptanceHost.StartAsync();
+        await using var db = await host.Factory.CreateDbContextAsync();
+        var team = new MailDomain { Name = "team.example" };
+        var other = new MailDomain { Name = "other.example" };
+        var shared = new MailAccount { Domain = team, LocalPart = "support", PasswordHash = "unused" };
+        var alice = new MailAccount { Domain = team, LocalPart = "alice", PasswordHash = "unused" };
+        var bob = new MailAccount { Domain = team, LocalPart = "bob", PasswordHash = "unused" };
+        var outsider = new MailAccount { Domain = other, LocalPart = "visitor", PasswordHash = "unused" };
+        db.AddRange(shared, alice, bob, outsider);
+        await db.SaveChangesAsync();
+        var path = $"/api/v1/domains/{team.Id}/accounts/{shared.Id}/members";
+        var auth = new SmtpSenderAuthorizer(host.Factory);
+        Task<bool> CanSend(long id) => auth.IsAuthorizedSenderAsync(id, "support@team.example", CancellationToken.None);
+        Assert.False(await CanSend(alice.Id));
+        using (var anonymous = await host.Anonymous.PutAsync($"{path}/{alice.Id}", null))
+            Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        await host.JsonAsync(HttpMethod.Put, $"{path}/{outsider.Id}", expected: 404);
+        await host.JsonAsync(HttpMethod.Put, $"{path}/{shared.Id}", expected: 400);
+        await host.JsonAsync(HttpMethod.Put, $"{path}/{alice.Id}", expected: 204);
+        await host.JsonAsync(HttpMethod.Put, $"{path}/{alice.Id}", expected: 204);
+        await host.JsonAsync(HttpMethod.Put, $"{path}/{bob.Id}", expected: 204);
+        Assert.Equal(2, (await host.JsonAsync(HttpMethod.Get, path)).GetArrayLength());
+        Assert.True(await CanSend(alice.Id));
+        Assert.True(await CanSend(bob.Id));
+        Assert.False(await CanSend(outsider.Id));
+        await host.JsonAsync(HttpMethod.Delete, $"{path}/{alice.Id}", expected: 204);
+        Assert.False(await CanSend(alice.Id));
+        Assert.True(await CanSend(bob.Id));
+    }
+
+    [Fact]
     public async Task WeeklyTaskHistoryCleanupDeletesOnlyExpiredFinishedRowsAcrossBatches()
     {
         await using var host = await AcceptanceHost.StartAsync();
@@ -156,6 +262,22 @@ public sealed class HttpAcceptanceTests
     }
 
     [Fact]
+    public async Task AccountLoginCacheSettingsCanBeReadAndSaved()
+    {
+        await using var host = await AcceptanceHost.StartAsync(runAll: true);
+        const string path = "/api/v1/settings/cache/account-login";
+        var defaults = await host.JsonAsync(HttpMethod.Get, path);
+        Assert.True(defaults.GetProperty("supported").GetBoolean());
+        Assert.Equal(30, defaults.GetProperty("ttlSeconds").GetInt32());
+        await host.JsonAsync(HttpMethod.Put, path, new { ttlSeconds = 90 });
+        await host.JsonAsync(HttpMethod.Put, path, new { ttlSeconds = 0 }, 400);
+        var saved = await host.JsonAsync(HttpMethod.Get, path);
+        Assert.Equal(90, saved.GetProperty("ttlSeconds").GetInt32());
+        using var denied = await host.Anonymous.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+    }
+
+    [Fact]
     public async Task ConnectionProtectionCanBeSavedAndRequiresFirewallManagement()
     {
         await using var host = await AcceptanceHost.StartAsync();
@@ -164,12 +286,13 @@ public sealed class HttpAcceptanceTests
         Assert.Equal(4096, current.GetProperty("maximumTrackedSources").GetInt32());
         var changed = ConnectionProtectionSettings.Default with
         {
-            ImapLogin = new LoginProtection(10, 3, 20),
+            ImapLogin = new LoginProtection(10, 3, 0),
             MaximumTrackedSources = 512
         };
         await host.JsonAsync(HttpMethod.Put, path, changed);
         var saved = await host.JsonAsync(HttpMethod.Get, path);
         Assert.Equal(3, saved.GetProperty("imapLogin").GetProperty("maximumFailures").GetInt32());
+        Assert.Equal(0, saved.GetProperty("imapLogin").GetProperty("blockMinutes").GetInt32());
         Assert.Equal(512, saved.GetProperty("maximumTrackedSources").GetInt32());
         Assert.Empty((await host.JsonAsync(HttpMethod.Get, path + "/status"))
             .GetProperty("processes").EnumerateArray());

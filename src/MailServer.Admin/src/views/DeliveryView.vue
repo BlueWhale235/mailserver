@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../stores/auth'
 import { showNotification } from '../lib/notifications'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -12,9 +13,11 @@ import type { DeliverySummary, DeliveryWorkspace } from './delivery/types'
 
 type DeliveryTab = DeliveryWorkspace | 'diagnostic' | 'tls-reports'
 
-const tabKeys = ['queue', 'history', 'bounces', 'operations', 'diagnostic', 'tls-reports'] as const
+const auth = useAuthStore()
+const tabKeys = ['queue', 'history', 'bounces', 'diagnostic', 'tls-reports'] as const
 function normalizeTab(value: unknown): DeliveryTab {
   const candidate = String(value ?? '')
+  if (candidate === 'tls-reports' && !auth.canAllDomains('queue.read')) return 'queue'
   return (tabKeys as readonly string[]).includes(candidate) ? candidate as DeliveryTab : 'queue'
 }
 
@@ -30,9 +33,8 @@ const tabItems = computed(() => [
   { value: 'queue', label: '队列', count: activeQueueCount.value },
   { value: 'history', label: '投递历史', count: summary.value?.deliveredLast24Hours ?? 0, hint: '封 / 24 小时' },
   { value: 'bounces', label: '退信', count: summary.value?.failed ?? 0 },
-  { value: 'operations', label: '运维中心' },
   { value: 'diagnostic', label: 'Direct MX 诊断' },
-  { value: 'tls-reports', label: 'TLS 报告' },
+  ...(auth.canAllDomains('queue.read') ? [{ value: 'tls-reports', label: 'TLS 报告' }] : []),
 ])
 
 async function loadSummary() {
@@ -65,12 +67,12 @@ onMounted(loadSummary)
     <div><span class="icon-blue"><v-icon>mdi-tray-full</v-icon></span><p>等待处理<strong>{{ summary ? summary.pending + summary.processing : '—' }}</strong><small>{{ summary?.processing ?? 0 }} 封正在投递</small></p></div>
     <div><span class="icon-amber"><v-icon>mdi-clock-alert-outline</v-icon></span><p>延迟重试<strong>{{ summary?.deferred ?? '—' }}</strong><small>按退避计划自动重试</small></p></div>
     <div><span class="icon-red"><v-icon>mdi-email-remove-outline</v-icon></span><p>永久失败<strong>{{ summary?.failed ?? '—' }}</strong><small>{{ summary?.failedLast24Hours ?? 0 }} 封发生于 24h 内</small></p></div>
-    <div><span class="icon-green"><v-icon>mdi-check-decagram-outline</v-icon></span><p>24h 已投递<strong>{{ summary?.deliveredLast24Hours ?? '—' }}</strong><small>平均尝试 {{ summary ? `${Math.round(summary.averageAttemptMillisecondsLast24Hours)} ms` : '—' }}</small></p></div>
+    <div><span class="icon-green"><v-icon>mdi-check-decagram-outline</v-icon></span><p>24h 已投递<strong>{{ summary?.deliveredLast24Hours ?? '—' }}</strong><small>平均尝试 {{ summary?.averageAttemptMillisecondsLast24Hours != null ? `${Math.round(summary.averageAttemptMillisecondsLast24Hours)} ms` : '—' }}</small></p></div>
   </section>
 
   <WorkspaceTabs :model-value="tab" :items="tabItems" label="投递中心工作区" @update:model-value="value => tab = value as DeliveryTab" />
 
-  <QueueWorkspace v-if="tab === 'queue' || tab === 'history' || tab === 'bounces' || tab === 'operations'" :key="tab" :mode="tab" @changed="changed" />
+  <QueueWorkspace v-if="tab === 'queue' || tab === 'history' || tab === 'bounces'" :key="tab" :mode="tab" @changed="changed" />
   <DirectMxDiagnostic v-else-if="tab === 'diagnostic'" />
   <TlsReportsWorkspace v-else />
 </template>

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "vue-tsc --noEmit && vite build && vite build --mode v2",
     "test": "vitest run",
     "lint": "eslint . --max-warnings=0",
     "preview": "vite preview --host 0.0.0.0"

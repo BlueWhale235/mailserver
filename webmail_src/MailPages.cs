@@ -8,6 +8,7 @@ public sealed class MailQuery
 {
     public long? Folder { get; set; }
     public bool Search { get; set; }
+    public bool Starred { get; set; }
     public string? Scope { get; set; }
     public string? Keyword { get; set; }
     public string? Subject { get; set; }
@@ -17,6 +18,7 @@ public sealed class MailQuery
     public string? Until { get; set; }
     public string? Unread { get; set; }
     public string? Cursor { get; set; }
+    public int? PageSize { get; set; }
 
     public bool HasFilters => Subject is not null || From is not null || Recipient is not null ||
         Since is not null || Until is not null || Unread is not null;
@@ -29,7 +31,9 @@ public sealed class MailQuery
             Subject = Subject?.Trim() ?? "",
             From = From?.Trim() ?? "",
             Recipient = Recipient?.Trim() ?? "",
-            Cursor = Cursor ?? ""
+            Cursor = Cursor ?? "",
+            Starred = Starred,
+            PageSize = PageSize ?? 0
         };
         if (Scope is not (null or "folder" or "mailbox") || Unread is not (null or "unread" or "read") ||
             new[] { Keyword, Subject, From, Recipient }.Any(x => x?.Length > 200) ||
@@ -48,6 +52,8 @@ public sealed class MailQuery
         var values = new Microsoft.AspNetCore.Routing.RouteValueDictionary();
         if (!string.IsNullOrEmpty(cursor)) values["cursor"] = cursor;
         if (Folder is { } folder) values["folder"] = folder.ToString(CultureInfo.InvariantCulture);
+        if (Starred) values["starred"] = "true";
+        if (PageSize is { } pageSize) values["pageSize"] = pageSize.ToString(CultureInfo.InvariantCulture);
         if (!Search) return values;
         values["search"] = "true";
         foreach (var (key, value) in new (string, string?)[]
@@ -73,8 +79,8 @@ public sealed class MailQuery
         Timestamp.FromDateTime(date.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc));
 }
 
-public sealed record SignInInput(string? Address, string? Password);
-public sealed record MailNavigation(string Address, IReadOnlyList<Folder> Folders, long? SelectedFolder);
+public sealed record SignInInput(string? Address, string? Password, bool Remember = false);
+public sealed record MailNavigation(string Address, IReadOnlyList<Folder> Folders, long? SelectedFolder, IReadOnlyList<string> SharedAddresses);
 public sealed record ReaderPage(MessageDetail Message, string ReturnUrl);
 
 public static class MailDisplay
@@ -109,6 +115,13 @@ public static class MailDisplay
         var name = opening > 0 && from.EndsWith('>') ? from[..opening].Trim().Trim('"') : from;
         return string.IsNullOrWhiteSpace(name) ? (from.Length > 0 ? from : "未知发件人") : name;
     }
+
+    public static string AttachmentSize(long size) => size switch
+    {
+        >= 1_048_576 => FormattableString.Invariant($"{size / 1_048_576d:0.#} M"),
+        > 0 and < 52 => "<0.1 K",
+        _ => FormattableString.Invariant($"{size / 1024d:0.#} K")
+    };
 
     public static string FileSize(long size) => size switch
     {

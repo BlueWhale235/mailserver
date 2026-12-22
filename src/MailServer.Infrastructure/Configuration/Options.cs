@@ -9,28 +9,15 @@ public sealed class StorageOptions
     public string Provider { get; set; } = "File";
     public bool RequireExistingRoot { get; set; }
     public string? RequiredMarkerFile { get; set; }
-    public S3StorageOptions S3 { get; set; } = new();
     public string RootPath { get; set; } = "data/messages";
-    public bool PreparedInboundEnabled { get; set; }
+    private bool? _preparedInbound;
+    public bool PreparedInboundEnabled
+    {
+        get => _preparedInbound ?? (OperatingSystem.IsLinux() && !RequireExistingRoot && string.IsNullOrEmpty(RequiredMarkerFile));
+        set => _preparedInbound = value;
+    }
     public string? InboundTemporaryPath { get; set; }
     public long MaximumMessageBytes { get; set; } = 52_428_800;
-}
-
-public sealed class S3StorageOptions
-{
-    public string? ServiceUrl { get; set; }
-    public string Region { get; set; } = "us-east-1";
-    public string Bucket { get; set; } = "";
-    public string Prefix { get; set; } = "mailserver/";
-    public bool ForcePathStyle { get; set; } = true;
-    public string? AccessKey { get; set; }
-    public string? SecretKey { get; set; }
-    public string? SessionToken { get; set; }
-    public string CachePath { get; set; } = "data/object-cache";
-    public long CacheBytes { get; set; } = 256L * 1024 * 1024;
-    public int MaximumConcurrentTransfers { get; set; } = 2;
-    public int MaximumOpenReaders { get; set; } = 16;
-    public int RequestTimeoutSeconds { get; set; } = 120;
 }
 
 /// <summary>
@@ -41,6 +28,8 @@ public sealed class DeliveryOptions
     public const string SectionName = "Delivery";
     public int BatchSize { get; set; } = 20;
     public int LeaseSeconds { get; set; } = 120;
+    // Zero preserves the explicit attempt limit of existing installations.
+    public int RetryLifetimeHours { get; set; }
     public int MaximumAttempts { get; set; } = 12;
     public int PollIntervalSeconds { get; set; } = 5;
 }

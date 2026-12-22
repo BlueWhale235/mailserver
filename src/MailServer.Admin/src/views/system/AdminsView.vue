@@ -381,7 +381,7 @@ onBeforeUnmount(() => {
     </div>
   </v-card>
 
-  <v-dialog :model-value="createOpen" max-width="880" persistent>
+  <v-dialog :model-value="createOpen" max-width="880" persistent @request-close="requestClose('create')">
     <v-card>
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-account-plus-outline</v-icon> 新建管理员</v-card-title>
       <v-card-text>
@@ -398,7 +398,7 @@ onBeforeUnmount(() => {
     </v-card>
   </v-dialog>
 
-  <v-dialog :model-value="editOpen" max-width="520" persistent>
+  <v-dialog :model-value="editOpen" max-width="520" persistent @request-close="requestClose('edit')">
     <v-card>
       <v-card-title class="d-flex align-center gap-2"><v-icon color="primary">mdi-account-edit-outline</v-icon> 编辑管理员</v-card-title>
       <v-card-text>
@@ -413,7 +413,7 @@ onBeforeUnmount(() => {
     </v-card>
   </v-dialog>
 
-  <v-dialog :model-value="grantsOpen" max-width="880" persistent>
+  <v-dialog :model-value="grantsOpen" max-width="880" persistent @request-close="requestClose('grants')">
     <v-card>
       <v-card-title class="d-flex align-center gap-2">
         <v-icon color="primary">mdi-shield-key-outline</v-icon> 编辑授权：{{ grantSubject?.userName }}

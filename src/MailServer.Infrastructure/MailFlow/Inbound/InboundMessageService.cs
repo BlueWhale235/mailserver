@@ -1,4 +1,3 @@
-using System.Data;
 using System.Net;
 using System.Text;
 using MailServer.Domain;
@@ -12,7 +11,7 @@ namespace MailServer.Infrastructure;
 /// <summary>
 /// 入站邮件落库与分发服务。SMTP、插件发信和退信都会进入这里，保证规则和配额路径一致。
 /// </summary>
-public sealed class InboundMessageService(
+public sealed partial class InboundMessageService(
     IDbContextFactory<MailDbContext> dbFactory,
     IMessageContentStore contentStore,
     MailRuleService rules,
@@ -25,10 +24,11 @@ public sealed class InboundMessageService(
     DeliveryWakeSignal? deliveryWake = null,
     MailboxChangeSignal? mailboxChanges = null,
     ResourceRuntime? resources = null,
-    SearchBackfillWakeSignal? searchWake = null) : IInboundMessageService
+    SearchBackfillWakeSignal? searchWake = null,
+    InboundAuthentication? authentication = null, MailDiskCache? disk = null) : IInboundMessageService
 {
     private readonly ForwardingOptions _forwardingOptions = forwardingOptions.Value;
-    private sealed record RecipientRoute(long? AccountId) { public bool IsLocal => AccountId is not null; }
+    private sealed record RecipientRoute(long? AccountId) : IRouteCacheEntry { public bool IsLocal => AccountId is not null; }
 
     public InboundMessageService(
         IDbContextFactory<MailDbContext> dbFactory,
@@ -59,24 +59,28 @@ public sealed class InboundMessageService(
             await using var srsDb = await dbFactory.CreateDbContextAsync(cancellationToken);
             if (await srs.TryDecodeAsync(srsDb, address, cancellationToken) is not null) return true;
         }
-        return (await ResolveRouteAsync(localPart, domainName, cancellationToken)).IsLocal;
+        cancellationToken.ThrowIfCancellationRequested();
+        var key = $"routing:{localPart}@{domainName}";
+        if (configurationCache?.TryRoute<RecipientRoute>(key) is { } route) return route.IsLocal;
+        return (await ResolveRouteAsync(key, localPart, domainName, cancellationToken)).IsLocal;
     }
 
-    private async Task<RecipientRoute> ResolveRouteAsync(string localPart, string domainName, CancellationToken cancellationToken)
+    private async Task<RecipientRoute> ResolveRouteAsync(string key, string localPart, string domainName, CancellationToken cancellationToken)
     {
         async Task<(RecipientRoute Value, long Size)> LoadAsync(CancellationToken token)
         {
             await using var db = await dbFactory.CreateDbContextAsync(token);
-            var id = await db.Accounts.Where(x => x.LocalPart == localPart && x.Domain.Name == domainName
-                && x.IsEnabled && x.Domain.IsActive).Select(x => (long?)x.Id).SingleOrDefaultAsync(token);
-            id ??= await db.Aliases.Where(x => x.SourceLocalPart == localPart && x.Domain.Name == domainName
+            var direct = db.Accounts.Where(x => x.LocalPart == localPart && x.Domain.Name == domainName
+                && x.IsEnabled && x.Domain.IsActive).Select(x => (long?)x.Id);
+            var aliases = db.Aliases.Where(x => x.SourceLocalPart == localPart && x.Domain.Name == domainName
                 && x.Domain.IsActive && x.IsEnabled && x.Mode != MailAliasMode.Disabled
                 && x.TargetAccountId != null && x.TargetAccount!.IsEnabled && x.TargetAccount.Domain.IsActive)
-                .Select(x => x.TargetAccountId).SingleOrDefaultAsync(token);
+                .Select(x => x.TargetAccountId);
+            var id = await direct.Concat(aliases).FirstOrDefaultAsync(token);
             return (new RecipientRoute(id), 128 + (localPart.Length + domainName.Length) * 2L);
         }
         return configurationCache is null ? (await LoadAsync(cancellationToken)).Value
-            : await configurationCache.GetAsync($"routing:{localPart}@{domainName}", ConfigurationScopes.Routing,
+            : await configurationCache.GetAsync(key, ConfigurationScopes.Routing,
                 LoadAsync, cancellationToken, TimeSpan.FromSeconds(10));
     }
 
@@ -95,13 +99,29 @@ public sealed class InboundMessageService(
             envelope.HeloName);
         var acceptanceStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using var heavyPermit = resources is not null ? await resources.HeavyBudget.AcquireAsync(HeavyOperationRole.Inbound, cancellationToken) : null;
+        var startPosition = content.CanSeek ? content.Position : 0;
         var descriptor = await contentStore.SaveAsync(content, cancellationToken);
         try
         {
             var parsedMessage = MailRuleService.GetParsedMessage(content);
+            // A successful spool rename closes the upload. Keep the replacement file alive
+            // until all users of MimeKit's persistent part streams have finished.
+            await using var published = parsedMessage is null && !content.CanRead
+                ? await contentStore.OpenReadAsync(descriptor.Key, cancellationToken) : null;
             using var ownedMessage = parsedMessage is null
-                ? await LoadMimeMessageWithFallbackAsync(descriptor.Key, cancellationToken) : null;
+                ? await LoadMimeMessageWithFallbackAsync(published ?? content, published == null ? startPosition : 0,
+                    descriptor, cancellationToken) : null;
             var mimeMessage = parsedMessage ?? ownedMessage!;
+            var meeting = envelope.SourceType == null && (envelope.AuthenticatedAccountId.HasValue || envelope.SmtpPeer != null)
+                ? MeetingContent.Read(mimeMessage).Meeting : null;
+            // Verify once before taking mailbox locks. Never trust a received Authentication-Results header.
+            string? externalGuest = null;
+            if (meeting is { Method: "REPLY" } && envelope.AuthenticatedAccountId is null)
+            {
+                externalGuest = await MeetingService.VerifyExternalReplyAsync(authentication, envelope, mimeMessage, meeting, cancellationToken);
+                if (externalGuest == null)
+                    logger.LogInformation("External calendar reply did not pass identity checks. Delivering without RSVP update.");
+            }
             const int maximumAttempts = 8;
             for (var attempt = 1; ; attempt++)
             {
@@ -133,10 +153,11 @@ public sealed class InboundMessageService(
                     }
                     db.Messages.Add(storedMessage);
                     PerformanceTelemetry.Resource(messageId: storedMessage.Id);
-                    foreach (var address in envelope.Recipients.Distinct(StringComparer.OrdinalIgnoreCase))
+                    foreach (var address in envelope.Recipients.Distinct(StringComparer.Ordinal))
                         db.MessageRecipients.Add(new StoredMessageRecipient { Message = storedMessage, Address = address });
 
-                    var decodedEnvelopeSender = await srs.TryDecodeAsync(db, envelope.Sender, cancellationToken);
+                    var decodedEnvelopeSender = IsSrs(envelope.Sender)
+                        ? await srs.TryDecodeAsync(db, envelope.Sender, cancellationToken) : null;
                     var forwardingTraces = await srs.ReadForwardingTracesAsync(
                         db,
                         mimeMessage.MessageId,
@@ -154,57 +175,46 @@ public sealed class InboundMessageService(
                         new HashSet<string>(StringComparer.OrdinalIgnoreCase));
                     var counters = new DeliveryCounters();
                     // 收件人先展开成账号或外部地址，再按账号/地址分组，避免同一封信经多个别名重复投递。
-                    var expandedRecipients = await ExpandRecipientsAsync(db, envelope.Recipients, cancellationToken);
-                    foreach (var group in expandedRecipients.Where(x => x.Account is not null)
-                        .GroupBy(x => x.Account!.Id))
-                    {
-                        var account = group.First().Account!;
-                        var facts = MailRuleService.BuildFacts(mimeMessage, envelope.Sender,
-                            group.Select(x => x.OriginalAddress).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                            descriptor.Size, receivedAt);
-                        await rules.MatchAsync(account.DomainId, MailRuleDirection.Incoming, facts, cancellationToken);
-                    }
-                    if (envelope.AuthenticatedAccountId is { } senderAccountId)
-                    {
-                        var senderAccount = await db.Accounts.AsNoTracking()
-                            .Where(x => x.Id == senderAccountId && x.IsEnabled && x.Domain.IsActive)
-                            .Select(x => new { x.DomainId }).SingleOrDefaultAsync(cancellationToken);
-                        if (senderAccount is not null)
-                        {
-                            var facts = MailRuleService.BuildFacts(mimeMessage, envelope.Sender,
-                                envelope.Recipients, descriptor.Size, receivedAt);
-                            await rules.MatchAsync(senderAccount.DomainId, MailRuleDirection.Outgoing, facts, cancellationToken);
-                        }
-                    }
+                    var plan = forwarding.Plan;
+                    var expandedRecipients = await ExpandRecipientsAsync(db, plan, envelope.Recipients, cancellationToken);
 
                     // Cold rule loading and recipient expansion stay outside the write transaction.
                     // Recheck versions after acquiring mailbox locks before using the results.
-                    var writeDomains = await CollectWriteDomainsAsync(db, expandedRecipients, mimeMessage,
+                    var sentCopyAccountId = envelope.AuthenticatedAccountId;
+                    if (sentCopyAccountId is { } memberId
+                        && !string.Equals(envelope.Sender, envelope.AuthenticatedUser, StringComparison.OrdinalIgnoreCase)
+                        && AddressParser.TrySplit(envelope.Sender, out var senderLocalPart, out var senderDomain))
+                    {
+                        // Track the shared account before acquiring the account write locks.
+                        var sharedAccount = await db.SharedMailboxMembers.Where(x => x.MemberAccountId == memberId
+                                && x.MemberAccount.IsEnabled && x.SharedAccount.IsEnabled && x.SharedAccount.Domain.IsActive
+                                && x.SharedAccount.LocalPart == senderLocalPart && x.SharedAccount.Domain.Name == senderDomain)
+                            .Select(x => x.SharedAccount).SingleOrDefaultAsync(cancellationToken);
+                        if (sharedAccount is not null) sentCopyAccountId = sharedAccount.Id;
+                    }
+                    await PlanDeliveriesAsync(db, plan, expandedRecipients, sentCopyAccountId, mimeMessage,
                         envelope, descriptor.Size, receivedAt, forwarding.Depth, cancellationToken);
-                    forwarding.LockedDomains.UnionWith(writeDomains);
-                    await using var transaction = await MailboxWriteCoordinator.BeginForAccountsAsync(db,
-                        db.ChangeTracker.Entries<MailAccount>().Select(x => x.Entity.Id).ToArray(), cancellationToken);
+                    await using var transaction = await BeginDeliveryAsync(db, plan, mimeMessage, attempt > 1, cancellationToken);
                     // Consume the claimed outbox row in the same transaction as local and external deliveries.
+                    if (meeting is { Method: "REPLY" })
+                        await MeetingService.TrackReplyAsync(db, envelope, mimeMessage, meeting, externalGuest, cancellationToken);
+                    if (envelope.Interaction is { } change)
+                        await MailInteraction.ApplyAsync(db, change, cancellationToken);
+                    if (envelope.ScheduledClaim is { } scheduled && await db.MailInteractions
+                        .Where(x => x.Key == scheduled.Key && x.Kind == WebmailOutbox.Kind && x.Version == scheduled.Version
+                            && x.AccountId == envelope.AuthenticatedAccountId).ExecuteDeleteAsync(cancellationToken) != 1)
+                        throw new InvalidOperationException("Scheduled message already processed.");
                     if (envelope.BounceClaim is { } claim && await db.BounceNotifications
                         .Where(x => x.Id == claim.Id && x.Claims == claim.Claim)
                         .ExecuteDeleteAsync(cancellationToken) != 1)
                         throw new BounceClaimLostException();
                     if (configurationVersions != await ReadDeliveryVersionsAsync(db, cancellationToken))
                         throw new DeliveryConfigurationChangedException();
-                    var accounts = db.ChangeTracker.Entries<MailAccount>().Select(x => x.Entity)
-                        .Where(x => writeDomains.Contains(x.DomainId)).DistinctBy(x => x.Id).ToArray();
-                    foreach (var domain in accounts.Select(x => x.Domain).DistinctBy(x => x.Id).OrderBy(x => x.Id))
-                            await db.Entry(domain).ReloadAsync(cancellationToken);
-                    foreach (var account in accounts.OrderBy(x => x.Id))
-                    {
-                        await db.Entry(account).ReloadAsync(cancellationToken);
-                        if (!account.IsEnabled || !account.Domain.IsActive || account.DeletedAt is not null
-                            || account.Domain.DeletedAt is not null)
-                            throw new DeliveryConfigurationChangedException();
-                    }
+                    await RevalidateAccountsAsync(db, cancellationToken);
+                    await LoadFoldersAsync(db, plan, mimeMessage, cancellationToken);
                     foreach (var group in expandedRecipients.GroupBy(
                                  x => x.Account is null ? $"external:{x.Address}" : $"account:{x.Account.Id}",
-                                 StringComparer.OrdinalIgnoreCase))
+                                 StringComparer.Ordinal))
                     {
                         var recipient = group.First();
                         if (recipient.Account is { } account)
@@ -235,32 +245,21 @@ public sealed class InboundMessageService(
                             throw new InvalidOperationException($"Unauthenticated relay to {recipient.Address} is forbidden.");
                         }
 
-                        var route = recipient.RelayDomainId is { } relayDomainId
-                            ? await ResolveOutboundRouteAsync(db, relayDomainId, cancellationToken)
-                            : await ResolveOutboundRouteAsync(db, envelope.Sender, cancellationToken);
                         db.DeliveryJobs.Add(new DeliveryJob
                         {
                             Message = storedMessage,
                             Sender = envelope.Sender,
+                            DsnOptions = envelope.DsnByRecipient?.GetValueOrDefault(recipient.OriginalAddress),
                             Recipient = recipient.Address,
-                            RouteDomainId = route.DomainId
+                            RouteDomainId = recipient.RelayDomainId ?? plan.SenderDomainId
                         });
                         counters.Queued++;
                     }
 
-                    if (envelope.AuthenticatedAccountId is { } authenticatedAccountId)
+                    if (plan.SentOwner is { } sentOwner)
                     {
-                        // 已认证发信会尝试排队保存 Sent 副本，用于弥补部分客户端不主动 APPEND 到 Sent 的情况。
-                        var outgoingMatch = await QueueSentCopyAsync(
-                            db,
-                            authenticatedAccountId,
-                            storedMessage,
-                            mimeMessage,
-                            envelope,
-                            descriptor.Size,
-                            receivedAt,
-                            cancellationToken);
-                        if (outgoingMatch is not null)
+                        QueueSentCopy(db, plan, sentOwner, storedMessage, mimeMessage, envelope, receivedAt);
+                        if (plan.Outgoing is { } outgoingMatch)
                         {
                             // 发信规则的转发动作基于已认证账号的域，转发副本单独排队/投递，原收件人不受影响。
                             await ApplyOutgoingForwardingAsync(
@@ -284,9 +283,14 @@ public sealed class InboundMessageService(
                         .Where(entry => entry.State == EntityState.Added)
                         .Select(entry => entry.Entity.Mailbox?.Id ?? entry.Entity.MailboxId)
                         .Distinct().ToArray();
-                    await db.SaveChangesAsync(cancellationToken);
-                    await transaction.CommitAsync(cancellationToken);
+                    if (envelope.NotifyAccepted)
+                        db.AcceptedEvents.Add(AcceptedEvent.Create(storedMessage.Id, envelope));
+                    using (PerformanceTelemetry.Stage("mailbox.persist"))
+                        await db.SaveChangesAsync(cancellationToken);
+                    using (PerformanceTelemetry.Stage("mailbox.commit"))
+                        await transaction.CommitAsync(cancellationToken);
                     searchWake?.Pulse();
+                    disk?.QueueHeaders(descriptor.Key, storedMessage.EnvelopeFrom, mimeMessage.Headers);
                     if (counters.Queued > 0) deliveryWake?.Pulse();
                     foreach (var mailboxId in changedMailboxes) mailboxChanges?.Pulse(mailboxId);
                     logger.LogInformation(
@@ -339,61 +343,23 @@ public sealed class InboundMessageService(
             versions.GetValueOrDefault(ConfigurationScopes.Rules));
     }
 
-    private async Task<HashSet<long>> CollectWriteDomainsAsync(
-        MailDbContext db, IReadOnlyList<ExpandedRecipient> recipients, MimeMessage message,
-        InboundEnvelope envelope, long size, DateTimeOffset at, int depth, CancellationToken token)
-    {
-        var domains = new HashSet<long>();
-        var visited = new HashSet<(long Account, string Originals)>();
-        var queue = new Queue<(MailAccount Account, string[] Originals, int Depth)>();
-        foreach (var group in recipients.Where(x => x.Account is not null).GroupBy(x => x.Account!.Id))
-            queue.Enqueue((group.First().Account!, group.Select(x => x.OriginalAddress).ToArray(), depth));
-        async Task AddTargetsAsync(MailRuleMatch? match, int targetDepth)
-        {
-            if (match is null || targetDepth > Math.Clamp(_forwardingOptions.MaxHops, 1, 20)) return;
-            foreach (var raw in match.Actions.Where(x => x.Kind == MailRuleActionKind.ForwardTo)
-                .SelectMany(x => x.Values).Take(Math.Clamp(_forwardingOptions.MaxTargetsPerRule, 1, 100)))
-            {
-                try
-                {
-                    var address = AddressParser.Normalize(raw);
-                    var account = await ResolveLocalAccountAsync(db, address, token);
-                    if (account is not null) queue.Enqueue((account, [address], targetDepth));
-                }
-                catch (FormatException) { /* Delivery retains the original per-target failure handling. */ }
-            }
-        }
-        if (envelope.AuthenticatedAccountId is { } senderId)
-        {
-            var sender = await db.Accounts.Include(x => x.Domain).SingleOrDefaultAsync(x => x.Id == senderId, token);
-            if (sender is not null)
-            {
-                domains.Add(sender.DomainId);
-                var facts = MailRuleService.BuildFacts(message, envelope.Sender, envelope.Recipients, size, at);
-                await AddTargetsAsync(await rules.MatchAsync(sender.DomainId, MailRuleDirection.Outgoing, facts, token), depth + 1);
-            }
-        }
-        while (queue.TryDequeue(out var item))
-        {
-            domains.Add(item.Account.DomainId);
-            if (!visited.Add((item.Account.Id, string.Join("\n", item.Originals.Order(StringComparer.Ordinal))))) continue;
-            var facts = MailRuleService.BuildFacts(message, envelope.Sender, item.Originals, size, at);
-            await AddTargetsAsync(await rules.MatchAsync(item.Account.DomainId, MailRuleDirection.Incoming, facts, token), item.Depth + 1);
-        }
-        return domains;
-    }
-
     private sealed class DeliveryConfigurationChangedException : Exception;
 
     private async Task<MimeMessage> LoadMimeMessageWithFallbackAsync(
-        string contentKey,
+        Stream source, long start, ContentDescriptor descriptor,
         CancellationToken cancellationToken)
     {
         using var performance = PerformanceTelemetry.Stage("mime.parse");
-        await using var parseStream = await contentStore.OpenReadAsync(contentKey, cancellationToken);
+        var contentKey = descriptor.Key;
+        var reusable = source.CanSeek && source.CanRead && source.Length - start == descriptor.Size;
+        await using var stored = reusable ? null : await contentStore.OpenReadAsync(contentKey, cancellationToken);
+        var parseStream = stored ?? source;
+        var offset = reusable ? start : 0;
+        var previous = reusable ? source.Position : 0;
+        if (reusable) source.Position = offset;
         try
         {
-            return await MimeMessage.LoadAsync(parseStream, cancellationToken);
+            return await MimeMessage.LoadAsync(parseStream, persistent: reusable, cancellationToken: cancellationToken);
         }
         catch (Exception exception) when (exception is FormatException or InvalidOperationException)
         {
@@ -402,10 +368,14 @@ public sealed class InboundMessageService(
                 exception,
                 "Inbound message content {ContentKey} could not be parsed as MIME; using body-only fallback.",
                 contentKey);
-            parseStream.Position = 0;
+            parseStream.Position = offset;
             using var reader = new StreamReader(parseStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
             var text = await reader.ReadToEndAsync(cancellationToken);
             return new MimeMessage { Body = new TextPart("plain") { Text = text } };
+        }
+        finally
+        {
+            if (reusable) source.Position = previous;
         }
     }
 
@@ -423,7 +393,7 @@ public sealed class InboundMessageService(
         CancellationToken cancellationToken)
     {
         using var performance = PerformanceTelemetry.Stage("mailbox.deliver-local");
-        if (!forwarding.LockedDomains.Contains(account.DomainId))
+        if (!forwarding.Plan.Incoming.TryGetValue(DeliveryKey(account.Id, originalRecipients), out var match))
             throw new DeliveryConfigurationChangedException();
         var quota = MailboxWriteAccounting.CheckQuota(account, descriptor.Size);
         if (quota == QuotaAvailability.AccountExceeded)
@@ -431,28 +401,20 @@ public sealed class InboundMessageService(
         if (quota == QuotaAvailability.DomainExceeded)
             throw new DomainQuotaExceededException(account.Domain.Name, $"{account.LocalPart}@{account.Domain.Name}");
 
-        var facts = MailRuleService.BuildFacts(
-            mimeMessage,
-            envelope.Sender,
-            originalRecipients,
-            descriptor.Size,
-            receivedAt);
-        var match = await rules.MatchAsync(account.DomainId, MailRuleDirection.Incoming, facts, cancellationToken);
-        var requestedMailbox = match?.Actions
-            .FirstOrDefault(x => x.Kind == MailRuleActionKind.MoveToFolder)?.Values.FirstOrDefault()
-            ?? "INBOX";
-        var mailbox = await db.Mailboxes.SingleOrDefaultAsync(
-            x => x.AccountId == account.Id && x.Name == requestedMailbox && x.PendingDeletionJobId == null,
-            cancellationToken);
+        var preferences = forwarding.Plan.Preference(account.Id);
+        if (forwarding.Depth == 0 && preferences is not null)
+            await preferences.QueueVacationAsync(db, account, envelope, mimeMessage, receivedAt, cancellationToken);
+        var requestedMailbox = Destination(match, preferences?.Destination(mimeMessage));
+        var mailbox = forwarding.Plan.Folder(account.Id, requestedMailbox);
+        if (mailbox?.PendingDeletionJobId is not null) mailbox = null;
         if (mailbox is null && !requestedMailbox.Equals("INBOX", StringComparison.OrdinalIgnoreCase))
         {
             logger.LogWarning(
                 "Incoming rule target mailbox {TargetMailbox} does not exist for account {AccountId}; falling back to INBOX.",
                 requestedMailbox,
                 account.Id);
-            mailbox = await db.Mailboxes.SingleOrDefaultAsync(
-                x => x.AccountId == account.Id && x.Name == "INBOX" && x.PendingDeletionJobId == null,
-                cancellationToken);
+            mailbox = forwarding.Plan.Folder(account.Id, "INBOX");
+            if (mailbox?.PendingDeletionJobId is not null) mailbox = null;
         }
 
         if (mailbox is null)
@@ -483,6 +445,18 @@ public sealed class InboundMessageService(
             Operation = QuotaLedgerOperation.Add,
             Bytes = descriptor.Size
         });
+        if (forwarding.Depth == 0 && envelope.Sender.Length > 0 && envelope.DsnByRecipient is { Count: > 0 })
+        {
+            foreach (var address in originalRecipients)
+            {
+                if (!envelope.DsnByRecipient.TryGetValue(address, out var raw) || !DsnRequest.Read(raw).Wants("SUCCESS")) continue;
+                db.BounceNotifications.Add(new BounceNotification
+                {
+                    Sender = envelope.Sender, Recipient = address, JobId = SnowflakeIds.NewId(),
+                    DeliveryAttempt = 1, Reason = "Delivered", Kind = DeliveryNotificationKind.Delivered, DsnOptions = raw
+                });
+            }
+        }
         counters.Local++;
         logger.LogInformation(
             "Inbound message {MessageId} delivered locally to account {AccountId}: originalRecipients={OriginalRecipients}, mailbox={Mailbox}, uid={Uid}.",
@@ -496,19 +470,14 @@ public sealed class InboundMessageService(
             || !forwarding.ExecutedRules.Add(match.RuleId))
             return;
 
-        var targets = match.Actions.Where(x => x.Kind == MailRuleActionKind.ForwardTo)
-            .SelectMany(x => x.Values)
-            .Select(AddressParser.Normalize)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(Math.Clamp(_forwardingOptions.MaxTargetsPerRule, 1, 100));
-        foreach (var target in targets)
+        foreach (var target in ForwardTargets(match))
         {
             if (originalRecipients.Contains(target, StringComparer.OrdinalIgnoreCase)
                 || !forwarding.ForwardedTargets.Add(target))
                 continue;
             try
             {
-                var targetAccount = await ResolveLocalAccountAsync(db, target, cancellationToken);
+                var targetAccount = forwarding.Plan.Routes[target];
                 var child = forwarding with { Depth = forwarding.Depth + 1 };
                 if (targetAccount is not null)
                 {
@@ -573,20 +542,14 @@ public sealed class InboundMessageService(
         if (forwarding.Depth >= Math.Clamp(_forwardingOptions.MaxHops, 1, 20)
             || !forwarding.ExecutedRules.Add(match.RuleId))
             return;
-        var targets = match.Actions
-            .Where(x => x.Kind == MailRuleActionKind.ForwardTo)
-            .SelectMany(x => x.Values)
-            .Select(AddressParser.Normalize)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(Math.Clamp(_forwardingOptions.MaxTargetsPerRule, 1, 100));
-        foreach (var target in targets)
+        foreach (var target in ForwardTargets(match))
         {
             if (envelope.Recipients.Contains(target, StringComparer.OrdinalIgnoreCase)
                 || !forwarding.ForwardedTargets.Add(target))
                 continue;
             try
             {
-                var targetAccount = await ResolveLocalAccountAsync(db, target, cancellationToken);
+                var targetAccount = forwarding.Plan.Routes[target];
                 if (targetAccount is not null)
                 {
                     if (!forwarding.DeliveredAccounts.Add(targetAccount.Id)) continue;
@@ -610,7 +573,7 @@ public sealed class InboundMessageService(
                     Message = storedMessage,
                     Sender = envelope.Sender,
                     Recipient = target,
-                    RouteDomainId = await ResolveOutboundRouteDomainIdAsync(db, envelope.Sender, cancellationToken),
+                    RouteDomainId = forwarding.Plan.SenderDomainId,
                     OriginRuleId = match.RuleId,
                     ForwardDepth = forwarding.Depth + 1
                 });
@@ -639,27 +602,12 @@ public sealed class InboundMessageService(
             .SingleOrDefaultAsync(cancellationToken);
     }
 
-    private async Task<MailRuleMatch?> QueueSentCopyAsync(
-        MailDbContext db,
-        long authenticatedAccountId,
-        StoredMessage storedMessage,
-        MimeMessage mimeMessage,
-        InboundEnvelope envelope,
-        long size,
-        DateTimeOffset sentAt,
-        CancellationToken cancellationToken)
+    private void QueueSentCopy(MailDbContext db, DeliveryPlan plan, MailAccount account,
+        StoredMessage storedMessage, MimeMessage mimeMessage, InboundEnvelope envelope, DateTimeOffset sentAt)
     {
-        var account = await db.Accounts.Include(x => x.Domain)
-            .SingleOrDefaultAsync(
-                x => x.Id == authenticatedAccountId && x.IsEnabled && x.Domain.IsActive,
-                cancellationToken);
-        if (account is null) return null;
-        var facts = MailRuleService.BuildFacts(mimeMessage, envelope.Sender, envelope.Recipients, size, sentAt);
-        var match = await rules.MatchAsync(account.DomainId, MailRuleDirection.Outgoing, facts, cancellationToken);
+        var match = plan.Outgoing;
         var targetMailboxName = match?.TargetMailboxName ?? "Sent";
-        var targetExists = await db.Mailboxes.AnyAsync(
-            x => x.AccountId == account.Id && x.Name == targetMailboxName && x.PendingDeletionJobId == null,
-            cancellationToken);
+        var targetExists = plan.Folder(account.Id, targetMailboxName) is { PendingDeletionJobId: null };
         if (!targetExists && !targetMailboxName.Equals("Sent", StringComparison.OrdinalIgnoreCase))
         {
             logger.LogWarning(
@@ -669,45 +617,28 @@ public sealed class InboundMessageService(
             targetMailboxName = "Sent";
         }
 
-        if (!await db.Mailboxes.AnyAsync(x => x.AccountId == account.Id && x.Name == "Sent", cancellationToken))
+        if (plan.Folder(account.Id, "Sent") is null)
             db.Mailboxes.Add(new Mailbox { Account = account, Name = "Sent" });
-        sentCopies.Queue(db, account, storedMessage, mimeMessage, targetMailboxName, match?.RuleId);
-        return match;
+        var copy = sentCopies.Queue(db, account, storedMessage, mimeMessage, targetMailboxName, match?.RuleId);
+        if (envelope.SourceType is "webmail" or "meeting") copy.ReadyAt = sentAt;
     }
+
+    private static bool IsSrs(string address) =>
+        AddressParser.TrySplit(address, out var local, out _) && local.StartsWith("srs0=", StringComparison.Ordinal);
 
     private async Task<IReadOnlyList<ExpandedRecipient>> ExpandRecipientsAsync(
-        MailDbContext db,
-        IReadOnlyList<string> recipients,
-        CancellationToken cancellationToken)
+        MailDbContext db, DeliveryPlan plan, IReadOnlyList<string> recipients, CancellationToken cancellationToken)
     {
         using var performance = PerformanceTelemetry.Stage("routing.expand");
-        var result = new List<ExpandedRecipient>();
-        foreach (var rawRecipient in recipients)
+        var result = new List<ExpandedRecipient>(recipients.Count);
+        foreach (var raw in recipients)
         {
-            var recipient = AddressParser.Normalize(rawRecipient);
-            var srsReturn = await srs.TryDecodeAsync(db, recipient, cancellationToken);
-            if (srsReturn is not null) recipient = srsReturn.OriginalSender;
-            if (!AddressParser.TrySplit(recipient, out var localPart, out var domain)) continue;
-            var account = await ResolveLocalAccountAsync(db, recipient, cancellationToken);
-
-            result.Add(account is null
-                ? new ExpandedRecipient(rawRecipient, recipient, null, srsReturn is not null, srsReturn?.DomainId)
-                : new ExpandedRecipient(rawRecipient, $"{account.LocalPart}@{account.Domain.Name}", account, srsReturn is not null, srsReturn?.DomainId));
+            var address = AddressParser.NormalizeEnvelope(raw);
+            var decoded = IsSrs(address) ? await srs.TryDecodeAsync(db, address, cancellationToken) : null;
+            result.Add(new(raw, decoded?.OriginalSender ?? address, null, decoded is not null, decoded?.DomainId));
         }
-
-        return result;
-    }
-
-    private async Task<MailAccount?> ResolveLocalAccountAsync(
-        MailDbContext db, string address, CancellationToken cancellationToken)
-    {
-        if (!AddressParser.TrySplit(address, out var localPart, out var domain)) return null;
-        var route = await ResolveRouteAsync(localPart, domain, cancellationToken);
-        if (route.AccountId is not { } id) return null;
-        var local = db.Accounts.Local.FirstOrDefault(x => x.Id == id);
-        if (local is not null) return local;
-        return await db.Accounts.Include(x => x.Domain).SingleOrDefaultAsync(
-            x => x.Id == id && x.IsEnabled && x.Domain.IsActive, cancellationToken);
+        await ResolveBatchAsync(db, plan, result.Select(x => AddressParser.Normalize(x.Address)), cancellationToken);
+        return result.Select(x => x with { Account = plan.Routes[AddressParser.Normalize(x.Address)] }).ToArray();
     }
 
     private sealed record ExpandedRecipient(
@@ -724,7 +655,7 @@ public sealed class InboundMessageService(
         HashSet<long> DeliveredAccounts,
         HashSet<string> ForwardedTargets)
     {
-        public HashSet<long> LockedDomains { get; } = [];
+        public DeliveryPlan Plan { get; } = new();
     }
 
     private sealed class DeliveryCounters
@@ -733,24 +664,4 @@ public sealed class InboundMessageService(
         public int Queued { get; set; }
     }
 
-    private static async Task<OutboundRoute> ResolveOutboundRouteAsync(
-        MailDbContext db,
-        string sender,
-        CancellationToken cancellationToken)
-    {
-        if (!AddressParser.TrySplit(sender, out _, out var domain)) return new OutboundRoute(null);
-        return await db.Domains.Where(x => x.Name == domain)
-            .Select(x => new OutboundRoute(x.Id))
-            .SingleOrDefaultAsync(cancellationToken) ?? new OutboundRoute(null);
-    }
-
-    private static async Task<OutboundRoute> ResolveOutboundRouteAsync(
-        MailDbContext db,
-        long domainId,
-        CancellationToken cancellationToken) =>
-        await db.Domains.Where(x => x.Id == domainId)
-            .Select(x => new OutboundRoute(x.Id))
-            .SingleOrDefaultAsync(cancellationToken) ?? new OutboundRoute(null);
-
-    private sealed record OutboundRoute(long? DomainId);
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useConfirmation } from '../../lib/useConfirmation'
 import { showNotification, useNotificationMessage } from '../../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
@@ -47,6 +48,7 @@ interface Configuration {
   values: SettingRecord[]
 }
 
+const confirmAction = useConfirmation()
 const { can } = usePermission()
 
 const plugins = ref<Plugin[]>([])
@@ -226,7 +228,7 @@ function runtimeStatus(plugin: Plugin) {
   return { label: '未激活', tone: 'neutral' as const }
 }
 
-onBeforeRouteLeave(() => !configDirty.value || globalThis.confirm('插件配置尚未保存，确定离开？'))
+onBeforeRouteLeave(() => !configDirty.value || confirmAction('插件配置尚未保存，确定离开？'))
 onMounted(load)
 </script>
 
@@ -277,7 +279,7 @@ onMounted(load)
     </v-table>
   </v-card>
 
-  <v-dialog v-model="configOpen" max-width="760" persistent>
+  <v-dialog v-model="configOpen" max-width="760" persistent @request-close="requestCloseConfiguration">
     <v-card>
       <v-card-title class="dialog-title">
         <span><v-icon color="primary">mdi-puzzle-outline</v-icon> 配置插件</span>

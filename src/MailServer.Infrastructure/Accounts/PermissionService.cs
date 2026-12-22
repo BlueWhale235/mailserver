@@ -96,6 +96,7 @@ public static class PermissionCodes
     {
         DomainRead,
         DomainManage,
+        QueueRead, QueueManage,
         DomainQuarantineRead,
         DomainQuarantineManage, DomainAccountRead, DomainAccountManage, DomainAliasRead, DomainAliasManage
     };
@@ -281,11 +282,11 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
             Item(PermissionCodes.PerformanceManage, "性能采集管理", "修改性能采集配置及限时全量诊断。", domainScope: false),
             Item(PermissionCodes.FirewallRead, "防火墙只读", "查看防火墙规则。", domainScope: false),
             Item(PermissionCodes.FirewallManage, "防火墙管理", "创建、启停、编辑和删除防火墙规则。", domainScope: false),
-            Item(PermissionCodes.QueueRead, "投递队列只读", "查看外发投递队列和原始邮件。", domainScope: false),
+            Item(PermissionCodes.QueueRead, "投递队列只读", "查看授权路由域的投递队列、投递历史和原始邮件。", domainScope: true),
             Item(PermissionCodes.OperationsMailRead, "运维邮件查询", "查看全部现存邮件的元数据和收发记录。", domainScope: false),
             Item(PermissionCodes.OperationsMailContentRead, "运维邮件内容", "预览和下载现存邮件原文；还需运维邮件查询权限。", domainScope: false),
             Item(PermissionCodes.DevelopmentInboxManage, "开发测试收件箱", "创建和读取临时测试收件箱。", domainScope: false),
-            Item(PermissionCodes.QueueManage, "投递队列管理", "立即重试或删除投递任务。", domainScope: false),
+            Item(PermissionCodes.QueueManage, "投递队列管理", "重试或删除授权路由域的投递任务。", domainScope: true),
             Item(PermissionCodes.SettingsRead, "系统设置只读", "查看系统设置和通知模板。", domainScope: false),
             Item(PermissionCodes.SettingsManage, "系统设置管理", "修改系统设置和通知模板。", domainScope: false),
             Item(PermissionCodes.DnsRead, "DNS 诊断只读", "执行 DNS 诊断并查看结果。", domainScope: false),
@@ -398,6 +399,8 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
         IReadOnlyCollection<PermissionGrantInput> grants,
         CancellationToken cancellationToken)
     {
+        if (grants.Any(g => IsQueue(g.PermissionCode.Trim()) && string.IsNullOrWhiteSpace(g.ResourceKey))
+            && LegacyQueueDomains(grants).Length == 0) return false;
         var normalized = NormalizeGrantInputs(grants);
         var snapshot = await GetSnapshotAsync(principal, cancellationToken);
         foreach (var grant in normalized)
@@ -433,7 +436,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         await EnsureSubjectExistsAsync(db, subjectType, subjectId, cancellationToken);
-        return await db.PermissionGrants.AsNoTracking()
+        var rows = await db.PermissionGrants.AsNoTracking()
             .Where(x => x.SubjectType == subjectType && x.SubjectId == subjectId)
             .OrderBy(x => x.PermissionCode)
             .ThenBy(x => x.ResourceType)
@@ -447,6 +450,10 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
                 x.CreatedBy,
                 x.CreatedAt))
             .ToListAsync(cancellationToken);
+        var inherited = LegacyQueueDomains(rows.Select(x => new PermissionGrantInput(x.PermissionCode, x.ResourceType, x.ResourceKey)));
+        return rows.SelectMany(row => IsQueue(row.PermissionCode) && string.IsNullOrWhiteSpace(row.ResourceKey)
+            ? inherited.Select(key => row with { ResourceType = DomainResourceType, ResourceKey = key })
+            : Enumerable.Repeat(row, 1)).ToArray();
     }
 
     public async Task<IReadOnlyList<PermissionGrantView>> ReplaceGrantsAsync(
@@ -568,6 +575,16 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
         return new PermissionSubject(subjectType, id);
     }
 
+    private static bool IsQueue(string code) =>
+        code.Equals(PermissionCodes.QueueRead, StringComparison.OrdinalIgnoreCase) ||
+        code.Equals(PermissionCodes.QueueManage, StringComparison.OrdinalIgnoreCase);
+
+    // Older releases removed queue resource keys. Never infer global access from a blank key.
+    private static string[] LegacyQueueDomains(IEnumerable<PermissionGrantInput> grants) => grants
+        .Where(g => g.PermissionCode.Trim().ToLowerInvariant() is PermissionCodes.DomainRead or PermissionCodes.DomainManage)
+        .Select(g => g.ResourceKey?.Trim() ?? "")
+        .Where(key => key == AllResources || (long.TryParse(key, out var id) && id > 0)).Distinct().ToArray();
+
     public static IReadOnlyList<PermissionGrantInput> NormalizeGrantInputs(
         IReadOnlyCollection<PermissionGrantInput>? grants)
     {
@@ -584,6 +601,17 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
                 return result.Values.ToArray();
             }
 
+            if (IsQueue(code) && string.IsNullOrWhiteSpace(input.ResourceKey))
+            {
+                if (string.Equals(input.ResourceType, DomainResourceType, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("请为投递权限选择域名。");
+                var inherited = LegacyQueueDomains(grants ?? []);
+                if (inherited.Length == 0)
+                    throw new InvalidOperationException("投递权限必须指定域 ID 或明确选择全部域。");
+                foreach (var domain in inherited)
+                    result[$"{code}|{DomainResourceType}|{domain}"] = new(code, DomainResourceType, domain);
+                continue;
+            }
             var resourceType = string.Empty;
             var resourceKey = string.Empty;
             if (catalogItem.SupportsDomainScope)
@@ -617,7 +645,7 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
             .ToListAsync(cancellationToken);
     }
 
-    private static PermissionSnapshot BuildSnapshot(IEnumerable<PermissionGrant> grants)
+    private static PermissionSnapshot BuildSnapshot(IReadOnlyList<PermissionGrant> grants)
     {
         var snapshot = new PermissionSnapshot();
         foreach (var grant in grants)
@@ -628,6 +656,22 @@ public sealed class PermissionService(IDbContextFactory<MailDbContext> dbFactory
                 continue;
             }
 
+            if (IsQueue(grant.PermissionCode) && string.IsNullOrWhiteSpace(grant.ResourceKey))
+            {
+                var domains = LegacyQueueDomains(grants.Where(g => g.ResourceType == DomainResourceType)
+                    .Select(g => new PermissionGrantInput(g.PermissionCode, g.ResourceType, g.ResourceKey)));
+                foreach (var domain in domains)
+                {
+                    if (domain == AllResources) snapshot.AllDomainPermissions.Add(grant.PermissionCode);
+                    else if (long.TryParse(domain, out var id))
+                    {
+                        if (!snapshot.DomainPermissions.TryGetValue(grant.PermissionCode, out var scoped))
+                            snapshot.DomainPermissions[grant.PermissionCode] = scoped = [];
+                        scoped.Add(id);
+                    }
+                }
+                continue;
+            }
             if (string.Equals(grant.ResourceType, DomainResourceType, StringComparison.OrdinalIgnoreCase))
             {
                 if (string.Equals(grant.ResourceKey, AllResources, StringComparison.Ordinal))

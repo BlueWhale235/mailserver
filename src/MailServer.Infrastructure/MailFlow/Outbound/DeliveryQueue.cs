@@ -32,6 +32,9 @@ public sealed class DeliveryQueue(
         var now = DateTimeOffset.UtcNow;
         var nowTicks = now.UtcDateTime.Ticks;
         // MySQL 使用 SKIP LOCKED 支持多 Worker 并发抢占；SQLite 没有等价语义，只依赖事务串行化。
+        if (count <= 0) return [];
+        // Limit lookahead to prevent a slow domain from monopolizing a mixed queue.
+        var window = count + Math.Min(32, Math.Min(count, int.MaxValue - count));
         var jobs = _provider switch
         {
             DatabaseProvider.MySql => await db.DeliveryJobs
@@ -42,7 +45,7 @@ public sealed class DeliveryQueue(
                          OR (`Status` = 'Processing' AND `LeaseUntil` < {now}))
                         AND `NextAttemptAt` <= {now}
                     ORDER BY `NextAttemptAt`, `CreatedAt`
-                    LIMIT {count}
+                    LIMIT {window}
                     FOR UPDATE SKIP LOCKED
                     """)
                 .Include(x => x.Message)
@@ -55,13 +58,14 @@ public sealed class DeliveryQueue(
                          OR ("Status" = 'Processing' AND "LeaseUntil" < {nowTicks}))
                         AND "NextAttemptAt" <= {nowTicks}
                     ORDER BY "NextAttemptAt", "CreatedAt"
-                    LIMIT {count}
+                    LIMIT {window}
                     """)
                 .Include(x => x.Message)
                 .ToListAsync(cancellationToken),
             _ => throw new ArgumentOutOfRangeException()
         };
 
+        if (jobs.Count > count) jobs = FairShare(jobs, count);
         var timings = jobs.ToDictionary(job => job.Id, job => (
             Wait: (now - job.NextAttemptAt).TotalMilliseconds,
             Backoff: job.Status == DeliveryStatus.Deferred ? (job.NextAttemptAt - job.UpdatedAt).TotalMilliseconds : 0));
@@ -118,26 +122,134 @@ public sealed class DeliveryQueue(
         return changed == 1;
     }
 
-    public async Task<DeliveryCompletion> CompleteAsync(
-        DeliveryLease lease,
-        DeliveryResult result,
-        CancellationToken cancellationToken)
+    private static bool ShouldNotify(DeliveryJob job, DeliveryStatus status, out DsnRequest request)
     {
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = db.Database.IsRelational()
-            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
-        var completionTime = DateTimeOffset.UtcNow;
-        var job = await db.DeliveryJobs.SingleOrDefaultAsync(x => x.Id == lease.Job.Id
-            && x.Status == DeliveryStatus.Processing
-            && x.LeaseOwner == lease.Owner
-            && x.Attempts == lease.Attempt && x.LeaseUntil > completionTime, cancellationToken);
-        if (job is null)
+        request = DsnRequest.Read(job.DsnOptions);
+        return status switch
         {
-            logger.LogWarning(
-                "Delivery job {JobId} completion was ignored because owner={Owner}, attempt={Attempt} no longer holds the lease.",
-                lease.Job.Id, lease.Owner, lease.Attempt);
-            return new DeliveryCompletion(false, null, false);
+            DeliveryStatus.Delivered => request.Wants("SUCCESS"),
+            DeliveryStatus.Deferred => job.Attempts == 1 && request.Wants("DELAY"),
+            DeliveryStatus.Failed => request.Wants("FAILURE"),
+            _ => false
+        };
+    }
+
+    internal static bool IsExhausted(DeliveryJob job, DeliveryOptions options, DateTimeOffset now) =>
+        options.RetryLifetimeHours > 0
+            ? now >= job.CreatedAt.AddHours(Math.Min(options.RetryLifetimeHours, 8760))
+            : job.Attempts >= options.MaximumAttempts;
+
+    internal static List<DeliveryJob> FairShare(IEnumerable<DeliveryJob> jobs, int count)
+    {
+        var domains = new Queue<Queue<DeliveryJob>>(jobs.GroupBy(j =>
+            j.Recipient[(j.Recipient.LastIndexOf('@') + 1)..].TrimEnd('.'), StringComparer.OrdinalIgnoreCase)
+            .Select(g => new Queue<DeliveryJob>(g)));
+        var selected = new List<DeliveryJob>(count);
+        while (selected.Count < count && domains.TryDequeue(out var group))
+        {
+            selected.Add(group.Dequeue());
+            if (group.Count != 0) domains.Enqueue(group);
         }
+        return selected;
+    }
+
+    private sealed record Pending(DeliveryLease Lease, DeliveryResult Result, CancellationToken Token)
+    {
+        internal readonly TaskCompletionSource<DeliveryCompletion> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+    private readonly object _gate = new();
+    private List<Pending>? _collecting;
+
+    public Task<DeliveryCompletion> CompleteAsync(DeliveryLease lease, DeliveryResult result, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var item = new Pending(lease, result, cancellationToken);
+        lock (_gate)
+        {
+            var batch = _collecting ??= new(16);
+            batch.Add(item);
+            if (batch.Count == 1) _ = FlushAsync(batch);
+            if (batch.Count == 16) _collecting = null;
+        }
+        return item.Done.Task;
+    }
+
+    private async Task FlushAsync(List<Pending> batch)
+    {
+        await Task.Delay(2).ConfigureAwait(false);
+        lock (_gate)
+        {
+            if (ReferenceEquals(batch, _collecting)) _collecting = null;
+        }
+        // Accepted mail must never depend on retry configuration.
+        foreach (var group in batch.GroupBy(x => x.Result.Succeeded).OrderByDescending(g => g.Key))
+        {
+            var members = group.OrderBy(x => x.Lease.Id).ToArray();
+            if (members.Length > 1 && members.DistinctBy(x => x.Lease.Id).Count() == members.Length)
+            {
+                try
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                    await CommitAsync(members, timeout.Token);
+                    continue;
+                }
+                catch (Exception error)
+                {
+                    logger.LogWarning(error, "Retrying {Count} delivery commits individually.", members.Length);
+                }
+            }
+            foreach (var item in members)
+            {
+                try { await CommitAsync([item], item.Token); }
+                catch (OperationCanceledException) when (item.Token.IsCancellationRequested) { item.Done.TrySetCanceled(item.Token); }
+                catch (Exception error) { item.Done.TrySetException(error); }
+            }
+        }
+    }
+
+    private async Task CommitAsync(Pending[] items, CancellationToken token)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(token);
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(token) : null;
+        var now = DateTimeOffset.UtcNow;
+        var jobs = await db.DeliveryJobs.WhereIdIn(x => x.Id, items.Select(i => i.Lease.Id))
+            .Where(x => x.Status == DeliveryStatus.Processing && x.LeaseUntil > now)
+            .ToDictionaryAsync(x => x.Id, token);
+        var valid = items.Where(i => jobs.TryGetValue(i.Lease.Id, out var j) && j.Attempts == i.Lease.Attempt
+            && j.LeaseOwner == i.Lease.Owner && !i.Token.IsCancellationRequested).ToArray();
+        var options = valid.Length == 0 || items[0].Result.Succeeded ? null : await settings.GetDeliveryOptionsAsync(token);
+        var bulk = transaction != null && valid.Length > 1 && items[0].Result.Succeeded;
+        if (bulk)
+        {
+            foreach (var group in valid.GroupBy(x => (x.Lease.Owner, x.Lease.Attempt)))
+            {
+                var stamp = DateTimeOffset.UtcNow;
+                var changed = await db.DeliveryJobs.WhereIdIn(x => x.Id, group.Select(i => i.Lease.Id))
+                    .Where(x => x.Status == DeliveryStatus.Processing && x.LeaseOwner == group.Key.Owner &&
+                        x.Attempts == group.Key.Attempt && x.LeaseUntil > stamp)
+                    .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, DeliveryStatus.Delivered)
+                        .SetProperty(x => x.LeaseOwner, (string?)null).SetProperty(x => x.LeaseUntil, (DateTimeOffset?)null)
+                        .SetProperty(x => x.LastError, (string?)null).SetProperty(x => x.UpdatedAt, stamp), token);
+                if (changed != group.Count()) throw new DeliveryStateConflictException("Lease changed during batch commit.");
+            }
+            db.ChangeTracker.Clear();
+        }
+        var outcomes = new Dictionary<long, DeliveryCompletion>();
+        foreach (var item in valid)
+            outcomes[item.Lease.Id] = await ApplyAsync(db, jobs[item.Lease.Id], item.Lease, item.Result, options, now, bulk, token);
+        if (valid.Length != 0) await db.SaveChangesAsync(token);
+        if (transaction != null) await transaction.CommitAsync(token);
+        foreach (var item in items)
+        {
+            if (!outcomes.TryGetValue(item.Lease.Id, out var outcome) && item.Token.IsCancellationRequested)
+                item.Done.TrySetCanceled(item.Token);
+            else item.Done.TrySetResult(outcome ?? new DeliveryCompletion(false, null, false));
+        }
+    }
+
+    private async Task<DeliveryCompletion> ApplyAsync(MailDbContext db, DeliveryJob job, DeliveryLease lease,
+        DeliveryResult result, DeliveryOptions? options, DateTimeOffset completionTime, bool bulk, CancellationToken cancellationToken)
+    {
         var diagnostic = result.Diagnostic;
         var safeResponse = DeliverySessionSummary.SanitizeResponse(result.Response);
         var attempt = new DeliveryAttempt
@@ -158,18 +270,16 @@ public sealed class DeliveryQueue(
             SessionSummary = DeliverySessionSummary.Sanitize(diagnostic?.SessionSummary),
             Response = safeResponse
         };
-        db.DeliveryAttempts.Add(attempt);
 
         job.LeaseOwner = null;
         job.LeaseUntil = null;
         job.LastError = result.Succeeded ? null : safeResponse;
         job.UpdatedAt = DateTimeOffset.UtcNow;
-        var options = await settings.GetDeliveryOptionsAsync(cancellationToken);
         if (result.Succeeded)
         {
             job.Status = DeliveryStatus.Delivered;
         }
-        else if (result.PermanentFailure || job.Attempts >= options.MaximumAttempts)
+        else if (result.PermanentFailure || IsExhausted(job, options!, completionTime))
         {
             job.Status = DeliveryStatus.Failed;
         }
@@ -179,7 +289,12 @@ public sealed class DeliveryQueue(
             // 指数退避上限 6 小时，避免持续失败的任务压垮远端或本机 DNS/SMTP 资源。
             var jitter = 0.8 + Random.Shared.NextDouble() * 0.4;
             var delayMinutes = Math.Min(Math.Pow(2, Math.Max(0, job.Attempts - 1)) * jitter, 360);
-            job.NextAttemptAt = DateTimeOffset.UtcNow.AddMinutes(delayMinutes);
+            job.NextAttemptAt = completionTime.AddMinutes(delayMinutes);
+            if (options!.RetryLifetimeHours > 0)
+            {
+                var deadline = job.CreatedAt.AddHours(Math.Min(options.RetryLifetimeHours, 8760));
+                if (job.NextAttemptAt > deadline) job.NextAttemptAt = deadline;
+            }
             // MySQL's DATETIME schedule has whole-second precision. Record the same instant in the local attempt log.
             if (_provider == DatabaseProvider.MySql)
                 job.NextAttemptAt = DateTimeOffset.FromUnixTimeSeconds(job.NextAttemptAt.ToUnixTimeSeconds());
@@ -187,7 +302,7 @@ public sealed class DeliveryQueue(
         }
 
         var completionStatus = job.Status;
-        if (db.Database.IsRelational())
+        if (!bulk && db.Database.IsRelational())
         {
             // The read above is not a lock on MySQL: recheck ownership in the write itself.
             var now = DateTimeOffset.UtcNow;
@@ -200,35 +315,37 @@ public sealed class DeliveryQueue(
                     .SetProperty(x => x.LastError, job.LastError)
                     .SetProperty(x => x.UpdatedAt, job.UpdatedAt)
                     .SetProperty(x => x.NextAttemptAt, job.NextAttemptAt), cancellationToken);
-            if (applied == 0) return new DeliveryCompletion(false, null, false);
+            if (applied == 0)
+            {
+                // A later SaveChanges for a different member must never write a stale job.
+                db.Entry(job).State = EntityState.Detached;
+                return new DeliveryCompletion(false, null, false);
+            }
             // ExecuteUpdate bypasses tracked values. Accept this successful guarded write
             // before marking unchanged; otherwise EF restores the original Processing state.
             var entry = db.Entry(job);
             entry.OriginalValues.SetValues(job);
             entry.State = EntityState.Unchanged;
         }
+        db.DeliveryAttempts.Add(attempt);
         if (lease.Job.Message?.SourceType == DomainProbeService.SourceType)
             await DomainProbeService.RecordOutboundAsync(db, job, diagnostic, result.RemoteHost, safeResponse, cancellationToken);
-        else if (completionStatus == DeliveryStatus.Failed && !string.IsNullOrWhiteSpace(job.Sender))
+        else if (!string.IsNullOrWhiteSpace(job.Sender) &&
+            ShouldNotify(job, completionStatus, out var request))
         {
             db.BounceNotifications.Add(new BounceNotification
             {
                 JobId = job.Id, DeliveryAttempt = job.Attempts, Sender = job.Sender, Recipient = job.Recipient,
-                Reason = safeResponse ?? string.Empty, Kind = DeliveryNotificationService.SelectKind(result.PermanentFailure, diagnostic?.EnhancedStatusCode)
+                DsnOptions = (request with { ContentKey = request.Return is null ? null : lease.Job.Message?.ContentKey, Status = diagnostic?.EnhancedStatusCode }).Encode(),
+                Reason = safeResponse ?? string.Empty,
+                Kind = completionStatus switch
+                {
+                    DeliveryStatus.Delivered => DeliveryNotificationKind.Relayed,
+                    DeliveryStatus.Deferred => DeliveryNotificationKind.Delayed,
+                    _ => DeliveryNotificationService.SelectKind(result.PermanentFailure, diagnostic?.EnhancedStatusCode)
+                }
             });
         }
-        await db.SaveChangesAsync(cancellationToken);
-        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
-        logger.LogInformation(
-            "Delivery job {JobId} completed: status={Status}, succeeded={Succeeded}, permanentFailure={PermanentFailure}, attempts={Attempts}, nextAttemptAt={NextAttemptAt}, remoteHost={RemoteHost}, response={Response}.",
-            job.Id,
-            completionStatus,
-            result.Succeeded,
-            result.PermanentFailure,
-            job.Attempts,
-            job.NextAttemptAt,
-            result.RemoteHost ?? string.Empty,
-            safeResponse);
         return new DeliveryCompletion(true, completionStatus, completionStatus == DeliveryStatus.Failed);
     }
 

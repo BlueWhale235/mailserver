@@ -5,6 +5,37 @@ using Microsoft.EntityFrameworkCore;
 
 public static class PermissionEndpointExtensions
 {
+    private static readonly object QueueScopeKey = new();
+
+    public static PermittedDomainScope QueueScope(this HttpContext http) =>
+        http.Items[QueueScopeKey] as PermittedDomainScope ?? throw new InvalidOperationException("Missing queue scope.");
+
+    public static RouteHandlerBuilder RequireQueuePermission(this RouteHandlerBuilder builder, string code, bool checkJobIds = true) =>
+        builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var access = await http.RequestServices.GetRequiredService<PermissionService>()
+                .GetPermittedDomainScopeAsync(http.User, code, http.RequestAborted);
+            if (!access.HasAny) return Results.Forbid();
+            http.Items[QueueScopeKey] = access;
+            if (checkJobIds && !access.AllDomains)
+            {
+                var batch = context.Arguments.OfType<IdBatchRequest>().SingleOrDefault();
+                long[] ids;
+                if (batch != null)
+                {
+                    if (batch.Ids is not { Length: > 0 and <= 100 }) return Results.BadRequest();
+                    ids = batch.Ids.Distinct().ToArray();
+                }
+                else if (TryRouteGuid(http, "id", out var id)) ids = [id];
+                else return Results.Forbid();
+                if (!await http.RequestServices.GetRequiredService<AdminApplicationService>()
+                    .CanAccessDeliveryJobsAsync(access, ids, http.RequestAborted))
+                    return Results.NotFound();
+            }
+            return await next(context);
+        });
+
     public static RouteHandlerBuilder RequirePermission(
         this RouteHandlerBuilder builder,
         string permissionCode) =>

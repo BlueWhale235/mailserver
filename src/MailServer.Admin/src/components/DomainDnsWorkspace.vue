@@ -3,8 +3,6 @@ import { showNotification } from '../lib/notifications'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import StatusPill from './StatusPill.vue'
-import DomainMailProbe from './DomainMailProbe.vue'
-import { isPreviewMode } from '../lib/mockApi'
 import {
   alignmentOptions,
   buildSpfValue,
@@ -305,7 +303,6 @@ onMounted(() => {
               <p v-for="warning in checkWarnings" :key="`w-${warning}`"><v-icon size="18" color="warning">mdi-alert-outline</v-icon>{{ warning }}</p>
             </div>
           </div>
-          <DomainMailProbe v-if="!isPreviewMode()" :domain-id="domainId" :domain-name="domainName" :can-manage="canManage" />
         </div>
 
         <div v-else-if="activeSection === 'spf'" class="section-body">

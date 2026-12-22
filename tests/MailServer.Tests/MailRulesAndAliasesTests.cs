@@ -1,5 +1,7 @@
 using System.Text;
 using MailServer.Domain;
+using MailServer.Api;
+using MailServer.Imap;
 using MailServer.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -457,6 +459,69 @@ public sealed class MailRulesAndAliasesTests
     }
 
     [Fact]
+    public async Task SharedReplyIsFiledInTeamSentWithIndividualActor()
+    {
+        await using var environment = await TestEnvironment.CreateAsync();
+        var factory = environment.Services.GetRequiredService<IDbContextFactory<MailDbContext>>();
+        await using var db = await factory.CreateDbContextAsync();
+        var domain = new MailDomain { Name = "team.example" };
+        var shared = Account(domain, "support");
+        var member = Account(domain, "member");
+        var colleague = Account(domain, "colleague");
+        db.SharedMailboxMembers.Add(new SharedMailboxMember { DomainId = domain.Id, SharedAccount = shared, MemberAccount = member });
+        db.SharedMailboxMembers.Add(new SharedMailboxMember { DomainId = domain.Id, SharedAccount = shared, MemberAccount = colleague });
+        await db.SaveChangesAsync();
+        var inbound = environment.Services.GetRequiredService<IInboundMessageService>();
+        await using var content = new MemoryStream(Encoding.ASCII.GetBytes(
+            "From: support@team.example\r\nTo: customer@outside.test\r\nSubject: reply\r\n\r\nHello\r\n"));
+        var accepted = await inbound.AcceptAsync(new InboundEnvelope("support@team.example", ["customer@outside.test"],
+            "member@team.example", "127.0.0.1", "webmail", member.Id), content, CancellationToken.None);
+        Assert.Equal(1, accepted.QueuedDeliveries);
+        await MakeJobsDueAsync(factory);
+        await environment.Services.GetRequiredService<SentCopyService>().ProcessDueAsync(10, CancellationToken.None);
+        var copy = await db.MailboxMessages.Include(x => x.Mailbox).Include(x => x.Message).SingleAsync();
+        Assert.Equal(shared.Id, copy.Mailbox.AccountId);
+        Assert.Equal("Sent", copy.Mailbox.Name);
+        Assert.Equal(member.Id, copy.Message.AuthenticatedAccountId);
+        Assert.Equal("support@team.example", copy.Message.EnvelopeFrom);
+        var webmail = new WebmailMailbox(factory, environment.Services.GetRequiredService<IMessageContentStore>(),
+            new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider(), NullLogger<WebmailMailbox>.Instance);
+        var folders = await webmail.ListSharedFoldersAsync(member.Id, CancellationToken.None);
+        Assert.Contains(folders, x => x.Name == "support@team.example/Sent" && x.Id == copy.MailboxId);
+        var query = new WebmailQuery(copy.MailboxId);
+        var page = await webmail.ReadPageAsync(member.Id, query, 25, "", CancellationToken.None);
+        var summary = Assert.Single(page.Messages);
+        Assert.Equal(copy.Id, summary.Id);
+        Assert.Equal("support@team.example", summary.MailboxAddress);
+        Assert.Equal(shared.Id, (await webmail.FindMessageAsync(member.Id, copy.Id, CancellationToken.None)).OwnerId);
+        using var imap = new ImapServerService(environment.Services.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new ImapServerOptions()), null!, NullLogger<ImapServerService>.Instance);
+        var session = new ImapSessionState { AccountId = colleague.Id };
+        await using var wire = new MemoryStream();
+        await using var connection = new ImapConnection(wire, TimeSpan.FromSeconds(2), 4096);
+        Task<bool> Send(string line) => imap.ExecuteLineAsync(connection, session, line, "local",
+            ConnectionSecurity.StartTls, true, CancellationToken.None);
+        await Send("a SELECT #shared/support@team.example/Sent");
+        await Send($@"b UID STORE {copy.Uid} -FLAGS.SILENT (\Seen)");
+        Assert.True(Assert.Single((await webmail.ReadPageAsync(member.Id, query, 25, "", CancellationToken.None)).Messages).Unread);
+        await Send($@"c UID STORE {copy.Uid} +FLAGS.SILENT (\Seen)");
+        Assert.False(Assert.Single((await webmail.ReadPageAsync(member.Id, query, 25, "", CancellationToken.None)).Messages).Unread);
+        await db.SharedMailboxMembers.Where(x => x.MemberAccountId == colleague.Id).ExecuteDeleteAsync();
+        await Send($"d UID FETCH {copy.Uid} FLAGS");
+        var transcript = Encoding.UTF8.GetString(wire.ToArray());
+        Assert.Contains("a OK [READ-WRITE]", transcript);
+        Assert.Contains("b OK STORE completed", transcript);
+        Assert.Contains("c OK STORE completed", transcript);
+        Assert.Contains("d NO", transcript);
+        Assert.Null(session.MailboxId);
+        Assert.Equal(copy.Id, (await webmail.FindMessageAsync(member.Id, copy.Id, CancellationToken.None)).Id);
+        await db.SharedMailboxMembers.Where(x => x.MemberAccountId == member.Id).ExecuteDeleteAsync();
+        Assert.Empty(await webmail.ListSharedFoldersAsync(member.Id, CancellationToken.None));
+        await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => webmail.FindMessageAsync(member.Id, copy.Id, CancellationToken.None));
+        await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => webmail.ReadPageAsync(member.Id, query, 25, "", CancellationToken.None));
+    }
+
+    [Fact]
     public async Task AliasUsesSameDomainAccountForInboundAndOutbound()
     {
         await using var environment = await TestEnvironment.CreateAsync();
@@ -522,6 +587,46 @@ public sealed class MailRulesAndAliasesTests
         var delivered = await verification.MailboxMessages.Include(x => x.Mailbox).SingleAsync();
         Assert.Equal(aliceId, delivered.Mailbox.AccountId);
         Assert.Equal("INBOX", delivered.Mailbox.Name);
+    }
+
+    [Fact]
+    public async Task RecycledAccountReservesAddressForRestore()
+    {
+        await using var environment = await TestEnvironment.CreateAsync();
+        var factory = environment.Services.GetRequiredService<IDbContextFactory<MailDbContext>>();
+        var administration = environment.Services.GetRequiredService<AdminApplicationService>();
+        var recycle = environment.Services.GetRequiredService<IRecycleBinService>();
+        var ct = CancellationToken.None;
+        var domain = new MailDomain { Name = "example.com" };
+        var target = Account(domain, "alice");
+        var deleted = Account(domain, "sales");
+        deleted.IsEnabled = false;
+        await using (var db = await factory.CreateDbContextAsync())
+        {
+            db.AddRange(target, deleted);
+            await db.SaveChangesAsync();
+        }
+        await administration.DeleteAccountAsync(deleted.Id, "test", ct);
+        var alias = await administration.CreateDomainAliasAsync(domain.Id, "help", target.Id, "test", ct);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            administration.CreateAliasAsync("SALES@example.com", target.Id, "test", ct));
+        Assert.Contains("回收站", error.Message);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            administration.UpdateAliasAsync(alias.Id, "SALES", target.Id, null, "test", ct));
+
+        // Simulate a conflicting alias saved before recycled addresses were reserved.
+        await using (var db = await factory.CreateDbContextAsync())
+        {
+            var legacyAlias = await db.Aliases.SingleAsync(x => x.Id == alias.Id);
+            legacyAlias.SourceLocalPart = "sales";
+            await db.SaveChangesAsync();
+        }
+        var item = Assert.Single(await recycle.ListAsync(ct));
+        await Assert.ThrowsAsync<RecycleBinConflictException>(() => recycle.RestoreAsync(item.QueueId, "test", ct));
+        await administration.UpdateAliasAsync(alias.Id, "help", target.Id, null, "test", ct);
+        await recycle.RestoreAsync(item.QueueId, "test", ct);
+        await using var restored = await factory.CreateDbContextAsync();
+        Assert.True(await restored.Accounts.AnyAsync(x => x.Id == deleted.Id && x.IsEnabled));
     }
 
     [Fact]

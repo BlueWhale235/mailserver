@@ -223,15 +223,15 @@ public sealed class SwaggerEndpointDescriptionOperationFilter : IOperationFilter
 
             ["GET /api/v1/queues/summary"] = new(
                 "获取投递队列汇总",
-                "返回等待、处理中、延迟、失败及近 24 小时投递统计。"),
+                "按授权路由域统计队列和近 24 小时的投递。仅全域授权返回平均尝试耗时。"),
 
             ["POST /api/v1/queues/batch/retry"] = new(
                 "批量重试投递",
-                "对提交的队列任务逐项发起重试。"),
+                "仅重试 queue.manage 授权域内的任务。受限账号提交越权 ID 时整批返回 404。"),
 
             ["POST /api/v1/queues/batch/delete"] = new(
                 "批量删除投递任务",
-                "删除提交的投递队列任务并返回处理结果。"),
+                "仅删除 queue.manage 授权域内的任务。受限账号提交越权 ID 时整批返回 404。"),
 
             ["POST /api/v1/domains/{domainId}/queue/batch/retry"] = new(
                 "批量重试域内投递",
@@ -476,6 +476,12 @@ public sealed class SwaggerEndpointDescriptionOperationFilter : IOperationFilter
             ["POST /api/v1/domains/{id}/dns/mail-test"] = new(
                 "发起域名收发验收",
                 "使用当前域名的已启用邮箱作为回信地址，向指定站外地址投递一封验收邮件。"),
+            ["GET /api/v1/operations/deliveries"] = new(
+                "查询运维邮件与投递",
+                "按邮件 ID、Message-ID、任务 ID、收发地址、认证账号、时间、投递状态、错误和回收状态分页查询。包含没有外发任务的现存邮件。"),
+            ["GET /api/v1/operations/messages/{id}/headers"] = new(
+                "仅查看邮件头",
+                "读取邮件头并记录审计。需要运维邮件内容读取权限。"),
             ["GET /api/v1/operations/messages/{id}/recipient-tracking"] = new(
                 "按收件人查询邮件投递",
                 "分页返回原始收件地址、本地邮箱副本、隔离记录和远端投递结果。"),
@@ -572,7 +578,7 @@ public sealed class SwaggerEndpointDescriptionOperationFilter : IOperationFilter
 
             ["GET /api/v1/queues"] = new(
                 "查询投递队列",
-                "按工作区、状态、关键字和分页参数返回外发邮件投递任务。"),
+                "仅返回 queue.read 或 queue.manage 授权路由域内的投递任务和历史记录。搜索、总数和分页使用同一范围。"),
             ["GET /api/v1/queues/{id}/raw"] = new(
                 "获取原始邮件",
                 "按投递任务 ID 返回队列中的原始邮件，headersOnly=true 时仅返回邮件头。"),

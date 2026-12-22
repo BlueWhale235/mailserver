@@ -1,13 +1,18 @@
 <script setup lang="ts">
+import { showNotification } from '../../lib/notifications'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import SessionMonitor from '../../components/SessionMonitor.vue'
 import PageHeader from '../../components/PageHeader.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import { ApiError, api, jsonBody } from '../../lib/api'
 import type { ResourceSettings, ResourceStatus, ResourceProcess, ResourceProfile, ResourceValues } from '../../lib/resources'
 import { usePermission } from '../../composables/usePermission'
 
-type SectionKey = 'delivery' | 'smtp' | 'relay' | 'mailboxes' | 'certificates' | 'resources' | 'logs'
+type SectionKey = 'delivery' | 'smtp' | 'relay' | 'mailboxes' | 'certificates' | 'resources' | 'cache'
+interface AccountLoginCacheSettings { ttlSeconds: number; supported: boolean }
+const accountLoginCachePath = '/settings/cache/account-login'
+const maxAccountLoginCacheSeconds = 365 * 24 * 60 * 60
 
 interface DeliverySettings {
   batchSize: number
@@ -50,8 +55,6 @@ interface CertificateSettings {
   effectiveDefaultMailHostName: string | null
 }
 
-interface LocalLogSettings { machine: string; path: string; retentionDays: number; failedWrites: number; lastError: string | null }
-const localLogs = ref<LocalLogSettings>({ machine: '', path: '', retentionDays: 30, failedWrites: 0, lastError: null })
 const { can } = usePermission()
 const sections: Array<{ key: SectionKey; title: string; description: string; icon: string }> = [
   { key: 'delivery', title: '投递调度', description: '批量、租约与重试节奏', icon: 'mdi-send-clock-outline' },
@@ -59,7 +62,7 @@ const sections: Array<{ key: SectionKey; title: string; description: string; ico
   { key: 'relay', title: '邮件中继', description: '配对、收信与发信通道', icon: 'mdi-transit-connection-variant' },
   { key: 'mailboxes', title: '默认文件夹', description: '新邮箱初始化目录', icon: 'mdi-folder-multiple-outline' },
   { key: 'certificates', title: '证书选择', description: '全局证书后备策略', icon: 'mdi-certificate-outline' },
-  { key: 'logs', title: '本机日志', description: '保留天数与本地存储状态', icon: 'mdi-text-box-outline' },
+  { key: 'cache', title: '缓存优化', description: '用户登录缓存', icon: 'mdi-database-clock-outline' },
   { key: 'resources', title: '资源与性能', description: '内存档位与服务运行状态', icon: 'mdi-memory' },
 ]
 const systemFolders = ['INBOX', 'Sent', 'Drafts', 'Trash', 'Junk', 'Archives']
@@ -73,14 +76,13 @@ const relay = ref<RelaySettings>({ host: '', port: 18443, pairingHost: '', pairi
   maxInboundConnections: 32, maxConnectionsPerIp: 4, idleTimeoutSeconds: 120 })
 const relayInvitation = ref<RelayInvitation | null>(null)
 const relayStatus = ref<RelayStatus | null>(null)
-const relayActionError = ref('')
 const relayBusy = ref(false)
 const mailboxes = ref<MailboxSettings>({ defaultFolders: [...systemFolders] })
 const certificates = ref<CertificateSettings>({ defaultMailHostName: null, allowSingleCertificateFallback: false, availableMailHostNames: [], effectiveDefaultMailHostName: null })
 const resources = ref<ResourceSettings>({ profileId: null, profiles: [], values: null })
+const accountLoginCache = ref<AccountLoginCacheSettings>({ ttlSeconds: 30, supported: false })
 const resourceStatus = ref<ResourceStatus>({ totalCacheBudgetBytes: 0, totalEstimatedCacheBytes: 0,
   profileId: null, values: null, processes: [] })
-const statusError = ref('')
 const selectedProfile = computed(() => resources.value.profiles.find(x => x.id === resources.value.profileId))
 const resourceCustom = computed(() => Boolean(selectedProfile.value && resources.value.values
   && JSON.stringify(resources.value.values) !== JSON.stringify(profileValues(selectedProfile.value))))
@@ -88,17 +90,16 @@ const onlineCacheBytes = computed(() => resourceStatus.value.processes
   .filter(x => x.state !== 'unreported').reduce((sum, x) => sum + x.estimatedCacheBytes, 0))
 let statusTimer: ReturnType<typeof globalThis.setInterval> | undefined
 let statusLoading = false
-const baselines = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', logs: '' })
-const loaded = ref<Record<SectionKey, boolean>>({ delivery: false, smtp: false, relay: false, mailboxes: false, certificates: false, resources: false, logs: false })
-const sectionErrors = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', logs: '' })
+let statusUnavailable = false
+const baselines = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', cache: '' })
+const loaded = ref<Record<SectionKey, boolean>>({ delivery: false, smtp: false, relay: false, mailboxes: false, certificates: false, resources: false, cache: false })
+const sectionErrors = ref<Record<SectionKey, string>>({ delivery: '', smtp: '', relay: '', mailboxes: '', certificates: '', resources: '', cache: '' })
 const loading = ref(false)
 const savingSection = ref<SectionKey | null>(null)
-const notice = ref('')
 const newFolder = ref('')
 const folderError = ref('')
 const reloadConfirmOpen = ref(false)
 const leaveConfirmOpen = ref(false)
-const navigationWarning = ref('')
 let resolvePendingLeave: ((allow: boolean) => void) | null = null
 
 const snapshots = computed<Record<SectionKey, string>>(() => ({
@@ -116,7 +117,7 @@ const snapshots = computed<Record<SectionKey, string>>(() => ({
     availableMailHostNames: certificates.value.availableMailHostNames,
     effectiveDefaultMailHostName: certificates.value.effectiveDefaultMailHostName,
   }),
-  logs: JSON.stringify({ retentionDays: localLogs.value.retentionDays }),
+  cache: JSON.stringify(accountLoginCache.value),
   resources: JSON.stringify({ profileId: resources.value.profileId, values: resources.value.values }),
 }))
 const dirtySections = computed(() => sections.filter(section => loaded.value[section.key] && snapshots.value[section.key] !== baselines.value[section.key]).map(section => section.key))
@@ -139,6 +140,7 @@ const relayValid = computed(() => Boolean(String(relay.value.host ?? '').trim() 
   && !integerError(relay.value.maxConnectionsPerIp, 1, relay.value.maxInboundConnections)
   && !integerError(relay.value.idleTimeoutSeconds, 1, 3600))
 const certificateHostError = computed(() => hostNameError(certificates.value.defaultMailHostName))
+const accountLoginCacheError = computed(() => integerError(accountLoginCache.value.ttlSeconds, 1, maxAccountLoginCacheSeconds))
 const resourceErrors = computed(() => {
   const v = resources.value.values
   if (!v) return ['请选择内存档位']
@@ -154,12 +156,12 @@ const resourceErrors = computed(() => {
   return errors
 })
 const sectionValid = computed<Record<SectionKey, boolean>>(() => ({
-  logs: !integerError(localLogs.value.retentionDays, 1, 3650),
   delivery: Object.values(deliveryErrors.value).every(value => !value),
   smtp: !smtpError.value,
   relay: relayValid.value,
   mailboxes: mailboxes.value.defaultFolders.length >= systemFolders.length,
   certificates: !certificateHostError.value,
+  cache: !accountLoginCacheError.value,
   resources: Boolean(selectedProfile.value) && resourceErrors.value.length === 0,
 }))
 const currentValid = computed(() => sectionValid.value[activeSection.value])
@@ -225,20 +227,6 @@ function resourceState(process: ResourceProcess) {
   return { label: '未收到上报', tone: 'warning' as const }
 }
 
-function serviceStateLabel(state: string | undefined) {
-  if (state === 'listening') return '正在监听'
-  if (state === 'working') return '正在工作'
-  if (state === 'stopped') return '已停止'
-  if (state === 'error') return '发生故障'
-  return '等待首次上报'
-}
-
-function acceptLogs(value: LocalLogSettings) {
-  localLogs.value = globalThis.structuredClone(value)
-  baselines.value.logs = snapshots.value.logs
-  loaded.value.logs = true
-}
-
 function acceptDelivery(value: DeliverySettings) {
   delivery.value = globalThis.structuredClone(value)
   baselines.value.delivery = JSON.stringify(delivery.value)
@@ -268,7 +256,6 @@ async function refreshRelayStatus() {
 
 async function relayAction(action: 'invitation' | 'cancel' | 'unpair') {
   relayBusy.value = true
-  relayActionError.value = ''
   try {
     if (action === 'invitation') {
       relayInvitation.value = await api<RelayInvitation>('/settings/relay/invitation', { method: 'POST' })
@@ -277,25 +264,24 @@ async function relayAction(action: 'invitation' | 'cancel' | 'unpair') {
       else {
         const result = await api<{ settings: RelaySettings; nodeRevoked: boolean }>('/settings/relay/pairing', { method: 'DELETE' })
         acceptRelay(result.settings)
-        if (!result.nodeRevoked) relayActionError.value = '主服务器已解除配对。中继当前不可达，请在中继服务器执行 mailserver relay reset 清除旧绑定。'
+        if (!result.nodeRevoked) showNotification('error', '主服务器已解除配对。中继当前不可达，请在中继服务器执行 mailserver relay reset 清除旧绑定。')
       }
       relayInvitation.value = null
     }
     await refreshRelayStatus()
   } catch (cause) {
-    relayActionError.value = cause instanceof Error ? cause.message : '中继操作失败'
+    showNotification('error', cause instanceof Error ? cause.message : '中继操作失败')
   } finally { relayBusy.value = false }
 }
 
 async function testRelayConnection() {
   relayBusy.value = true
-  relayActionError.value = ''
   try {
     await api('/settings/relay/test', { method: 'POST' })
-    notice.value = '中继身份验证与加密连接成功'
+    showNotification('success', '中继身份验证与加密连接成功')
     await refreshRelayStatus()
   } catch (cause) {
-    relayActionError.value = cause instanceof Error ? cause.message : '连接测试失败'
+    showNotification('error', cause instanceof Error ? cause.message : '连接测试失败')
   } finally { relayBusy.value = false }
 }
 
@@ -328,34 +314,42 @@ async function refreshResourceStatus() {
   statusLoading = true
   try {
     resourceStatus.value = await api<ResourceStatus>('/settings/resources/status')
-    statusError.value = ''
+    statusUnavailable = false
   } catch {
-    statusError.value = '暂时无法获取服务状态，显示的是上次收到的信息。'
+    if (!statusUnavailable) showNotification('warning', '暂时无法获取服务状态，显示的是上次收到的信息。')
+    statusUnavailable = true
   } finally { statusLoading = false }
+}
+
+function acceptAccountLoginCache(value: AccountLoginCacheSettings) {
+  accountLoginCache.value = { ttlSeconds: value.ttlSeconds, supported: value.supported }
+  baselines.value.cache = snapshots.value.cache
+  loaded.value.cache = true
 }
 
 async function loadSection(section: SectionKey) {
   sectionErrors.value[section] = ''
   try {
-    if (section === 'logs') acceptLogs(await api<LocalLogSettings>('/settings/local-logs'))
-    else if (section === 'delivery') acceptDelivery(await api<DeliverySettings>('/settings/delivery'))
+    if (section === 'delivery') acceptDelivery(await api<DeliverySettings>('/settings/delivery'))
     else if (section === 'smtp') acceptSmtp(await api<SmtpSettings>('/settings/smtp'))
     else if (section === 'relay') { acceptRelay(await api<RelaySettings>('/settings/relay')); await refreshRelayStatus() }
     else if (section === 'mailboxes') acceptMailboxes(await api<MailboxSettings>('/settings/mailboxes'))
     else if (section === 'certificates') acceptCertificates(await api<CertificateSettings>('/settings/certificates'))
+    else if (section === 'cache') acceptAccountLoginCache(await api<AccountLoginCacheSettings>(accountLoginCachePath))
     else {
       acceptResources(await api<ResourceSettings>('/settings/resources'))
       await refreshResourceStatus()
     }
   } catch (cause) {
     loaded.value[section] = false
-    sectionErrors.value[section] = cause instanceof Error ? cause.message : `${sections.find(item => item.key === section)?.title}加载失败`
+    const message = cause instanceof Error ? cause.message : `${sections.find(item => item.key === section)?.title}加载失败`
+    sectionErrors.value[section] = message
+    showNotification('error', message)
   }
 }
 
 async function loadAll() {
   loading.value = true
-  notice.value = ''
   try {
     await Promise.all(sections.map(section => loadSection(section.key)))
   } finally {
@@ -376,19 +370,18 @@ async function discardAndReload() {
 function resetCurrent() {
   const baseline = baselines.value[activeSection.value]
   if (!baseline) return
-  if (activeSection.value === 'logs') localLogs.value.retentionDays = (JSON.parse(baseline) as Pick<LocalLogSettings, 'retentionDays'>).retentionDays
-  else if (activeSection.value === 'delivery') delivery.value = JSON.parse(baseline) as DeliverySettings
+  if (activeSection.value === 'delivery') delivery.value = JSON.parse(baseline) as DeliverySettings
   else if (activeSection.value === 'smtp') smtp.value = JSON.parse(baseline) as SmtpSettings
   else if (activeSection.value === 'relay') Object.assign(relay.value, JSON.parse(baseline))
   else if (activeSection.value === 'mailboxes') mailboxes.value = JSON.parse(baseline) as MailboxSettings
   else if (activeSection.value === 'certificates') certificates.value = JSON.parse(baseline) as CertificateSettings
+  else if (activeSection.value === 'cache') accountLoginCache.value = JSON.parse(baseline) as AccountLoginCacheSettings
   else if (activeSection.value === 'resources') {
     const saved = JSON.parse(baseline) as Pick<ResourceSettings, 'profileId' | 'values'>
     resources.value.profileId = saved.profileId
     resources.value.values = saved.values
   }
   folderError.value = ''
-  notice.value = ''
 }
 
 async function saveCurrent() {
@@ -397,11 +390,8 @@ async function saveCurrent() {
   const sectionTitle = sections.find(item => item.key === section)?.title ?? '当前分区'
   savingSection.value = section
   sectionErrors.value[section] = ''
-  notice.value = ''
   try {
-    if (section === 'logs') {
-      acceptLogs(await api<LocalLogSettings>('/settings/local-logs', { method: 'PUT', body: jsonBody({ retentionDays: localLogs.value.retentionDays }) }))
-    } else if (section === 'delivery') {
+    if (section === 'delivery') {
       acceptDelivery(await api<DeliverySettings>('/settings/delivery', { method: 'PUT', body: jsonBody(delivery.value) }))
     } else if (section === 'smtp') {
       acceptSmtp(await api<SmtpSettings>('/settings/smtp', { method: 'PUT', body: jsonBody(smtp.value) }))
@@ -420,15 +410,21 @@ async function saveCurrent() {
         allowSingleCertificateFallback: certificates.value.allowSingleCertificateFallback,
       }
       acceptCertificates(await api<CertificateSettings>('/settings/certificates', { method: 'PUT', body: jsonBody(payload) }))
+    } else if (section === 'cache') {
+      acceptAccountLoginCache(await api<AccountLoginCacheSettings>(accountLoginCachePath, { method: 'PUT', body: jsonBody({
+        ttlSeconds: Number(accountLoginCache.value.ttlSeconds),
+      }) }))
     } else if (section === 'resources') {
       acceptResources(await api<ResourceSettings>('/settings/resources', { method: 'PUT', body: jsonBody({ profileId: resources.value.profileId, values: resources.value.values }) }))
       await refreshResourceStatus()
     } else {
       return
     }
-    notice.value = `${sectionTitle}已保存`
+    showNotification('success', `${sectionTitle}已保存`)
   } catch (cause) {
-    sectionErrors.value[section] = cause instanceof ApiError || cause instanceof Error ? cause.message : `${sectionTitle}保存失败`
+    const message = cause instanceof ApiError || cause instanceof Error ? cause.message : `${sectionTitle}保存失败`
+    sectionErrors.value[section] = message
+    showNotification('error', message)
   } finally {
     savingSection.value = null
   }
@@ -457,7 +453,6 @@ function removeFolder(folder: string) {
 function switchSection(section: SectionKey) {
   if (savingSection.value) return
   activeSection.value = section
-  notice.value = ''
   folderError.value = ''
 }
 
@@ -476,7 +471,7 @@ function finishLeaveConfirmation(allow: boolean) {
 
 onBeforeRouteLeave(() => {
   if (savingSection.value) {
-    navigationWarning.value = `${sections.find(item => item.key === savingSection.value)?.title ?? '当前分区'}正在保存，请等待保存完成后再离开。`
+    showNotification('warning', `${sections.find(item => item.key === savingSection.value)?.title ?? '当前分区'}正在保存，请等待保存完成后再离开。`)
     return false
   }
   if (!dirtyCount.value) return true
@@ -501,19 +496,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="breadcrumb">
-    <router-link to="/system">系统</router-link>
-    <v-icon size="16">mdi-chevron-right</v-icon>
-    <span>全局设置</span>
-  </div>
-
-  <PageHeader title="全局设置" description="管理直接影响投递、SMTP、邮箱初始化与证书选择的运行参数">
+  <PageHeader title="全局设置">
     <v-chip v-if="dirtyCount" color="warning" variant="tonal" size="small">{{ dirtyCount }} 个分区未保存</v-chip>
     <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" :disabled="Boolean(savingSection)" @click="requestReload">重新加载</v-btn>
   </PageHeader>
 
-  <v-alert v-if="notice" type="success" variant="tonal" closable class="mb-4" @click:close="notice = ''">{{ notice }}</v-alert>
-  <v-alert v-if="navigationWarning" type="warning" variant="tonal" closable class="mb-4" @click:close="navigationWarning = ''">{{ navigationWarning }}</v-alert>
 
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="全局设置分区">
@@ -524,7 +511,7 @@ onBeforeUnmount(() => {
         <i v-else-if="dirtySections.includes(section.key)" class="status-dot is-dirty" :title="`${section.title}有未保存修改`" />
         <v-icon v-else size="16" color="success">mdi-check-circle-outline</v-icon>
       </button>
-      <div class="nav-note"><v-icon size="17">mdi-information-outline</v-icon><span>保存仅作用于当前分区，不会重启 SMTP、IMAP 或 Worker 进程。</span></div>
+
     </nav>
 
     <v-card flat class="panel settings-panel">
@@ -537,7 +524,6 @@ onBeforeUnmount(() => {
 
       <v-progress-linear v-if="loading && !currentLoaded" indeterminate color="primary" />
       <div v-if="currentError" class="section-error">
-        <v-alert type="error" variant="tonal">{{ currentError }}</v-alert>
         <v-btn class="mt-4" variant="outlined" prepend-icon="mdi-refresh" @click="loadSection(activeSection)">重试当前分区</v-btn>
       </div>
 
@@ -578,8 +564,7 @@ onBeforeUnmount(() => {
             <v-text-field v-model.number="relay.idleTimeoutSeconds" label="无数据活动超时" type="number" min="1" max="3600" suffix="秒" :disabled="!can('settings.manage')" />
           </div>
           <p>收信容量由主服务器下发；中继连接后自动应用，修改后约 3 秒内更新。降低上限不会中断已有会话，直到连接数降至新上限前不再接收新连接。</p>
-          <v-alert v-if="relayActionError" type="error" variant="tonal">{{ relayActionError }}</v-alert>
-          <p>状态：{{ relay.paired ? '已配对' : relay.pairingPending ? '等待配对' : '未配对' }} · {{ relayStatus?.connected ? '隧道已连接' : '隧道未连接' }} · 活动连接 {{ relayStatus?.activeStreams ?? 0 }}</p>
+          <p>状态：{{ relay.paired ? '已配对' : relay.pairingPending ? '等待配对' : '未配对' }}，{{ relayStatus?.connected ? '隧道已连接' : '隧道未连接' }}，活动连接 {{ relayStatus?.activeStreams ?? 0 }}</p>
           <p v-if="relay.receiveEnabled">容量下发：{{ relayStatus?.appliedInboundLimits
             && relayStatus.appliedInboundLimits.maxInboundConnections === relay.maxInboundConnections
             && relayStatus.appliedInboundLimits.maxConnectionsPerIp === relay.maxConnectionsPerIp
@@ -610,7 +595,7 @@ onBeforeUnmount(() => {
           <div class="folder-list">
             <div v-for="folder in mailboxes.defaultFolders" :key="folder.toLowerCase()" class="folder-row">
               <v-icon :color="isSystemFolder(folder) ? 'primary' : undefined">{{ isSystemFolder(folder) ? 'mdi-folder-lock-outline' : 'mdi-folder-outline' }}</v-icon>
-              <div><b>{{ folder }}</b><span>{{ isSystemFolder(folder) ? '系统文件夹 · 必须保留' : '自定义默认文件夹' }}</span></div>
+              <div><b>{{ folder }}</b><span>{{ isSystemFolder(folder) ? '系统文件夹，必须保留' : '自定义默认文件夹' }}</span></div>
               <v-chip v-if="isSystemFolder(folder)" size="x-small" variant="tonal">系统</v-chip>
               <v-btn v-else icon="mdi-delete-outline" variant="text" color="error" :aria-label="`移除默认文件夹 ${folder}`" @click="removeFolder(folder)" />
             </div>
@@ -676,31 +661,34 @@ onBeforeUnmount(() => {
           </div>
           <p class="resource-help">档位不是整机内存上限或吞吐承诺。配置文件中更低的连接限制仍然有效；512 MB 档优先用于 SQLite 单进程部署。标准拆分部署按角色分配上面的预算，多副本分别计算。</p>
           <div class="resource-status-heading"><h3>服务应用情况</h3><span>在线实例缓存估算 {{ formatBytes(onlineCacheBytes) }} / {{ formatBytes(resourceStatus.totalCacheBudgetBytes) }}</span></div>
-          <v-alert v-if="statusError" type="warning" variant="tonal" density="compact">{{ statusError }}</v-alert>
           <div class="cache-processes">
             <details v-for="process in resourceStatus.processes" :key="process.processId" class="resource-process-detail">
-              <summary><b>{{ process.instanceName }}</b><span>{{ process.roles.join(' · ') }}</span><StatusPill :label="resourceState(process).label" :tone="resourceState(process).tone" /></summary>
+              <summary><b>{{ process.instanceName }}</b><span>{{ process.roles.join('、') }}</span><StatusPill :label="resourceState(process).label" :tone="resourceState(process).tone" /></summary>
               <dl v-if="process.usage">
                 <div><dt>配置缓存估算用量</dt><dd>{{ formatBytes(process.estimatedCacheBytes) }} / {{ formatBytes(process.usage.cacheBudgetBytes) }}</dd></div>
                 <div v-if="process.roles.includes('worker')"><dt>正在投递 / 并发上限</dt><dd>{{ process.usage.activeDeliveries }} / {{ process.usage.deliveryLimit }}</dd></div>
                 <div v-if="process.roles.includes('smtp')"><dt>SMTP 连接 / 上限</dt><dd>{{ process.usage.activeSmtp }} / {{ process.usage.smtpLimit }}</dd></div>
-                <div v-if="process.roles.includes('smtp') && process.usage.smtpMessageLimit"><dt>活跃邮件处理 / 上限</dt><dd>{{ process.usage.activeSmtpMessages }} / {{ process.usage.smtpMessageLimit }}</dd></div>
                 <div v-if="process.roles.includes('imap')"><dt>IMAP 连接 / 上限</dt><dd>{{ process.usage.activeImap }} / {{ process.usage.imapLimit }}</dd></div>
-                <div v-for="role in process.roles" :key="role"><dt>{{ role.toUpperCase() }} 服务状态</dt><dd>{{ serviceStateLabel(process.usage.serviceStates?.[role]) }}</dd></div>
                 <div><dt>最后上报</dt><dd>{{ new Date(process.lastSeenAt).toLocaleString() }}</dd></div>
               </dl>
               <v-alert v-if="process.message" type="warning" variant="tonal" density="compact">{{ process.message }}</v-alert>
             </details>
-            <v-alert v-if="!resourceStatus.processes.some(process => process.roles.some(role => role === 'smtp' || role === 'imap' || role === 'worker'))" type="info" variant="tonal">尚未收到邮件服务上报。SMTP、IMAP 或 Worker 启动后会在这里显示；管理 API 不使用配置缓存。</v-alert>
+            <v-alert v-if="!resourceStatus.processes.length" type="info" variant="tonal">未收到邮件服务上报。SMTP、IMAP 或 Worker 启动后会在这里显示；管理 API 不使用配置缓存。</v-alert>
           </div>
         </template>
-        <template v-if="activeSection === 'logs'">
-          <div class="field-grid single-column">
-            <v-text-field v-model.number="localLogs.retentionDays" label="日志保留天数" type="number" min="1" max="3650" :disabled="!can('settings.manage')" :error-messages="integerError(localLogs.retentionDays, 1, 3650)" />
-            <p class="field-help">自动清理超过保留期限的审计日志、性能记录、任务执行历史和投递尝试。每 5 分钟检查一次。</p>
-            <p class="field-help">当前机器：{{ localLogs.machine }}。日志保存在本机，管理页面仅显示当前机器的记录。</p>
-            <p class="field-help log-path">日志库：{{ localLogs.path }}</p>
-            <v-alert v-if="localLogs.failedWrites" type="warning" variant="tonal">本进程发生 {{ localLogs.failedWrites }} 次日志写入失败（{{ localLogs.lastError }}）。已提交的邮件业务不受影响。</v-alert>
+        <template v-else-if="activeSection === 'cache'">
+          <SessionMonitor :manage="can('settings.manage')" />
+          <v-alert v-if="!accountLoginCache.supported" type="info" variant="tonal" density="compact" class="mb-4">
+            用户登录缓存适用于单机 run all 模式。
+          </v-alert>
+          <div class="cache-setting-row">
+            <div>
+              <label for="account-login-cache-ttl">用户登录</label>
+              <p class="field-help">最大值：{{ maxAccountLoginCacheSeconds }}秒</p>
+            </div>
+            <v-text-field id="account-login-cache-ttl" v-model.number="accountLoginCache.ttlSeconds" type="number"
+              min="1" :max="maxAccountLoginCacheSeconds" step="1" suffix="秒" hide-details="auto"
+              :error-messages="accountLoginCacheError" :disabled="!can('settings.manage')" />
           </div>
         </template>
       </div>
@@ -741,7 +729,7 @@ onBeforeUnmount(() => {
 .profile-grid b { font-size: 14px; }
 .profile-grid span, .profile-grid small, .resource-help { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
 .resource-custom-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 0 14px; }
-.resource-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; }
+.resource-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 14px; }
 .resource-advanced { margin: 4px 0 16px; }
 .resource-advanced summary, .resource-process-detail summary { cursor: pointer; }
 .resource-advanced > .resource-field-grid { padding-top: 16px; }
@@ -750,7 +738,6 @@ onBeforeUnmount(() => {
 .resource-status-heading span { font-size: 12px; color: var(--text-muted); }
 @media (max-width: 700px) { .profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
-.log-path { overflow-wrap: anywhere; }
 .settings-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); align-items: start; gap: 16px; }
 .settings-nav { position: sticky; top: 76px; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
 .settings-nav button { display: grid; grid-template-columns: 25px minmax(0, 1fr) 18px; align-items: center; gap: 10px; width: 100%; padding: 14px 15px; border: 0; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: transparent; text-align: left; cursor: pointer; }
@@ -763,7 +750,6 @@ onBeforeUnmount(() => {
 .status-dot { width: 8px; height: 8px; border-radius: 50%; }
 .status-dot.is-dirty { background: #e9a23b; box-shadow: 0 0 0 4px #fff4de; }
 .status-dot.is-error { background: #d94a5c; box-shadow: 0 0 0 4px #ffedf0; }
-.nav-note { display: flex; align-items: flex-start; gap: 8px; padding: 14px; color: var(--text-muted); background: #f8fafc; font-size: 11px; line-height: 1.55; }
 .settings-panel { overflow: hidden; }
 .section-header { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 20px 22px; border-bottom: 1px solid var(--border); }
 .section-header > div { min-width: 0; }
@@ -774,6 +760,9 @@ onBeforeUnmount(() => {
 .field-grid { display: grid; gap: 20px 28px; max-width: 900px; }
 .field-grid.two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .field-grid.single-column { grid-template-columns: minmax(280px, 520px); }
+.cache-setting-row { display: grid; grid-template-columns: minmax(0, 1fr) min(46%, 240px); align-items: start; gap: 16px; }
+.cache-setting-row label { font-weight: 500; }
+.cache-setting-row .field-help { margin: 4px 0 0; }
 .field-block p, .field-help { margin: 7px 4px 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 .folder-add { display: grid; grid-template-columns: minmax(280px, 560px) auto; align-items: start; gap: 10px; max-width: 760px; margin-bottom: 18px; }
 .folder-add .v-btn { margin-top: 2px; }
@@ -813,11 +802,10 @@ onBeforeUnmount(() => {
   .settings-layout { grid-template-columns: 1fr; }
   .settings-nav { position: static; display: grid; grid-template-columns: repeat(2, 1fr); }
   .settings-nav button { border-right: 1px solid var(--border); }
-  .nav-note { grid-column: 1 / -1; }
   .certificate-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 700px) {
-  .settings-nav, .field-grid.two-columns, .field-grid.single-column { grid-template-columns: minmax(0, 1fr); }
+  .settings-nav, .field-grid.two-columns { grid-template-columns: 1fr; }
   .folder-add { grid-template-columns: 1fr; }
   .section-actions { align-items: stretch; flex-direction: column; gap: 8px; }
   .cache-summary, .cache-processes dl, .resource-field-grid { grid-template-columns: 1fr; }

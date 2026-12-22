@@ -22,6 +22,7 @@ public sealed class DeliveryWorker(
 {
     private readonly string _owner = $"{Environment.MachineName}:{Environment.ProcessId}:{System.Guid.NewGuid()}";
     private readonly AdjustableConcurrencyLimit _deliveryLimit = resources?.Delivery ?? new(8);
+    private readonly DeliveryReceiptStore? _receipts = contentStore is FileMessageContentStore files ? new(files) : null;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -97,7 +98,7 @@ public sealed class DeliveryWorker(
                     {
                         var members = group.ToArray();
                         if (members.Length < 2) continue;
-                        var batch = new DeliveryBatch(members.Length, batchTransport, contentStore);
+                        var batch = new DeliveryBatch(members.Length, batchTransport, contentStore, stoppingToken);
                         foreach (var member in members) batches[member.Id] = batch;
                     }
                 }
@@ -129,7 +130,7 @@ public sealed class DeliveryWorker(
         }
     }
 
-    private async ValueTask ProcessAsync(
+    internal async ValueTask ProcessAsync(
         DeliveryLease lease,
         DeliveryOptions options,
         CancellationToken cancellationToken,
@@ -137,6 +138,14 @@ public sealed class DeliveryWorker(
     {
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var job = lease.Job;
+        var recovered = _receipts is not null && lease.Attempt > 1
+            ? await _receipts.ReadAsync(job, cancellationToken) : null;
+        if (recovered is null && options.RetryLifetimeHours > 0 &&
+            DateTimeOffset.UtcNow >= job.CreatedAt.AddHours(Math.Min(options.RetryLifetimeHours, 8760)))
+        {
+            await queue.CompleteAsync(lease, DeliveryResult.Temporary("451 4.4.7 Delivery retry lifetime expired."), cancellationToken);
+            return;
+        }
         using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var leaseLost = 0;
         var renewal = RenewLeaseAsync(
@@ -149,35 +158,54 @@ public sealed class DeliveryWorker(
             DeliveryResult result;
             try
             {
-                logger.LogInformation(
-                    "Direct MX delivery job {JobId} started: sender={Sender}, recipient={Recipient}, attempt={Attempt}.",
-                    job.Id,
-                    job.Sender,
-                    job.Recipient,
-                    job.Attempts);
-                var decision = await pipeline.OnDeliveryAsync(
-                    new DeliveryContext(job.Id, job.Sender, job.Recipient, job.Attempts),
-                    attemptCancellation.Token);
-                if (decision.Kind != PluginDecisionKind.Continue)
+                if (recovered is not null)
                 {
-                    // 投递插件在真正连接远端前运行，可用于合规拦截、维护窗口暂停或自定义路由禁用。
-                    logger.LogInformation(
-                        "Delivery job {JobId} was handled by plugin policy: decision={Decision}, message={Message}.",
-                        job.Id,
-                        decision.Kind,
-                        decision.Message ?? string.Empty);
-                    result = decision.Kind == PluginDecisionKind.Defer
-                        ? DeliveryResult.Temporary(decision.Message ?? "Deferred by delivery policy.")
-                        : DeliveryResult.Permanent(decision.Message ?? "Rejected by delivery policy.");
+                    batch?.Skip(job.Id);
+                    logger.LogWarning("Recovering SMTP acceptance for job {JobId} without resending, attempt={Attempt}.", job.Id, lease.Attempt);
+                    result = recovered;
                 }
                 else
                 {
-                    // 传输实现只负责一次投递尝试；成功/失败、退避和退信由队列和 Worker 统一处理。
-                    if (batch is not null) result = await batch.DeliverAsync(job, attemptCancellation.Token);
+                    logger.LogInformation(
+                        "Direct MX delivery job {JobId} started: sender={Sender}, recipient={Recipient}, attempt={Attempt}.",
+                        job.Id,
+                        job.Sender,
+                        job.Recipient,
+                        job.Attempts);
+                    var decision = await pipeline.OnDeliveryAsync(
+                        new DeliveryContext(job.Id, job.Sender, job.Recipient, job.Attempts),
+                        attemptCancellation.Token);
+                    if (decision.Kind != PluginDecisionKind.Continue)
+                    {
+                        batch?.Skip(job.Id);
+                        // 投递插件在真正连接远端前运行，可用于合规拦截、维护窗口暂停或自定义路由禁用。
+                        logger.LogInformation(
+                            "Delivery job {JobId} was handled by plugin policy: decision={Decision}, message={Message}.",
+                            job.Id,
+                            decision.Kind,
+                            decision.Message ?? string.Empty);
+                        result = decision.Kind == PluginDecisionKind.Defer
+                            ? DeliveryResult.Temporary(decision.Message ?? "Deferred by delivery policy.")
+                            : DeliveryResult.Permanent(decision.Message ?? "Rejected by delivery policy.");
+                    }
                     else
                     {
-                        await using var content = await contentStore.OpenReadAsync(job.Message.ContentKey, attemptCancellation.Token);
-                        result = await transport.DeliverAsync(job, content, attemptCancellation.Token);
+                        // 传输实现只负责一次投递尝试；成功/失败、退避和退信由队列和 Worker 统一处理。
+                        if (batch is not null) result = await batch.DeliverAsync(job, attemptCancellation.Token);
+                        else
+                        {
+                            var content = await contentStore.OpenReadAsync(job.Message.ContentKey, attemptCancellation.Token);
+                            try
+                            {
+                                attemptCancellation.Token.ThrowIfCancellationRequested();
+                                result = await transport.DeliverAsync(job, content, attemptCancellation.Token);
+                            }
+                            finally
+                            {
+                                try { await content.DisposeAsync(); }
+                                catch (Exception error) { logger.LogWarning(error, "Closing delivery content failed for job {JobId}.", job.Id); }
+                            }
+                        }
                     }
                 }
             }
@@ -196,10 +224,17 @@ public sealed class DeliveryWorker(
 
             DeliveryCompletion completion;
             if (!result.Succeeded) PerformanceTelemetry.Status("error");
-            if (Volatile.Read(ref leaseLost) == 1) return;
+            if (Volatile.Read(ref leaseLost) == 1 && !result.Succeeded) return;
             try
             {
-                completion = await queue.CompleteAsync(lease, result, attemptCancellation.Token);
+                if (result.Succeeded)
+                    completion = await CommitAcceptedAsync(lease, result, recovered is not null, () => Volatile.Read(ref leaseLost) == 1);
+                else if (result.Diagnostic?.FailureCategory == "smtp-ambiguous")
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    completion = await queue.CompleteAsync(lease, result, timeout.Token);
+                }
+                else completion = await queue.CompleteAsync(lease, result, attemptCancellation.Token);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -256,6 +291,59 @@ public sealed class DeliveryWorker(
         }
     }
 
+    private async Task<DeliveryCompletion> CommitAcceptedAsync(DeliveryLease lease, DeliveryResult result, bool recovered, Func<bool> leaseLost)
+    {
+        // A shutdown or renewal failure after the final SMTP reply must not discard acceptance.
+        // CompleteAsync still fences each write by owner, attempt and expiry.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var saved = recovered;
+        for (var retry = 0; ; retry++)
+        {
+            if (!saved && _receipts is not null)
+            {
+                try
+                {
+                    using var write = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await _receipts.SaveAsync(lease.Job, result, write.Token);
+                    saved = true;
+                }
+                catch (Exception error)
+                {
+                    logger.LogError(error, "Could not persist SMTP acceptance receipt for job {JobId}.", lease.Id);
+                }
+            }
+            DeliveryCompletion completion;
+            if (leaseLost())
+            {
+                logger.LogWarning("SMTP accepted job {JobId} after lease loss. Receipt saved={Saved}.", lease.Id, saved);
+                return new DeliveryCompletion(false, null, false);
+            }
+            try
+            {
+                completion = await queue.CompleteAsync(lease, result, timeout.Token);
+            }
+            catch (Exception error)
+            {
+                if (retry >= 3 || timeout.IsCancellationRequested)
+                {
+                    logger.LogCritical(error, "SMTP accepted job {JobId} but completion failed. Receipt saved={Saved}.", lease.Id, saved);
+                    throw;
+                }
+                logger.LogWarning(error, "SMTP accepted job {JobId}. Retrying database completion only, retry={Retry}.", lease.Id, retry + 1);
+                await Task.Delay(TimeSpan.FromMilliseconds(100 << retry), timeout.Token);
+                continue;
+            }
+            if (!completion.Applied)
+                logger.LogWarning("SMTP accepted job {JobId} but lease no longer applies. Receipt saved={Saved}.", lease.Id, saved);
+            else if (saved)
+            {
+                try { _receipts!.Remove(lease.Job); }
+                catch (Exception error) { logger.LogWarning(error, "Failed to remove committed receipt for job {JobId}.", lease.Id); }
+            }
+            return completion;
+        }
+    }
+
     private static string RecipientDomain(string recipient)
     {
         var at = recipient.LastIndexOf('@');
@@ -264,7 +352,7 @@ public sealed class DeliveryWorker(
 
     // Each member keeps its own plugin decision, lease renewal, completion and bounce.
     // Only members which pass policy join the shared SMTP transaction.
-    private sealed class DeliveryBatch(int count, IBatchOutboundTransport transport, IMessageContentStore store)
+    internal sealed class DeliveryBatch(int count, IBatchOutboundTransport transport, IMessageContentStore store, CancellationToken stoppingToken)
     {
         private readonly object _gate = new();
         private readonly HashSet<long> _arrived = [];
@@ -274,8 +362,11 @@ public sealed class DeliveryWorker(
         public async Task<DeliveryResult> DeliverAsync(DeliveryJob job, CancellationToken token)
         {
             Arrive(job.Id, job, token);
-            var results = await _completed.Task.WaitAsync(token);
-            return results[job.Id];
+            // After SMTP starts even a lost member may have a confirmed acceptance to journal.
+            var results = await _completed.Task;
+            if (results.TryGetValue(job.Id, out var result)) return result;
+            token.ThrowIfCancellationRequested();
+            return DeliveryResult.Temporary("SMTP result missing.", diagnostic: new DeliveryDiagnostic("SMTP", FailureCategory: "smtp-ambiguous"));
         }
         private void Arrive(long id, DeliveryJob? job, CancellationToken token)
         {
@@ -290,14 +381,19 @@ public sealed class DeliveryWorker(
         }
         private async Task SendAsync()
         {
-            if (_ready.Count == 0) { _completed.TrySetResult(new Dictionary<long, DeliveryResult>()); return; }
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_ready.Select(x => x.Token).ToArray());
+            if (_ready.All(x => x.Token.IsCancellationRequested)) { _completed.TrySetResult(new Dictionary<long, DeliveryResult>()); return; }
             try
             {
-                await using var content = await store.OpenReadAsync(_ready[0].Job.Message.ContentKey, lifetime.Token);
-                _completed.TrySetResult(await transport.DeliverBatchAsync(_ready.Select(x => x.Job).ToArray(), content, lifetime.Token));
+                await using var content = await store.OpenReadAsync(_ready[0].Job.Message.ContentKey, stoppingToken);
+                stoppingToken.ThrowIfCancellationRequested();
+                var jobs = _ready.Where(x => !x.Token.IsCancellationRequested).Select(x => x.Job).ToArray();
+                var tokens = _ready.ToDictionary(x => x.Job.Id, x => x.Token);
+                _completed.TrySetResult(jobs.Length == 0 ? new Dictionary<long, DeliveryResult>() :
+                    transport is ILeaseAwareBatchTransport aware
+                        ? await aware.DeliverBatchAsync(jobs, content, id => !tokens[id].IsCancellationRequested, stoppingToken)
+                        : await transport.DeliverBatchAsync(jobs, content, stoppingToken));
             }
-            catch (OperationCanceledException) { _completed.TrySetCanceled(lifetime.Token); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { _completed.TrySetCanceled(stoppingToken); }
             catch (Exception error)
             {
                 _completed.TrySetResult(_ready.ToDictionary(x => x.Job.Id, _ => DeliveryResult.Temporary(error.Message)));
@@ -311,7 +407,7 @@ public sealed class DeliveryWorker(
         CancellationTokenSource attemptCancellation,
         Action markLost)
     {
-        var interval = TimeSpan.FromSeconds(Math.Max(5, duration.TotalSeconds / 3));
+        var interval = TimeSpan.FromSeconds(Math.Max(0.1, duration.TotalSeconds / 3));
         try
         {
             while (!attemptCancellation.IsCancellationRequested)

@@ -10,13 +10,13 @@ internal sealed class WebmailCredentials(IDataProtectionProvider dataProtection,
     private readonly ITimeLimitedDataProtector _credentials = dataProtection
         .CreateProtector("MailServer.Webmail.v1.Credential").ToTimeLimitedDataProtector();
 
-    public (string Token, DateTimeOffset ExpiresAt) Issue(long accountId)
+    public (string Token, DateTimeOffset ExpiresAt) Issue(string sessionKey)
     {
         var expires = DateTimeOffset.UtcNow.AddMinutes(options.CredentialMinutes);
-        return (_credentials.Protect(accountId.ToString(CultureInfo.InvariantCulture), expires), expires);
+        return (_credentials.Protect(sessionKey, expires), expires);
     }
 
-    public (long AccountId, DateTimeOffset ExpiresAt) Validate(Metadata headers)
+    public (string Key, DateTimeOffset ExpiresAt) Validate(Metadata headers)
     {
         var authorization = headers.GetAll("authorization").ToArray();
         if (authorization.Length != 1 ||
@@ -26,8 +26,7 @@ internal sealed class WebmailCredentials(IDataProtectionProvider dataProtection,
         try
         {
             var value = _credentials.Unprotect(authorization[0].Value[7..], out var expires);
-            if (long.TryParse(value, CultureInfo.InvariantCulture, out var accountId) && accountId > 0)
-                return (accountId, expires);
+            if (value.Length == 64 && value.All(Uri.IsHexDigit)) return (value, expires);
         }
         catch (Exception error) when (error is CryptographicException or FormatException)
         {

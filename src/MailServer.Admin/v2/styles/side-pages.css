@@ -1,0 +1,131 @@
+/* V2 keeps the Vuetify focus trap, overlay stack, scroll lock and scrim. */
+body .side-page.v-dialog > .v-overlay__content {
+  inset: 0 0 0 auto;
+  margin: 0;
+  height: 100%;
+  max-height: 100%;
+  max-width: 100%;
+  background: white;
+  border-radius: 0;
+  box-shadow: -6px 0 24px #12284d24, -1px 0 4px #12284d12;
+}
+.side-page > .v-overlay__scrim { background: #13253f; }
+.side-page .page-slide-enter-active { transition: transform 260ms cubic-bezier(.2,.74,.17,1); }
+.side-page .page-slide-leave-active { transition: transform 215ms cubic-bezier(.42,0,.84,.54); pointer-events: none; }
+.side-page .page-slide-enter-from, .side-page .page-slide-leave-to { transform: translate3d(100%, 0, 0); }
+
+/* Feedback stays non-modal, including while an editor is open. */
+body .notification-stack { overflow-x: hidden; }
+.notice-slide-enter-active, .notice-slide-move { transition: transform .2s ease-out; }
+.notice-slide-leave-active { transition: transform .17s ease-in; pointer-events: none; }
+.notice-slide-enter-from, .notice-slide-leave-to { transform: translateX(calc(100% + 16px)); }
+
+.side-page__body {
+  --page-pad: 21px;
+  --art-width: min(28%, 175px);
+  --tools-end: var(--page-pad);
+  position: relative;
+  display: flex;
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+  padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+}
+body .side-page .side-page__body > .v-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  border-radius: 0 !important;
+  box-shadow: none;
+  overscroll-behavior: contain;
+}
+.side-page__body > .v-card > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+body .side-page__body > .v-card > :is(.v-card-title, .v-card-item) {
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-height: 65px;
+  gap: 9px;
+  padding: 14px var(--page-pad);
+  border-bottom: 1px solid var(--border);
+}
+body .side-page__body > .v-card > .v-card-item .v-card-title { padding: 0; }
+.side-page__body.dismissible { --tools-end: 57px; }
+body .side-page__body.standard > .v-card > :is(.v-card-item,.v-card-title) {
+  padding-right: calc(var(--art-width) + var(--tools-end) + 10px);
+}
+.side-page__art {
+  position: absolute;
+  width: var(--art-width);
+  height: 46px;
+  top: calc(9px + env(safe-area-inset-top));
+  right: var(--tools-end);
+  pointer-events: none;
+}
+.side-page__body > .side-page__close {
+  position: absolute;
+  right: 14px;
+  top: calc(15px + env(safe-area-inset-top));
+}
+body .side-page__body > .v-card > .v-card-text,
+body .side-page__body > .v-card > form > .v-card-text {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 18px var(--page-pad);
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+body .side-page__body .v-card .v-card-actions { padding-inline: var(--page-pad); flex-shrink: 0; }
+.side-page__body .delivery-detail-dialog > .v-window { overflow-y: auto; min-height: 0; }
+.side-page__body .delivery-detail-dialog > :is(.delivery-detail-head,.v-tabs) { flex-shrink: 0; }
+
+/* The grant matrix is often several screens long in a narrow editor. */
+.side-page .permission-editor { gap: 12px; }
+.side-page .grant-filter {
+  display: flex; align-items: center; gap: 10px;
+  background: white; padding-block: 10px; margin-block: -10px;
+  position: sticky; top: -18px; z-index: 2;
+}
+.side-page .grant-filter .v-input { flex: 1; }
+.side-page .permission-group .permission-list article { padding: 5px 12px; align-items: center; row-gap: 0; }
+.side-page .permission-group .permission-description { padding-top: 0; line-height: 1.3; }
+.side-page .permission-group > header { padding: 9px 14px; }
+.side-page .permission-group > header > div { display: flex; align-items: baseline; gap: 9px; }
+.side-page .permission-list article.is-selected { background: #f3f7ff; }
+.side-page .permission-list .permission-scope { margin-block: 6px; }
+.side-page .v-card-text > .v-switch:has(+ .section-label) .v-input__details { display: none; }
+.side-page .v-card-text > .v-switch:has(+ .section-label) { margin-block: 8px; }
+.side-page .v-card-actions .v-btn:not(.v-btn--disabled):not(:only-child):last-child:is(.text-primary,.text-error,.text-warning) {
+  background: rgb(var(--v-theme-primary));
+}
+.side-page .v-card-actions .v-btn.text-error:not(.v-btn--disabled):not(:only-child):last-child {
+  background: rgb(var(--v-theme-error));
+}
+.side-page .v-card-actions .v-btn.text-warning:not(.v-btn--disabled):not(:only-child):last-child {
+  background: rgb(var(--v-theme-warning));
+}
+.side-page .v-card-actions .v-btn:not(.v-btn--disabled):not(:only-child):last-child:is(.text-primary,.text-error,.text-warning) :is(.v-btn__content,.v-btn__prepend,.v-btn__append,.v-btn__loader) {
+  color: white;
+}
+@media (max-width: 720px) {
+  .side-page .permission-group .permission-description { padding: 0 0 4px 36px; }
+}
+@media (max-width: 600px) {
+  .side-page__body { --page-pad: 15px; --art-width: 23%; }
+  .side-page__body.dismissible { --tools-end: 48px; }
+  body .side-page__body > .v-card .v-card-title { font-size: 16px; text-wrap: balance; }
+  body .side-page__body > .v-card > :is(.v-card-title, .v-card-item) { min-height: 57px; padding-block: 12px; }
+  .side-page__art { top: calc(5px + env(safe-area-inset-top)); }
+  .side-page__body > .side-page__close { right: 9px; top: calc(11px + env(safe-area-inset-top)); }
+}

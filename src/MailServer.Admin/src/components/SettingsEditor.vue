@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useConfirmation } from '../lib/useConfirmation'
 import { showNotification, useNotificationMessage } from '../lib/notifications'
 import { computed, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
@@ -6,6 +7,7 @@ import { api, jsonBody } from '../lib/api'
 import { usePermission } from '../composables/usePermission'
 
 export interface SettingField { key: string; label: string; type?: 'number' | 'multiline' | 'list' | 'boolean'; min?: number; max?: number }
+const confirmAction = useConfirmation()
 const props = defineProps<{ endpoint: string; title: string; fields: SettingField[] }>()
 const { can } = usePermission()
 const values = ref<Record<string, string | number | boolean>>({})
@@ -44,7 +46,7 @@ async function save() {
   catch (e) { error.value = e instanceof Error ? e.message : '保存失败' }
   finally { busy.value = false }
 }
-onBeforeRouteLeave(() => !dirty.value || globalThis.confirm('存在未保存的设置，确定离开？'))
+onBeforeRouteLeave(() => !dirty.value || confirmAction('存在未保存的设置，确定离开？'))
 onMounted(load)
 </script>
 <template>

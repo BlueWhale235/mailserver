@@ -12,7 +12,10 @@ public sealed class MessageFetchMetadataCache : IDisposable
     private readonly Dictionary<(long, string), LinkedListNode<Entry>> _entries = new();
     private readonly LinkedList<Entry> _lru = new();
     private long _limit = 16 * 1024 * 1024;
-    private long _bytes;
+    private long _bytes, _hits, _misses;
+    public long Hits => Interlocked.Read(ref _hits);
+    public long Misses => Interlocked.Read(ref _misses);
+    public long Count { get { lock (_gate) return _entries.Count; } }
     private bool _disposed;
     private readonly AsyncKeyedLock<long> _loads = new();
     public long EstimatedBytes { get { lock (_gate) return _bytes; } }
@@ -73,7 +76,8 @@ public sealed class MessageFetchMetadataCache : IDisposable
         Func<CancellationToken, Task<MessageFetchMetadata>> build, CancellationToken token)
     {
         var key = (messageId, contentKey);
-        if (Find(key) is { } hit) return hit;
+        if (Find(key) is { } hit) { Interlocked.Increment(ref _hits); return hit; }
+        Interlocked.Increment(ref _misses);
         using var lease = await _loads.AcquireAsync(messageId, token);
         if (Find(key) is { } cached) return cached;
         await using var db = await _factory.CreateDbContextAsync(token);

@@ -11,11 +11,15 @@ internal static class MailServiceRegistration
     public static void AddMailMessageServices(this IServiceCollection services)
     {
         services.AddMessageStorage();
+        services.AddSingleton<MailDiskCache>();
         services.AddSingleton<IClock, SystemClock>();
         services.AddSingleton<IMimeInspectionService, MimeInspectionService>();
         services.AddSingleton<ICredentialService, CredentialService>();
         services.AddSingleton<IAccountAuthenticator, AccountAuthenticator>();
         services.AddSingleton<ISmtpSenderAuthorizer, SmtpSenderAuthorizer>();
+        services.AddSingleton<InboundAuthentication>();
+        services.AddSingleton<MessageActions>();
+        services.AddSingleton<MeetingService>();
         services.AddSingleton<IInboundMessageService, InboundMessageService>();
         services.AddSingleton<IDeliveryQueue, DeliveryQueue>();
         services.AddSingleton<IOutboundTransport, DirectMxTransport>();

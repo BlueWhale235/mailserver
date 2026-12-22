@@ -2,7 +2,7 @@
 import { ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LoginIllustration from '../components/LoginIllustration.vue'
-import { isPreviewMode } from '../lib/mockApi'
+import { isPreviewMode } from '../lib/previewMode'
 import { showNotification } from '../lib/notifications'
 import { firstAccessiblePath } from '../lib/pageAccess'
 import { useAuthStore } from '../stores/auth'

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, inject, ref } from 'vue'
 import PermissionDomainPicker from './PermissionDomainPicker.vue'
 
 interface PermissionCatalogItem {
@@ -21,12 +22,27 @@ interface PermissionGrant {
   resourceKey: string
 }
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   catalog: PermissionCatalogGroup[]
   disabled?: boolean
 }>(), { disabled: false })
 
 const grants = defineModel<PermissionGrant[]>({ required: true })
+const filterable = inject('admin.filterGrants', false)
+const search = ref('')
+const selectedOnly = ref(false)
+const granted = computed(() => new Set(grants.value.map(grant => grant.permissionCode)))
+const filtered = computed(() => {
+  const term = search.value?.trim().toLowerCase()
+  if (!term && !selectedOnly.value) return props.catalog
+  return props.catalog.map(group => ({
+    ...group,
+    permissions: group.permissions.filter(item =>
+      (!selectedOnly.value || granted.value.has(item.code)) &&
+      (!term || [group.name, item.name, item.code, item.description].join(' ').toLowerCase().includes(term))
+    ),
+  })).filter(group => group.permissions.length)
+})
 
 function grantsFor(code: string) {
   return grants.value.filter(grant => grant.permissionCode === code)
@@ -52,13 +68,13 @@ function toggle(permission: PermissionCatalogItem, selected: boolean | null) {
   grants.value = [
     ...withoutFullAccess,
     permission.supportsDomainScope
-      ? { permissionCode: permission.code, resourceType: 'domain', resourceKey: '*' }
+      ? { permissionCode: permission.code, resourceType: 'domain', resourceKey: permission.code.startsWith('queue.') ? '' : '*' }
       : { permissionCode: permission.code, resourceType: '', resourceKey: '' },
   ]
 }
 
 function scopeValues(code: string) {
-  return grantsFor(code).map(grant => grant.resourceKey || '*')
+  return grantsFor(code).map(grant => grant.resourceKey || (code.startsWith('queue.') ? '' : '*')).filter(Boolean)
 }
 
 function updateScopes(permission: PermissionCatalogItem, values: string[] | null) {
@@ -82,7 +98,14 @@ function selectedCount(group: PermissionCatalogGroup) {
 
 <template>
   <div class="permission-editor">
-    <section v-for="group in catalog" :key="group.key" class="permission-group">
+    <div v-if="filterable" class="grant-filter">
+      <v-text-field v-model="search" clearable hide-details aria-label="查找权限" placeholder="搜索权限名称或代码"
+        prepend-inner-icon="mdi-magnify" @keydown.enter.prevent />
+      <v-btn :aria-pressed="selectedOnly" :variant="selectedOnly ? 'tonal' : 'outlined'" :color="selectedOnly ? 'primary' : undefined"
+        @click="selectedOnly = !selectedOnly">仅已选 ({{ granted.size }})</v-btn>
+    </div>
+    <p v-if="filterable && !filtered.length" class="muted">{{ selectedOnly && !granted.size ? '还没有选择权限' : '没有匹配的权限' }}</p>
+    <section v-for="group in filtered" :key="group.key" class="permission-group">
       <header>
         <div><h3>{{ group.name }}</h3><span>{{ group.permissions.length }} 项权限</span></div>
         <span v-if="selectedCount(group)" class="permission-count">已选 {{ selectedCount(group) }}</span>

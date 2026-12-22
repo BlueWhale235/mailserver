@@ -1,0 +1,126 @@
+/* The two writing toolbars use the editor width, independently of the mailbox rail. */
+.compose-pane .rich-editor { container: editor / inline-size; min-width: 0; }
+.compose-pane .insert-toolbar,
+.compose-pane .rich-toolbar {
+  flex-wrap: nowrap;
+  min-height: 44px;
+  height: 44px;
+  gap: 2px;
+  padding: 4px 6px;
+}
+.compose-pane .insert-toolbar { z-index: 2; color: #43505d; }
+.compose-pane .rich-toolbar { position: relative; z-index: 1; margin-bottom: 8px; background: rgba(20,46,77,.05); }
+.editor-symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+.compose-pane .editor-icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.compose-pane .editor-icon.caret { width: 10px; height: 10px; }
+.compose-pane .rich-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: none;
+  min-width: 28px;
+  height: 30px;
+  padding: 1px 4px;
+  color: inherit;
+}
+.compose-pane .tool-menu { position: relative; flex: none; }
+.compose-pane .tool-menu summary { white-space: nowrap; cursor: pointer; list-style: none; }
+.compose-pane .tool-menu summary::-webkit-details-marker { display: none; }
+.compose-pane .tool-menu summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.compose-pane .tool-menu[open] > summary { background: #e4effd; color: #1268c7; }
+.compose-pane .toolbar-menu-panel {
+  position: absolute;
+  z-index: 4;
+  top: calc(100% + 3px);
+  inset-inline-end: 0;
+  display: grid;
+  min-width: 126px;
+  gap: 2px;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid #e1e5ea;
+  border-radius: 6px;
+  box-shadow: 0 3px 16px #26384a23;
+}
+.compose-pane .tool-menu:not([open]) > .toolbar-menu-panel { display: none; }
+.compose-pane .toolbar-menu-panel > button { justify-content: flex-start; padding-inline: 8px; white-space: nowrap; }
+.compose-pane .toolbar-divider { flex: none; width: 1px; height: 16px; margin: 0 3px; background: #dce1e6; }
+.compose-pane .toolbar-select { display: inline-flex; align-items: center; gap: 5px; position: relative; min-height: 30px; padding: 0 4px; border-radius: 4px; white-space: nowrap; }
+.compose-pane .toolbar-select:hover { background-color: #e4effd; }
+.compose-pane .toolbar-select:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.compose-pane .toolbar-select select { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; opacity: 0; }
+.compose-pane .toolbar-select .caret { margin-inline-start: 1px; color: #526173; }
+.compose-pane .font-picker { min-width: 75px; justify-content: space-between; }
+.compose-pane .size-picker { min-width: 47px; justify-content: space-between; }
+.compose-pane .format-extended { display: contents; }
+.compose-pane .format-overflow, .compose-pane .compact-insert { display: none; }
+.compose-pane .rgb-icon { color: #294b83; }
+.compose-pane .marker-icon { color: #93610c; }
+.compose-pane .toolbar-status { margin: 0 6px 6px; color: #516173; font-size: 13px; }
+.compose-pane .rich-canvas {
+  --body-padding-top: 10px;
+  position: relative;
+  padding: var(--body-padding-top) 0 10px;
+  margin-bottom: 12px;
+}
+.compose-pane .rich-canvas:focus-visible { outline: none; }
+.compose-pane .rich-canvas[contenteditable="true"]:is(:empty, :has(> br:only-child))::before {
+  position: absolute;
+  inset-block-start: var(--body-padding-top);
+  inset-inline-start: 0;
+  content: attr(data-placeholder);
+  color: #77869a;
+  pointer-events: none;
+}
+
+@container editor (max-width: 640px) {
+  .compose-pane .wide-insert { display: none; }
+  .compose-pane .compact-insert { display: inline-flex; }
+  .compose-pane .format-extended { display: none; }
+  .compose-pane .format-overflow { display: block; }
+}
+@container editor (max-width: 410px) {
+  .compose-pane .font-picker { min-width: 57px; }
+  .compose-pane .rich-toolbar { gap: 0; padding-inline: 3px; }
+  .compose-pane .rich-tool { min-width: 25px; }
+  .compose-pane .rich-toolbar > .toolbar-divider { margin: 0 1px; }
+  .compose-pane .size-picker { min-width: 38px; }
+  .compose-pane .font-picker { justify-content: center; }
+  .compose-pane .toolbar-select { gap: 2px; }
+}
+@container editor (max-width: 345px) {
+  .compose-pane .rich-toolbar .font-picker { font-size: 11px; }
+  .compose-pane .rich-toolbar .toolbar-divider { display: none; }
+  .compose-pane .rich-toolbar > .rich-tool { min-width: 22px; padding-inline: 2px; }
+  .compose-pane .rich-toolbar .editor-icon { width: 15px; height: 15px; }
+  .compose-pane .rich-toolbar .editor-icon.caret { width: 8px; height: 8px; }
+}
+.compose-pane .overflow-alignment, .compose-pane .overflow-highlight { display: none; }
+.compose-pane .full-insert { display: none; }
+@container editor (min-width: 500px) {
+  .compose-pane .insert-toolbar { gap: 8px; padding-inline: 0; }
+  .compose-pane .insert-toolbar > .toolbar-divider { margin: 0; }
+  .compose-pane .insert-toolbar button:has(use[href="#editor-image"]) { width: 66px; }
+  .compose-pane .wide-insert summary { min-width: 78px; }
+  .compose-pane .insert-toolbar .wide-insert[title^="导入"] { width: 104px; }
+  .compose-pane .insert-toolbar .wide-insert[title^="插入日程"] { width: 66px; }
+}
+@container editor (min-width: 641px) {
+  .compose-pane .insert-overflow > .toolbar-menu-panel { inset-inline: 0 auto; }
+}
+@container editor (min-width: 915px) {
+  .compose-pane .full-insert { display: inline-flex; }
+  .compose-pane .rich-toolbar { gap: 8px; padding: 8px; border: 0; }
+  .compose-pane .rich-toolbar .toolbar-divider { margin: 0; }
+  .compose-pane .font-picker { width: 78px; }
+  .compose-pane .size-picker { width: 56px; }
+}
+@container editor (max-width: 395px) {
+  .compose-pane .narrow-alignment { display: none; }
+  .compose-pane .overflow-alignment { display: block; }
+}
+@container editor (max-width: 345px) {
+  .compose-pane .narrow-highlight { display: none; }
+  .compose-pane .overflow-highlight { display: block; }
+}

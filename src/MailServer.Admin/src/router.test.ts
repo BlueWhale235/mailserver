@@ -5,7 +5,7 @@ import { useAuthStore } from './stores/auth'
 import router from './router'
 
 vi.mock('./lib/api', () => ({ api: vi.fn(), setSessionExpiredHandler: vi.fn() }))
-vi.mock('./lib/mockApi', () => ({ enablePreviewMode: vi.fn(), isPreviewMode: () => false }))
+vi.mock('./lib/previewMode', () => ({ enablePreviewMode: vi.fn(), isPreviewMode: () => false }))
 
 beforeEach(() => {
   setActivePinia(createPinia())

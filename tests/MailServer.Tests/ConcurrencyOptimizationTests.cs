@@ -251,6 +251,11 @@ public sealed class ConcurrencyOptimizationTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var changed = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         secondMailbox.Changed += id => changed.TrySetResult(id);
+        // Retries may still be in the pipe when the first mailbox hint arrives.
+        // Observe the actual outbound events rather than mistaking those retries for echoes.
+        var echoes = 0;
+        secondDelivery.Published += () => Interlocked.Increment(ref echoes);
+        secondMailbox.Published += _ => Interlocked.Increment(ref echoes);
         try
         {
             await first.StartAsync(timeout.Token); await second.StartAsync(timeout.Token);
@@ -263,10 +268,11 @@ public sealed class ConcurrencyOptimizationTests
                 await Task.Delay(100, timeout.Token);
             }
             Assert.Equal(123, await changed.Task);
+            await secondDelivery.WaitForChangeAsync(0, TimeSpan.FromSeconds(5), timeout.Token);
             Assert.True(secondDelivery.Version > 0);
-            var version = secondDelivery.Version;
             await Task.Delay(250, timeout.Token);
-            Assert.Equal(version, secondDelivery.Version);
+            Assert.Equal(0, Volatile.Read(ref echoes));
+            Assert.InRange(secondDelivery.Version, 1L, firstDelivery.Version);
         }
         finally
         {

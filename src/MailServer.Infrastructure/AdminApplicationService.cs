@@ -127,7 +127,7 @@ public sealed record DeliveryJobView(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     string? TraceId = null,
-    string? InternetMessageId = null);
+    string? InternetMessageId = null, long? RouteDomainId = null);
 public sealed record DeliveryQueueSummary(
     int Pending,
     int Processing,
@@ -135,7 +135,7 @@ public sealed record DeliveryQueueSummary(
     int Failed,
     int DeliveredLast24Hours,
     int FailedLast24Hours,
-    double AverageAttemptMillisecondsLast24Hours);
+    double? AverageAttemptMillisecondsLast24Hours);
 public sealed record DeliveryBatchItemResult(long Id, string Status, string? Detail);
 public sealed record DeliveryBatchResult(
     IReadOnlyList<DeliveryBatchItemResult> Items,
@@ -1478,10 +1478,7 @@ public sealed class AdminApplicationService(
                 x => x.Id != alias.Id && x.DomainId == alias.DomainId && x.SourceLocalPart == normalizedLocalPart,
                 cancellationToken))
             throw new InvalidOperationException("别名地址已存在。");
-        if (await db.Accounts.AnyAsync(
-                x => x.DomainId == alias.DomainId && x.LocalPart == normalizedLocalPart,
-                cancellationToken))
-            throw new InvalidOperationException("该地址已被邮箱账号使用。");
+        await EnsureNoAccountOwnsAddressAsync(db, alias.DomainId, normalizedLocalPart, cancellationToken);
         var requestedMode = mode ?? alias.Mode;
         var requestedTargetId = targetAccountId ?? alias.TargetAccountId;
         if (requestedTargetId is null)
@@ -1759,10 +1756,10 @@ public sealed class AdminApplicationService(
 
     public async Task<IReadOnlyList<DeliveryAttemptDetail>> GetDeliveryAttemptsAsync(
         long deliveryJobId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, PermittedDomainScope? access = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        if (!await db.DeliveryJobs.AsNoTracking().AnyAsync(x => x.Id == deliveryJobId, cancellationToken))
+        if (!await VisibleJobs(db, access).AnyAsync(x => x.Id == deliveryJobId, cancellationToken))
             throw new KeyNotFoundException("Delivery job not found.");
         var attempts = await db.DeliveryAttempts.AsNoTracking()
             .Where(x => x.DeliveryJobId == deliveryJobId)
@@ -1781,6 +1778,21 @@ public sealed class AdminApplicationService(
         }).ToArray();
     }
 
+    private static IQueryable<DeliveryJob> VisibleJobs(MailDbContext db, PermittedDomainScope? access)
+    {
+        var jobs = db.DeliveryJobs.AsNoTracking();
+        if (access is null || access.AllDomains) return jobs;
+        if (!access.HasAny) return jobs.Where(_ => false);
+        var ids = access.DomainIds.ToArray();
+        return jobs.Where(x => x.RouteDomainId.HasValue && ids.Contains(x.RouteDomainId.Value));
+    }
+
+    public async Task<bool> CanAccessDeliveryJobsAsync(PermittedDomainScope access, long[] ids, CancellationToken token)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(token);
+        return await VisibleJobs(db, access).WhereIdIn(x => x.Id, ids).CountAsync(token) == ids.Length;
+    }
+
     public async Task<PagedResult<DeliveryJobView>> SearchDeliveryJobsAsync(
         string? search,
         DeliveryStatus? status,
@@ -1788,13 +1800,13 @@ public sealed class AdminApplicationService(
         int page,
         int pageSize,
         CancellationToken cancellationToken,
-        long? routeDomainId = null)
+        long? routeDomainId = null, PermittedDomainScope? access = null)
     {
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 5, 100);
         var normalizedSearch = NullIfWhiteSpace(search);
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var query = db.DeliveryJobs.AsNoTracking();
+        var query = VisibleJobs(db, access);
         if (routeDomainId is not null) query = query.Where(x => x.RouteDomainId == routeDomainId);
         query = scope switch
         {
@@ -1833,7 +1845,7 @@ public sealed class AdminApplicationService(
                 x.NextAttemptAt,
                 x.LastError,
                 x.CreatedAt,
-                x.UpdatedAt, x.MessageId.ToString(), x.Message.InternetMessageId))
+                x.UpdatedAt, x.MessageId.ToString(), x.Message.InternetMessageId, x.RouteDomainId))
             .ToListAsync(cancellationToken);
         return new PagedResult<DeliveryJobView>(rows.Select(row => row with
         {
@@ -1841,11 +1853,11 @@ public sealed class AdminApplicationService(
         }).ToArray(), page, pageSize, total);
     }
 
-    public async Task<DeliveryQueueSummary> GetDeliveryQueueSummaryAsync(CancellationToken cancellationToken)
+    public async Task<DeliveryQueueSummary> GetDeliveryQueueSummaryAsync(CancellationToken cancellationToken, PermittedDomainScope? access = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var since = DateTimeOffset.UtcNow.AddHours(-24);
-        var counts = await db.DeliveryJobs.GroupBy(_ => 1).Select(group => new
+        var counts = await VisibleJobs(db, access).GroupBy(_ => 1).Select(group => new
         {
             Pending = group.Count(x => x.Status == DeliveryStatus.Pending),
             Processing = group.Count(x => x.Status == DeliveryStatus.Processing),
@@ -1861,7 +1873,8 @@ public sealed class AdminApplicationService(
             counts?.Failed ?? 0,
             counts?.DeliveredToday ?? 0,
             counts?.FailedToday ?? 0,
-            await db.DeliveryAttempts.Where(x => x.CreatedAt >= since)
+            // Attempts are in a separate log database without domain ownership.
+            access is { AllDomains: false } ? null : await db.DeliveryAttempts.Where(x => x.CreatedAt >= since)
                 .AverageAsync(x => (double?)x.DurationMilliseconds, cancellationToken) ?? 0);
     }
 
@@ -2014,10 +2027,10 @@ public sealed class AdminApplicationService(
     public async Task<DeliveryRawMessageView> GetDeliveryRawMessageAsync(
         long id,
         CancellationToken cancellationToken,
-        long? routeDomainId = null)
+        long? routeDomainId = null, PermittedDomainScope? access = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var job = await db.DeliveryJobs.AsNoTracking()
+        var job = await VisibleJobs(db, access)
             .Include(x => x.Message)
             .SingleOrDefaultAsync(
                 x => x.Id == id && (routeDomainId == null || x.RouteDomainId == routeDomainId),
@@ -2047,10 +2060,10 @@ public sealed class AdminApplicationService(
     public async Task<DeliveryRawMessageView> GetDeliveryMessageHeadersAsync(
         long id,
         CancellationToken cancellationToken,
-        long? routeDomainId = null)
+        long? routeDomainId = null, PermittedDomainScope? access = null)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var job = await db.DeliveryJobs.AsNoTracking()
+        var job = await VisibleJobs(db, access)
             .Include(x => x.Message)
             .SingleOrDefaultAsync(
                 x => x.Id == id && (routeDomainId == null || x.RouteDomainId == routeDomainId),
@@ -2757,6 +2770,19 @@ public sealed class AdminApplicationService(
             0);
     }
 
+    private static async Task EnsureNoAccountOwnsAddressAsync(
+        MailDbContext db, long domainId, string localPart, CancellationToken cancellationToken)
+    {
+        var account = await db.Accounts.IgnoreQueryFilters()
+            .Where(x => x.DomainId == domainId && x.LocalPart == localPart)
+            .Select(x => new { x.DeletedAt })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (account is not null)
+            throw new InvalidOperationException(account.DeletedAt is null
+                ? "该地址已被邮箱账号使用。"
+                : "该地址属于回收站中的邮箱账号，暂不能用作别名。");
+    }
+
     private static async Task<AliasView> CreateAliasCoreAsync(
         MailDbContext db,
         MailDomain domain,
@@ -2770,10 +2796,7 @@ public sealed class AdminApplicationService(
                 x => x.DomainId == domain.Id && x.SourceLocalPart == localPart,
                 cancellationToken))
             throw new InvalidOperationException("别名地址已存在。");
-        if (await db.Accounts.AnyAsync(
-                x => x.DomainId == domain.Id && x.LocalPart == localPart,
-                cancellationToken))
-            throw new InvalidOperationException("该地址已被邮箱账号使用。");
+        await EnsureNoAccountOwnsAddressAsync(db, domain.Id, localPart, cancellationToken);
         var target = await db.Accounts.Include(x => x.Domain)
             .SingleOrDefaultAsync(x => x.Id == targetAccountId, cancellationToken)
             ?? throw new KeyNotFoundException("目标账号不存在。");
@@ -2915,7 +2938,7 @@ public sealed class AdminApplicationService(
         }
     }
 
-    private static bool IsPublicAddress(IPAddress address)
+    internal static bool IsPublicAddress(IPAddress address)
     {
         if (IPAddress.IsLoopback(address)
             || address.Equals(IPAddress.Any)

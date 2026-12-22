@@ -5,6 +5,7 @@
     "Port": 7443,
     "AllowInsecureLoopback": false,
     "CredentialMinutes": 15,
+    "MtlsSecret": "",
     "Certificate": {
       "CertificatePath": "certificates/webmail-grpc.fullchain.pem",
       "PrivateKeyPath": "certificates/webmail-grpc.key.pem"

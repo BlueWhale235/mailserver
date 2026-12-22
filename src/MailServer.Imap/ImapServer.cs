@@ -72,7 +72,7 @@ public sealed partial class ImapServerService(
     private sealed class CredentialRejectedException(string message) : InvalidOperationException(message);
     private const int MaximumBodyStructureDepth = 64;
     private const int MaximumBodyStructureParts = 2048;
-    internal const string BaseCapabilities = "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ENABLE UTF8=ACCEPT SPECIAL-USE";
+    internal const string BaseCapabilities = "IMAP4rev1 UIDPLUS MOVE IDLE NAMESPACE ENABLE UTF8=ACCEPT SPECIAL-USE ESEARCH";
     private readonly ImapServerOptions _options = options.Value;
     private readonly List<TcpListener> _listeners = [];
     private readonly List<Task> _acceptLoops = [];
@@ -379,6 +379,8 @@ public sealed partial class ImapServerService(
         }
         try
         {
+            if (useUid && command is not ("COPY" or "FETCH" or "STORE" or "SEARCH" or "MOVE" or "EXPUNGE"))
+                throw new FormatException("Unknown UID command.");
             return await DispatchAsync(
                 connection,
                 state,
@@ -503,6 +505,16 @@ public sealed partial class ImapServerService(
         bool isTls,
         CancellationToken cancellationToken)
     {
+        if (state.SharedOwnerId.HasValue && command is not ("LOGOUT" or "SELECT" or "EXAMINE" or "UNSELECT"))
+        {
+            var current = await FindSharedAsync(state, state.MailboxName!, cancellationToken);
+            if (current?.Folder.Id != state.MailboxId)
+            {
+                state.Deselect();
+                await connection.WriteLineAsync("* OK [CLOSED] Shared mailbox access has ended.", cancellationToken);
+                throw new InvalidOperationException("Shared mailbox access has ended.");
+            }
+        }
         using (var scope = scopeFactory.CreateScope())
         {
             var pipeline = scope.ServiceProvider.GetService<PluginPipeline>();
@@ -596,7 +608,7 @@ public sealed partial class ImapServerService(
                 return true;
             case "NAMESPACE":
                 RequireAuthenticated(state);
-                await connection.WriteLineAsync("* NAMESPACE ((\"\" \"/\")) NIL NIL", cancellationToken);
+                await connection.WriteLineAsync("* NAMESPACE ((\"\" \"/\")) NIL ((\"#shared/\" \"/\"))", cancellationToken);
                 await OkAsync(connection, tag, "NAMESPACE completed", cancellationToken);
                 return true;
             case "ID":
@@ -620,7 +632,11 @@ public sealed partial class ImapServerService(
             case "SUBSCRIBE":
             case "UNSUBSCRIBE":
                 RequireAuthenticated(state);
-                if (command == "SUBSCRIBE")
+                var subscriptionName = ImapTokenizer.Unquote(arguments);
+                if (await FindSharedAsync(state, subscriptionName, cancellationToken) is not null)
+                    await WithMailboxServiceAsync(service => service.SetSharedImapSubscriptionAsync(state.AccountId!.Value,
+                        subscriptionName, command == "SUBSCRIBE", cancellationToken));
+                else if (command == "SUBSCRIBE")
                 {
                     await WithMailboxServiceAsync(service =>
                         service.SubscribeAsync(state.AccountId!.Value, ImapTokenizer.Unquote(arguments), cancellationToken));
@@ -635,13 +651,18 @@ public sealed partial class ImapServerService(
                 return true;
             case "CREATE":
                 RequireAuthenticated(state);
-                await WithMailboxServiceAsync(service => service.CreateAsync(state.AccountId!.Value, ImapTokenizer.Unquote(arguments), cancellationToken));
+                var createdMailbox = ImapTokenizer.Unquote(arguments);
+                if (createdMailbox.StartsWith(MailboxService.SharedImapPrefix, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The shared namespace is managed by the mailbox owner.");
+                await WithMailboxServiceAsync(service => service.CreateAsync(state.AccountId!.Value, createdMailbox, cancellationToken));
                 await OkAsync(connection, tag, "CREATE completed", cancellationToken);
                 return true;
             case "RENAME":
                 RequireAuthenticated(state);
                 var renameTokens = ImapTokenizer.Tokenize(arguments);
                 if (renameTokens.Count != 2) throw new FormatException("RENAME requires source and destination mailbox.");
+                if (renameTokens[1].StartsWith(MailboxService.SharedImapPrefix, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The shared namespace is managed by the mailbox owner.");
                 await WithMailboxServiceAsync(service =>
                     service.RenameAsync(state.AccountId!.Value, renameTokens[0], renameTokens[1], cancellationToken));
                 if (state.MailboxName is not null && MailboxNamesEqual(state.MailboxName, renameTokens[0]))
@@ -690,19 +711,33 @@ public sealed partial class ImapServerService(
                 await OkAsync(connection, tag, "CLOSE completed", cancellationToken);
                 return true;
             case "UNSELECT":
-                RequireSelected(state);
+                if (arguments.Length != 0 || state.MailboxId is null)
+                    throw new FormatException("UNSELECT requires a selected mailbox and no arguments.");
                 state.Deselect();
                 await OkAsync(connection, tag, "UNSELECT completed", cancellationToken);
                 return true;
             case "EXPUNGE":
                 RequireSelected(state);
                 RequireWritable(state);
-                await ExpungeAsync(connection, state, cancellationToken);
+                if (useUid)
+                {
+                    foreach (var range in arguments.Split(','))
+                    {
+                        var bounds = range.Split(':');
+                        if (bounds.Length > 2 || bounds.Any(value => value.Length == 0 || value[0] == '0'
+                            || !uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _)
+                            || value.Any(c => !char.IsAsciiDigit(c))))
+                            throw new FormatException("UID EXPUNGE requires a valid UID set.");
+                    }
+                }
+                else if (arguments.Length != 0)
+                    throw new FormatException("EXPUNGE takes no arguments.");
+                await ExpungeAsync(connection, state, cancellationToken, useUid ? arguments : null);
                 await OkAsync(connection, tag, "EXPUNGE completed", cancellationToken);
                 return true;
             case "SEARCH":
                 RequireSelected(state);
-                await SearchAsync(connection, state, arguments, useUid, cancellationToken);
+                await SearchAsync(connection, state, tag, arguments, useUid, cancellationToken);
                 await OkAsync(connection, tag, "SEARCH completed", cancellationToken);
                 return true;
             case "FETCH":
@@ -888,7 +923,25 @@ public sealed partial class ImapServerService(
                 $"* {(subscribedOnly ? "LSUB" : "LIST")} ({attributes}) \"/\" {Quote(mailbox.Name)}",
                 cancellationToken);
         }
+        var shared = await WithMailboxServiceAsync(service =>
+            service.ListSharedImapFoldersAsync(state.AccountId!.Value, subscribedOnly, cancellationToken));
+        var entries = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var folder in shared)
+        {
+            for (var i = folder.Path.IndexOf('/'); i >= 0; i = folder.Path.IndexOf('/', i + 1))
+                entries.TryAdd(folder.Path[..i], false);
+            entries[folder.Path] = true;
+        }
+        var personal = mailboxes.Select(folder => folder.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var (path, selectable) in entries)
+            if (!personal.Contains(path) && MailboxMatchesListPattern(path, pattern))
+                await connection.WriteLineAsync($"* {(subscribedOnly ? "LSUB" : "LIST")} ({(selectable ? "" : "\\Noselect")}) \"/\" {Quote(path)}", cancellationToken);
     }
+
+    private Task<SharedImapFolder?> FindSharedAsync(ImapSessionState state, string path, CancellationToken token) =>
+        path.StartsWith(MailboxService.SharedImapPrefix, StringComparison.OrdinalIgnoreCase)
+            ? WithMailboxServiceAsync(service => service.FindSharedImapFolderAsync(state.AccountId!.Value, path, token))
+            : Task.FromResult<SharedImapFolder?>(null);
 
     internal async Task SelectAsync(
         ImapConnection connection,
@@ -898,11 +951,14 @@ public sealed partial class ImapServerService(
         string remote,
         CancellationToken cancellationToken)
     {
-        var mailbox = await WithMailboxServiceAsync(service =>
+        state.Deselect();
+        var shared = await FindSharedAsync(state, mailboxName, cancellationToken);
+        var mailbox = shared?.Folder ?? await WithMailboxServiceAsync(service =>
             service.SelectAsync(state.AccountId!.Value, mailboxName, cancellationToken));
         if (mailbox is null) throw new KeyNotFoundException("Mailbox not found.");
         state.MailboxId = mailbox.Id;
-        state.MailboxName = mailbox.Name;
+        state.MailboxName = shared?.Path ?? mailbox.Name;
+        state.SharedOwnerId = shared?.OwnerId;
         state.ReadOnly = readOnly;
         state.Exists = mailbox.Exists;
         state.UidNext = mailbox.UidNext;
@@ -932,13 +988,34 @@ public sealed partial class ImapServerService(
         CancellationToken cancellationToken)
     {
         var tokens = ImapTokenizer.Tokenize(arguments);
-        if (tokens.Count < 2) throw new FormatException("STATUS requires mailbox and data items.");
-        var mailbox = await WithMailboxServiceAsync(service =>
+        if (tokens.Count != 2 || !tokens[1].StartsWith('(') || !tokens[1].EndsWith(')'))
+            throw new FormatException("STATUS requires a mailbox and a list of data items.");
+        var items = tokens[1][1..^1].ToUpperInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (items.Length == 0 || items.Any(item => item is not ("MESSAGES" or "UNSEEN" or "UIDNEXT"
+            or "UIDVALIDITY" or "HIGHESTMODSEQ" or "DELETED" or "SIZE" or "RECENT")))
+            throw new FormatException("Invalid STATUS item list.");
+        var shared = await FindSharedAsync(state, tokens[0], cancellationToken);
+        var mailbox = shared?.Folder ?? await WithMailboxServiceAsync(service =>
             service.SelectAsync(state.AccountId!.Value, tokens[0], cancellationToken));
         if (mailbox is null) throw new KeyNotFoundException("Mailbox not found.");
-        await connection.WriteLineAsync(
-            $"* STATUS {Quote(mailbox.Name)} (MESSAGES {mailbox.Exists} UNSEEN {mailbox.Unseen} UIDNEXT {mailbox.UidNext} UIDVALIDITY {mailbox.UidValidity} HIGHESTMODSEQ {mailbox.HighestModSeq})",
-            cancellationToken);
+        var values = new List<string>();
+        foreach (var item in items.Distinct())
+        {
+            var value = item switch
+            {
+                "MESSAGES" => mailbox.Exists,
+                "UNSEEN" => mailbox.Unseen,
+                "UIDNEXT" => mailbox.UidNext,
+                "UIDVALIDITY" => mailbox.UidValidity,
+                "HIGHESTMODSEQ" => mailbox.HighestModSeq,
+                "RECENT" or "DELETED" => await WithMailboxServiceAsync(service =>
+                    service.CountFlaggedMessagesAsync(mailbox.Id, "\\" + item, cancellationToken)),
+                "SIZE" => await WithMailboxServiceAsync(service => service.GetMailboxSizeAsync(mailbox.Id, cancellationToken)),
+                _ => throw new FormatException("Unknown STATUS item.")
+            };
+            values.Add($"{item} {value}");
+        }
+        await connection.WriteLineAsync($"* STATUS {Quote(shared?.Path ?? mailbox.Name)} ({string.Join(' ', values)})", cancellationToken);
     }
 
     internal async Task RefreshSelectedMailboxAsync(
@@ -954,11 +1031,13 @@ public sealed partial class ImapServerService(
             return;
         }
 
-        var mailbox = useSnapshot ? snapshot : await WithMailboxServiceAsync(service =>
-            service.SelectAsync(state.AccountId.Value, state.MailboxName, cancellationToken));
-        if (mailbox is null)
+        var mailbox = useSnapshot ? snapshot : state.SharedOwnerId.HasValue
+            ? (await FindSharedAsync(state, state.MailboxName, cancellationToken))?.Folder
+            : await WithMailboxServiceAsync(service => service.SelectAsync(state.AccountId.Value, state.MailboxName, cancellationToken));
+        if (mailbox is null || (state.SharedOwnerId.HasValue && mailbox.Id != state.MailboxId))
         {
-            await connection.WriteLineAsync("* 0 EXISTS", cancellationToken);
+            await connection.WriteLineAsync(state.SharedOwnerId.HasValue
+                ? "* OK [CLOSED] Shared mailbox access has ended." : "* 0 EXISTS", cancellationToken);
             state.Deselect();
             return;
         }
@@ -1015,7 +1094,7 @@ public sealed partial class ImapServerService(
             return;
         }
         var poll = TimeSpan.FromSeconds(Math.Max(1, _options.IdlePollSeconds));
-        using var subscription = _idleCoordinator.Subscribe(state.AccountId!.Value, state.MailboxName!, poll);
+        using var subscription = _idleCoordinator.Subscribe(state.AccountId!.Value, state.MailboxName!, poll, state.SharedOwnerId.HasValue);
         using var updatesCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var initial = await subscription.WaitAsync(0, cancellationToken)
             .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, _options.CommandTimeoutSeconds)), cancellationToken);
@@ -1063,7 +1142,8 @@ public sealed partial class ImapServerService(
             request.MailboxLiteralKind,
             request.Utf8Wrapped);
 
-        var mailbox = await WithMailboxServiceAsync(service =>
+        var shared = await FindSharedAsync(state, request.MailboxName, cancellationToken);
+        var mailbox = shared?.Folder ?? await WithMailboxServiceAsync(service =>
             service.SelectAsync(state.AccountId!.Value, request.MailboxName, cancellationToken));
         if (mailbox is null)
         {
@@ -1088,10 +1168,12 @@ public sealed partial class ImapServerService(
 
         await using var literal = await connection.ReadLiteralAsync(request.LiteralLength, cancellationToken);
         await ReadAppendCommandEndAsync(connection, request, cancellationToken);
+        if (shared is not null && (await FindSharedAsync(state, request.MailboxName, cancellationToken))?.Folder.Id != mailbox.Id)
+            throw new InvalidOperationException("Shared mailbox access has ended.");
         var item = await WithMailboxServiceAsync(service =>
             service.AppendAsync(
-                state.AccountId!.Value,
-                request.MailboxName,
+                shared?.OwnerId ?? state.AccountId!.Value,
+                mailbox.Name,
                 literal,
                 request.Flags,
                 request.InternalDate,
@@ -1242,12 +1324,46 @@ public sealed partial class ImapServerService(
     private async Task SearchAsync(
         ImapConnection connection,
         ImapSessionState state,
+        string tag,
         string criteria,
         bool useUid,
         CancellationToken cancellationToken)
     {
+        string[]? options = null;
+        if (criteria.StartsWith("RETURN ", StringComparison.OrdinalIgnoreCase))
+        {
+            var list = criteria[7..].TrimStart();
+            var end = list.IndexOf(')');
+            if (!list.StartsWith('(') || end < 1 || end + 1 >= list.Length || list[end + 1] != ' ')
+                throw new FormatException("SEARCH RETURN requires an option list followed by search criteria.");
+            options = list[1..end].ToUpperInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (options.Length == 0) options = ["ALL"];
+            if (options.Any(option => option is not ("MIN" or "MAX" or "ALL" or "COUNT")))
+                throw new FormatException("Unsupported SEARCH RETURN option.");
+            criteria = list[(end + 1)..].TrimStart();
+        }
         var results = await WithMailboxServiceAsync(service =>
             service.SearchAsync(state.MailboxId!.Value, criteria, useUid, cancellationToken));
+        if (options is not null)
+        {
+            var response = new StringBuilder($"* ESEARCH (TAG {Quote(tag)})");
+            if (useUid) response.Append(" UID");
+            foreach (var option in options.Distinct())
+            {
+                if (option == "COUNT") response.Append($" COUNT {results.Count}");
+                else if (results.Count > 0)
+                {
+                    switch (option)
+                    {
+                        case "MIN": response.Append($" MIN {results.Min()}"); break;
+                        case "MAX": response.Append($" MAX {results.Max()}"); break;
+                        case "ALL": response.Append(" ALL ").Append(FormatSequenceSet(results)); break;
+                    }
+                }
+            }
+            await connection.WriteLineAsync(response.ToString(), cancellationToken);
+            return;
+        }
         await connection.WriteLineAsync(
             results.Count == 0 ? "* SEARCH" : $"* SEARCH {string.Join(' ', results)}",
             cancellationToken);
@@ -1915,10 +2031,13 @@ public sealed partial class ImapServerService(
     internal async Task ExpungeAsync(
         ImapConnection connection,
         ImapSessionState state,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? uidSet = null)
     {
         var expunged = await WithMailboxServiceAsync(service =>
-            service.ExpungeAsync(state.MailboxId!.Value, cancellationToken));
+            uidSet is null
+                ? service.ExpungeAsync(state.MailboxId!.Value, cancellationToken)
+                : service.ExpungeUidSetAsync(state.MailboxId!.Value, uidSet, cancellationToken));
         foreach (var item in expunged.OrderByDescending(x => x.Sequence))
         {
             await connection.WriteLineAsync($"* {item.Sequence} EXPUNGE", cancellationToken);
@@ -1960,8 +2079,11 @@ public sealed partial class ImapServerService(
     {
         var tokens = ImapTokenizer.Tokenize(arguments);
         if (tokens.Count != 2) throw new FormatException("COPY/MOVE requires sequence set and destination.");
+        var target = await FindSharedAsync(state, tokens[1], cancellationToken);
+        if (target?.OwnerId != state.SharedOwnerId)
+            throw new InvalidOperationException("Cross-account COPY/MOVE is not supported.");
         var result = await WithMailboxServiceAsync(service =>
-            service.CopyAsync(state.MailboxId!.Value, tokens[0], useUid, tokens[1], move, cancellationToken));
+            service.CopyAsync(state.MailboxId!.Value, tokens[0], useUid, target?.Folder.Name ?? tokens[1], move, cancellationToken));
         if (move)
         {
             foreach (var item in result.ExpungedItems.OrderByDescending(x => x.Sequence))
@@ -2508,6 +2630,7 @@ internal sealed class ImapSessionState
     public long? AccountId { get; set; }
     public string? UserName { get; set; }
     public long? MailboxId { get; set; }
+    public long? SharedOwnerId { get; set; }
     public string? MailboxName { get; set; }
     public bool ReadOnly { get; set; }
     public bool TlsUpgradeRequested { get; set; }
@@ -2518,6 +2641,7 @@ internal sealed class ImapSessionState
     public void Deselect()
     {
         MailboxId = null;
+        SharedOwnerId = null;
         MailboxName = null;
         ReadOnly = false;
         Exists = 0;
